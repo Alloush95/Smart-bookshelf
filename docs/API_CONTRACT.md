@@ -2,6 +2,8 @@
 
 **Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public inventory reads in sections 2 through 4 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
 
+Implemented Phase 3 functionality includes effective device connectivity in section detail, public copy Locate, and controller authentication, heartbeat, command polling, and acknowledgement. These interfaces remain provisional. `GET /api/health` reports process liveness outside the versioned API.
+
 The PoC starts with one section and the MVP exercises at least one full shelf. The inventory reads currently include complete nested summaries. A collection page limits the number of parent resources, while response size also depends on the number of nested records. Keep complete summaries for the current scope and measure larger fixtures before proposing a different response shape or an index. A provisional search limit of 256 characters after trimming would cover typical title, author, and ISBN fragments. Enforcing the limit with a JSON `400 VALIDATION_ERROR` requires team confirmation.
 
 The current section detail rejects query parameters. Book, copy, bookcase, and copy-location details ignore them. Proposed policy for team approval is to reject unsupported and repeated parameters consistently across detail reads. Existing clients retain the current behavior until agreement.
@@ -90,7 +92,28 @@ The backend rejects shelf changes that would leave other than exactly two sectio
 
 The public bookcase list uses the hierarchy in section 9 with `items` and `nextCursor`. It provisionally accepts `limit` (default 20, maximum 100) and a cursor issued for the bookcase list. Bookcases sort by ascending `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and non-archived copy summaries by `copyId`. Bookcase detail provisionally returns a single item in the same shape. An existing empty bookcase returns `200` with `shelves: []`. Malformed identifiers return `400 VALIDATION_ERROR`, and a well-formed UUID with no bookcase returns `404 BOOKCASE_NOT_FOUND`. Confirm the list pagination and detail shape with the frontend team.
 
-Section detail provisionally returns the section fields from the bookcase hierarchy, plus `bookcase: { bookcaseId, name }`, `shelf: { shelfId, shelfNumber }`, and `devices: { weightSensor, led }`. Each device entry contains its recorded `status` and nullable `lastSeenAt`, or is null when there is no non-retired assignment of that type. These fields describe recorded device information. Unknown measurements stay null, and copy summaries describe recorded assignments.
+Section detail provisionally returns the section fields from the bookcase hierarchy, plus `bookcase: { bookcaseId, name }`, `shelf: { shelfId, shelfNumber }`, and `devices: { weightSensor, led }`. Each non-retired assignment includes its recorded `status`, nullable `lastSeenAt`, and the additive provisional field `effectiveStatus`. A missing or retired-only assignment is null. Unknown measurements stay null, and copy summaries describe recorded assignments.
+
+`effectiveStatus` is calculated for both device types at the same server time. Missing contact and contact older than 30 seconds give `offline`. At exactly 30 seconds contact is still fresh. A fresh report preserves its recorded `online`, `error`, or `offline` status. This read does not alter recorded health. The frontend can display `effectiveStatus` for current connectivity and `lastSeenAt` for last contact. Bookcase list and detail retain their existing hierarchy without device summaries.
+
+Example device fields in a section response evaluated at `2026-12-10T12:01:00Z`:
+
+```json
+{
+  "devices": {
+    "weightSensor": {
+      "status": "online",
+      "effectiveStatus": "offline",
+      "lastSeenAt": "2026-12-10T12:00:29.000Z"
+    },
+    "led": {
+      "status": "online",
+      "effectiveStatus": "online",
+      "lastSeenAt": "2026-12-10T12:00:30.000Z"
+    }
+  }
+}
+```
 
 Section copies provisionally uses the public copy-list item shape in section 9 with `items` and `nextCursor`. It lists non-archived copies assigned to the section in ascending `copyId` order and accepts `limit` (default 20, maximum 100) and a cursor issued for that section's copy list. An existing section with no active copies returns `200` with `items: []` and `nextCursor: null`. Malformed identifiers or query parameters return `400 VALIDATION_ERROR`. A well-formed UUID with no section returns `404 SECTION_NOT_FOUND`. Confirm the detail shape and copy-list pagination with the frontend team.
 
@@ -122,6 +145,45 @@ For the provisional location read, `sectionId` is the recorded assigned section 
 ```
 
 `POST /copies/{copyId}/locate` returns `202 Accepted` with `{ "commandId": "command-uuid", "status": "queued" }`.
+
+### Phase 3 Locate implementation
+
+The public endpoint takes a physical copy UUID and no request body. Only an `available` copy assigned to a section with a non-retired, effectively `online` LED can queue a command. An LED with missing or stale contact, recorded offline status, or a reported fault cannot queue a Locate request. Freshness follows the heartbeat policy in section 6.
+
+```http
+POST /api/v1/copies/11111111-1111-4111-8111-111111111111/locate
+```
+
+```json
+{
+  "commandId": "33333333-3333-4333-8333-333333333333",
+  "status": "queued"
+}
+```
+
+The backend persists a `set_led` command for the section's LED with `{"state":"on","durationMs":10000}` and server-issued timestamps. A command expires 30 seconds after issuance. Those timing values and the eligibility policy are provisional pending team confirmation. The backend serializes Locate decisions for the same LED. If its sole outstanding command is an equivalent unexpired queued command, the response reuses that ID and leaves expiry unchanged, including when a different copy in the same section triggered the request. An accepted or incompatible unexpired command yields a conflict. Commands past their deadline and completed commands stay in history and do not block a new request.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Malformed UUID, invalid JSON, or a request body was supplied. |
+| 404 | `COPY_NOT_FOUND` | The copy is missing or archived. |
+| 409 | `COPY_UNAVAILABLE` | The copy is borrowed or awaiting borrower confirmation. |
+| 409 | `LED_NOT_ASSIGNED` | The section has no non-retired LED. |
+| 409 | `LED_UNAVAILABLE` | The assigned LED is effectively offline or reporting an error. |
+| 409 | `LED_COMMAND_IN_PROGRESS` | An accepted or incompatible unexpired command already targets the LED. |
+| 413 | `PAYLOAD_TOO_LARGE` | The JSON request body exceeded the parser limit. |
+| 500 | `INTERNAL_ERROR` | Unexpected backend failure. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability. |
+
+`202` confirms a stored command and the assignment used to target it. It provides no evidence of LED execution or copy presence. Locate targets only the assigned section. Public section toggles, cross-section lights-off behavior, and maintenance controls still require team decisions.
+
+Public Locate assumes a controlled lab network. Deduplication limits outstanding commands per LED, but it does not prevent continuous successive requests after earlier commands finish or expire. Agree on a traffic policy before exposing the route more widely.
+
+**Unapproved proposals.** Current LED output and per-command frontend status are unavailable in the public reads. For live output, consider an optional LED-only report on the authenticated heartbeat, sampled from the controller's output state after local timeout logic. Acknowledgement can corroborate that firmware reported completing a timed operation. Output can change independently afterward. Persist a reported output state, its own server receipt time, and an ordering value only if the team approves a durable live output read. Missing or stale reports should produce `unknown`; connectivity or command state should never supply a substitute.
+
+For frontend Locate progress, consider a read keyed by the command ID returned by Locate. Expose a minimal status and deadline for that command, with an effective expired state for a queued or accepted row past the deadline. Avoid publishing section command history or hardware diagnostics. The same representation could be used after refresh or reconnect and with a future `command.status_changed` event. Both interfaces are proposals and are not implemented.
+
+An additive bookcase device summary, direct public section toggles, cross-section lights-off behavior, administrator all-off controls, and real-time notifications also remain unimplemented pending agreement on scope, access, and client behavior.
 
 ## 5. Weight events, borrowing confirmation, and public history
 
@@ -173,14 +235,22 @@ Every section reading comes from its one assigned weight sensor. The backend com
 
 ```json
 {
-  "deviceId": "device-01",
+  "deviceId": "22222222-2222-4222-8222-222222222222",
   "firmwareVersion": "1.0.0",
   "status": "online",
   "reportedAt": "2026-12-10T12:00:00Z"
 }
 ```
 
-`POST /devices/{deviceId}/heartbeat` responds with `200 OK`, for example `{ "deviceId": "device-01", "receivedAt": "2026-12-10T12:00:00Z" }`.
+`POST /devices/{deviceId}/heartbeat` responds with `200 OK`, for example `{ "deviceId": "22222222-2222-4222-8222-222222222222", "receivedAt": "2026-12-10T12:00:01Z" }`.
+
+**Phase 3 heartbeat implementation, provisional pending hardware-team confirmation.** Send `Authorization: Bearer <controller-token>` and `Content-Type: application/json`. The path and body use the same logical device UUID. A private credential belongs to one physical controller and authorizes only its provisioned logical device IDs. A controller reports each logical sensor or LED independently. Only `online` and `error` are accepted reports. Unknown fields are rejected. Optional `firmwareVersion` accepts 1–64 ASCII letters, digits, or `.+_-` characters, starting with a letter or digit. It is validated without persistence.
+
+A logical UUID listed under more than one controller credential is authorized under every listed credential. Avoid unintended overlaps. Use a single logical device owner for normal provisioning and confirm any required overlap policy before enforcing exclusivity.
+
+`reportedAt` uses UTC with a trailing `Z` and up to three fractional-second digits. Reports more than 30 seconds old or more than 5 seconds ahead of server receipt return `409 HEARTBEAT_STALE`. PostgreSQL stores the reported status and server-generated `lastSeenAt`. An earlier server receipt cannot overwrite a later one. Reports arriving out of client order within the accepted window can still change recorded status. The suggested interval is 10 seconds. Effective status is offline with no contact or contact older than 30 seconds. At exactly 30 seconds the report is still fresh. Existing inventory responses continue to expose recorded status. A disconnected device need not send an offline message, and connectivity provides no LED output evidence.
+
+Heartbeat errors use the section 10 envelope. Invalid IDs or bodies return `400 VALIDATION_ERROR`, invalid or absent credentials return `401 DEVICE_UNAUTHENTICATED`, out-of-scope device IDs return `403 DEVICE_FORBIDDEN`, and an authorized missing or retired device returns `404 DEVICE_NOT_FOUND`. Oversized JSON returns `413 PAYLOAD_TOO_LARGE`. Temporary database failure or missing/invalid hardware provisioning returns `503 SERVICE_UNAVAILABLE`. Unexpected failures return `500 INTERNAL_ERROR`.
 
 Weight-reading delivery over HTTP or MQTT is unresolved; both are proposed alternatives pending team approval. Hardware messages must be deduplicated by device and reading identity/sequence so retries cannot apply the same weight change twice. Process each reading and its weight event, copy inventory transitions, and related borrowing record changes in one database transaction. Enforce at most one open borrowing per `copyId`. If a section has an unresolved weight event, queue subsequent weight changes in sequence for review; do not match them against a potentially stale baseline or silently discard them. After resolution, process queued changes in order only when the baseline is still valid, otherwise flag them for review.
 
@@ -197,6 +267,96 @@ Weight-reading delivery over HTTP or MQTT is unresolved; both are proposed alter
 ```
 
 Commands should be idempotent and expire. Device command acknowledgement states (`accepted`, `completed`, `failed`, `expired`) are command states, not copy statuses. The final LED command capabilities and sensor tolerance require hardware-team approval.
+
+### Phase 3 command polling implementation
+
+The HTTP polling envelope and delivery policy are provisional pending hardware-team confirmation. Send the logical LED UUID and the bearer credential of its provisioned controller. The endpoint accepts no query parameters.
+
+```http
+GET /api/v1/devices/22222222-2222-4222-8222-222222222222/commands
+Authorization: Bearer <provisioned-controller-token>
+```
+
+`200 OK`, with `Cache-Control: no-store`:
+
+```json
+{
+  "items": [
+    {
+      "commandId": "33333333-3333-4333-8333-333333333333",
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "sectionId": "44444444-4444-4444-8444-444444444444",
+      "type": "set_led",
+      "payload": { "state": "on", "durationMs": 10000 },
+      "issuedAt": "2026-12-10T12:00:00Z",
+      "expiresAt": "2026-12-10T12:00:30Z"
+    }
+  ]
+}
+```
+
+An eligible empty queue returns `200 OK` with `{"items":[]}`. The server returns at most 20 eligible commands, ordered by `issuedAt`, then `commandId`, both ascending. A command must target the authorized non-retired LED and its current section, be queued, and have an expiry strictly after server time. This step supports only the current Locate payload shown above. Other payloads and non-queued lifecycle states are excluded. As with Locate, missing or stale heartbeat contact, a recorded offline state, or an error report blocks delivery until a fresh online heartbeat. Polling does not refresh health.
+
+The proposed interval is 1–2 seconds. On network failure or `503`, retry with backoff and jitter. A repeated or concurrent poll can return the same queued `commandId` until acknowledgement or expiry. Firmware must deduplicate by command ID, honor the expiry, and avoid restarting the LED timer on duplicate delivery. This GET neither acknowledges a command nor extends its deadline. Retrieval confirms neither receipt nor execution. Report lifecycle transitions through the acknowledgement endpoint.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid UUID or query parameters supplied. |
+| 401 | `DEVICE_UNAUTHENTICATED` | Missing or invalid bearer credential. |
+| 403 | `DEVICE_FORBIDDEN` | The controller lacks access to the logical device. |
+| 403 | `DEVICE_TYPE_UNSUPPORTED` | The logical device is not an LED. |
+| 404 | `DEVICE_NOT_FOUND` | An authorized device is missing or retired. |
+| 409 | `LED_UNAVAILABLE` | The assigned LED is effectively offline or reporting an error. |
+| 500 | `INTERNAL_ERROR` | Unexpected backend failure. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability or invalid/missing provisioning. |
+
+### Phase 3 command acknowledgement implementation
+
+The HTTP bodies, lifecycle and retry rules below are provisional pending hardware-team confirmation. Send the controller bearer credential for the active logical LED, and use that LED's UUID and its command UUID.
+
+```http
+POST /api/v1/devices/22222222-2222-4222-8222-222222222222/commands/33333333-3333-4333-8333-333333333333/ack
+Authorization: Bearer <provisioned-controller-token>
+Content-Type: application/json
+
+{"status":"accepted"}
+```
+
+Send `{"status":"completed"}`, `{"status":"failed","failureReason":"LED execution failed"}`, or `{"status":"expired"}` for the other outcomes. Only `failed` permits and requires `failureReason`. It must be nonblank printable ASCII, at most 160 characters before trimming. Leading and trailing spaces are trimmed. Use a short generic reason and omit secrets, internal errors and device logs. Unknown JSON fields are rejected. The backend verifies ownership, current section assignment, and the supported Locate command type and payload.
+
+`200 OK` returns the recorded status:
+
+```json
+{"commandId":"33333333-3333-4333-8333-333333333333","status":"accepted"}
+```
+
+| Stored status | New transitions | Retry behavior |
+|---|---|---|
+| `queued` | `accepted` before the deadline with more than the LED duration remaining; `expired` at or after the deadline | Completion or failure requires acceptance first. |
+| `accepted` | `completed` from `acceptedAt + durationMs` until before the deadline; `failed` before the deadline; `expired` at or after the deadline | Retrying `accepted` succeeds only while more than the LED duration remains. It preserves `acceptedAt`. |
+| `completed`, `failed`, `expired` | None | Retrying the identical terminal outcome returns the original status even after the deadline. A failed retry must include the same trimmed reason. A different outcome, including a retry of acceptance, conflicts. |
+
+The existing Locate profile uses a 10-second LED duration and a 30-second command lifetime. The server checks time after acquiring the LED and command locks. At exactly `expiresAt`, a new execution-related acknowledgement is too late and `expired` is permitted. A rejected request leaves the command unchanged. An expired deadline makes queued work ineligible for polling and Locate conflict checks even when the row still has its earlier status. Acknowledgements use server-generated transition timestamps and preserve the original deadline.
+
+The first completion uses `durationMs` from the validated persisted command. Before `acceptedAt + durationMs` the server returns `409 COMMAND_COMPLETION_TOO_EARLY`. It may accept a failure immediately after acceptance. An identical terminal completion retry preserves the recorded result even after expiry.
+
+Polling evaluates eligibility with PostgreSQL time. Locate and acknowledgement use the Node.js process clock. Synchronize backend and database clocks and verify deadline and heartbeat freshness boundaries before split-host deployment. Clock skew can otherwise make those endpoints disagree near a boundary.
+
+The workflow is online heartbeat → public Locate → authenticated poll → successful acceptance → execute and shut off on the local timer → report completion or failure. Before switching on, firmware must confirm acceptance and verify enough time remains for both the timed operation and the final acknowledgement. Network delay can consume that margin after a successful acceptance. Firmware owns output timing and deduplicates by `commandId` so retrying a lost response never restarts the timer. `completed` is a firmware report that the timed operation finished, including automatic shutdown. A late outcome can be rejected despite actual operation. Neither acknowledgement nor deadline rejection verifies current LED output or copy presence. Acknowledgement does not refresh heartbeat or change recorded connectivity. A valid completion or failure can still be recorded while recorded heartbeat health is offline or error.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid identifier or JSON acknowledgement. |
+| 401 | `DEVICE_UNAUTHENTICATED` | Missing or invalid bearer credential. |
+| 403 | `DEVICE_FORBIDDEN`, `DEVICE_TYPE_UNSUPPORTED` | Device outside controller scope or not an LED. |
+| 404 | `DEVICE_NOT_FOUND`, `COMMAND_NOT_FOUND` | Authorized device missing or retired, or command missing or owned by another device. |
+| 409 | `DEVICE_ASSIGNMENT_CHANGED`, `COMMAND_UNSUPPORTED` | Section mismatch or unsupported command type or payload. |
+| 409 | `COMMAND_STATE_CONFLICT` | An invalid transition or a conflicting terminal outcome. |
+| 409 | `COMMAND_EXPIRED`, `COMMAND_NOT_EXPIRED`, `COMMAND_INSUFFICIENT_TIME` | Deadline passed, expiry reported prematurely, or insufficient time remains to accept execution. |
+| 409 | `COMMAND_COMPLETION_TOO_EARLY` | The persisted command duration has not elapsed since acceptance. |
+| 413 | `PAYLOAD_TOO_LARGE` | JSON request body exceeded the parser limit. |
+| 500 | `INTERNAL_ERROR` | Unexpected backend failure. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability or invalid/missing provisioning. |
 
 ## 7. Admin authentication, management, and registration
 

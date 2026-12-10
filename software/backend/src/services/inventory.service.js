@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { effectiveDeviceStatus } from './device.service.js';
 
 const searchableFields = ['title', 'author', 'isbn'];
 const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
@@ -261,9 +262,13 @@ export async function findBookcase(bookcaseId) {
   return bookcase === null ? null : serializeBookcase(bookcase);
 }
 
-function deviceSummary(devices, type) {
+function deviceSummary(devices, type, now) {
   const device = devices.find((record) => record.type === type);
-  return device ? { status: device.status, lastSeenAt: device.lastSeenAt } : null;
+  return device ? {
+    status: device.status,
+    effectiveStatus: effectiveDeviceStatus(device, now),
+    lastSeenAt: device.lastSeenAt,
+  } : null;
 }
 
 export async function findSection(sectionId) {
@@ -288,13 +293,14 @@ export async function findSection(sectionId) {
   if (section === null) return null;
 
   const { shelf: { bookcase, ...shelf }, devices, ...summary } = section;
+  const now = new Date();
   return {
     ...serializeSection(summary),
     bookcase,
     shelf,
     devices: {
-      weightSensor: deviceSummary(devices, 'weight_sensor'),
-      led: deviceSummary(devices, 'led'),
+      weightSensor: deviceSummary(devices, 'weight_sensor', now),
+      led: deviceSummary(devices, 'led', now),
     },
   };
 }

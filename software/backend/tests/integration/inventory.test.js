@@ -278,8 +278,8 @@ test('a refused PostgreSQL connection returns a redacted 503', async () => {
     await once(http, 'listening');
     try {
       const results = [];
-      for (const path of JSON.parse(process.argv[1])) {
-        const response = await fetch('http://127.0.0.1:' + http.address().port + path);
+      for (const [path, method] of JSON.parse(process.argv[1])) {
+        const response = await fetch('http://127.0.0.1:' + http.address().port + path, { method });
         results.push({ status: response.status, body: await response.json() });
       }
       console.log(JSON.stringify(results));
@@ -287,12 +287,12 @@ test('a refused PostgreSQL connection returns a redacted 503', async () => {
       http.close();
       await disconnectDatabase();
     }
-  `, JSON.stringify(inventoryPaths)], {
+  `, JSON.stringify([...inventoryPaths.map((path) => [path, 'GET']), [copyPath(id(301)) + '/locate', 'POST']])], {
     env: { ...process.env, DATABASE_URL: url.toString() }, timeout: 15_000,
   });
   const responses = JSON.parse(result.stdout);
   const diagnostics = result.stderr.trim().split('\n').map((line) => JSON.parse(line));
-  assert.equal(responses.length, inventoryPaths.length);
+  assert.equal(responses.length, inventoryPaths.length + 1);
   for (const response of responses) {
     const error = assertError(response, 503, 'SERVICE_UNAVAILABLE');
     assert.deepEqual(Object.keys(error), ['code', 'message', 'requestId']);
@@ -566,7 +566,8 @@ test('bookcase reads use shared validation and missing-resource errors', async (
   assert.deepEqual(Object.keys(missing), ['code', 'message', 'requestId']);
 });
 
-test('public section details match the hierarchy and expose only recorded device summaries', async () => {
+test('public section details match the hierarchy and expose recorded and effective device status', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(measuredAt) + 31_000 });
   const { body: bookcase } = await read(bookcasePath(id(201)));
   const [left, right] = bookcase.shelves[0].sections;
   const parent = {
@@ -579,8 +580,8 @@ test('public section details match the hierarchy and expose only recorded device
       ...left,
       ...parent,
       devices: {
-        weightSensor: { status: 'online', lastSeenAt: measuredAt },
-        led: { status: 'error', lastSeenAt: null },
+        weightSensor: { status: 'online', effectiveStatus: 'offline', lastSeenAt: measuredAt },
+        led: { status: 'error', effectiveStatus: 'offline', lastSeenAt: null },
       },
     },
   });
@@ -589,7 +590,7 @@ test('public section details match the hierarchy and expose only recorded device
     body: {
       ...right,
       ...parent,
-      devices: { weightSensor: { status: 'offline', lastSeenAt: null }, led: null },
+      devices: { weightSensor: { status: 'offline', effectiveStatus: 'offline', lastSeenAt: null }, led: null },
     },
   });
 });
@@ -703,6 +704,5 @@ test('health still responds and later inventory routes remain absent', async () 
   assert.deepEqual(await read('/api/health'), {
     status: 200, body: { status: 'ok', message: 'Backend is running' },
   });
-  assert.equal((await fetch(origin + copyPath(id(301)) + '/locate', { method: 'POST' })).status, 404);
   assert.equal((await fetch(origin + sectionPath(id(203)) + '/led', { method: 'POST' })).status, 404);
 });

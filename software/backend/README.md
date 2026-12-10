@@ -2,9 +2,87 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The Express application serves `GET /api/health` and public inventory reads for books, copies, assigned copy locations, bookcases, and sections. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
+The Express application serves `GET /api/health` and ten public inventory endpoints for books, copies, assigned copy locations, bookcases, and sections. Section detail includes effective device connectivity. Phase 3 implements public copy Locate and controller-authenticated heartbeat, LED command polling, and command acknowledgement. The [API contract](../../docs/API_CONTRACT.md) marks provisional behavior and future interfaces.
 
 `GET /api/health` reports process liveness. It does not check database readiness. On SIGINT or SIGTERM, the server stops accepting connections, allows up to five seconds for HTTP requests to finish, then closes any remaining HTTP connections and disconnects Prisma. Shutdown has a ten-second overall deadline. Server-side HTTP errors emit a diagnostic with the error code and the same request ID returned to the caller.
+
+## Device heartbeat
+
+Phase 3 implements `POST /api/v1/devices/{deviceId}/heartbeat`. HTTP REST, bearer credentials, a 10-second heartbeat interval, and a 30-second offline threshold are provisional pending hardware-team confirmation. Use HTTPS with certificate validation on deployed networks. A physical Arduino must use the backend's reachable LAN or deployment hostname. Its localhost points to the Arduino itself.
+
+1. Identify the existing non-retired logical device UUIDs assigned to each Arduino. Include each sensor and LED that controller may report. Provision one credential per physical controller.
+2. Generate a 32-byte random token encoded as 64 hex characters. Give the token to the controller using the team's private provisioning channel. The server stores only the SHA-256 digest of the **token text**, including its original casing. For local PowerShell testing, these commands hold the token in memory and print only the digest:
+
+   ```powershell
+   $controllerToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+   $tokenDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($controllerToken))).ToLowerInvariant()
+   $tokenDigest
+   ```
+
+3. Configure the private server environment variable `SMART_BOOKSHELF_DEVICE_CONTROLLERS` with a JSON array, for example `[{"tokenDigest":"<64-character SHA-256 hex digest>","deviceIds":["22222222-2222-4222-8222-222222222222"]}]`. Replace all placeholders and use the exact logical UUIDs. Add more UUIDs to the same entry for a controller with multiple devices. Add entries for other controllers. Keep the token and digest configuration out of Git and logs. Restart the backend after provisioning, rotation, or revocation. Missing or invalid configuration disables hardware authentication while inventory and health still work.
+
+If a logical UUID appears in multiple entries, each listed controller is authorized to act for it. Avoid unintended overlaps. Provision one owner per logical device for normal operation. Agree with the hardware team on any temporary overlap needed for handover or credential rotation before making exclusivity a configuration rule.
+
+From the local lab host, with the server running and the token still in `$controllerToken`, send a fresh report using a provisioned test device:
+
+```powershell
+$deviceId = '22222222-2222-4222-8222-222222222222'
+$heartbeat = @{
+    deviceId = $deviceId
+    status = 'online'
+    firmwareVersion = '1.0.0'
+    reportedAt = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+} | ConvertTo-Json -Compress
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$deviceId/heartbeat" `
+    -Headers @{ Authorization = "Bearer $controllerToken" } -ContentType 'application/json' -Body $heartbeat
+```
+
+A successful `200` returns the logical `deviceId` and UTC `receivedAt`. Synchronize the controller's clock, send a fresh report for each logical device, and use `error` for a detected device fault. Keep one heartbeat in flight per device and send a fresh report on reconnect. Reports more than 30 seconds old or more than 5 seconds in the future return `409 HEARTBEAT_STALE`; correct the clock or generate a fresh report. Check provisioning on `401`, `403`, or `404`. Back off on `503`. Firmware version is validated without persistence. See the [API contract](../../docs/API_CONTRACT.md) for all error codes and the difference between recorded health and effective connectivity.
+
+## Public Locate
+
+Send a bodyless `POST /api/v1/copies/{copyId}/locate` with an available physical copy UUID. The assigned section must have an active LED with a recent online heartbeat. To exercise the route against a disposable lab database, report a fresh online heartbeat for the assigned LED first, then use an available copy in that section:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/copies/$copyId/locate"
+```
+
+`202 Accepted` returns `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. The provisional command requests a 10-second LED duration and expires 30 seconds after issuance. Sequential and concurrent requests for the same LED reuse its equivalent live queued command without extending expiry. An accepted or incompatible live command yields `409 LED_COMMAND_IN_PROGRESS`. Expired and completed commands remain in history.
+
+The public Locate policy assumes a controlled lab network. Deduplication limits outstanding commands for each LED, but successive requests can queue new commands after earlier commands finish or expire. Review the intended exposure and agree on a traffic policy before wider deployment.
+
+Malformed input yields `400 VALIDATION_ERROR`, missing or archived copies yield `404 COPY_NOT_FOUND`, and unavailable copies or LEDs yield the documented `409` errors. A queued command provides no evidence of physical illumination. See the [Locate contract](../../docs/API_CONTRACT.md#phase-3-locate-implementation) for the full error list and provisional policies.
+
+## Device command polling
+
+After reporting a fresh online heartbeat for the authorized LED and queuing Locate for a copy in its section, poll the LED using its provisioned controller credential:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:3000/api/v1/devices/$deviceId/commands" `
+    -Headers @{ Authorization = "Bearer $controllerToken" }
+```
+
+The proposed response has an `items` array with up to 20 queued, unexpired Locate commands ordered by issuance time and command UUID. Each item includes `commandId`, `deviceId`, `sectionId`, `type`, `payload`, `issuedAt`, and `expiresAt`. An empty queue returns `{"items":[]}`. Responses carry `Cache-Control: no-store`. The proposed 1–2 second poll interval, payload profile, limit, and delivery policy await hardware-team confirmation.
+
+Keep heartbeat reporting separate from polling. An offline or faulted LED receives `409 LED_UNAVAILABLE`. Retry transport and temporary service failures with backoff and jitter. Check provisioning on authentication or authorization failures. Duplicate polls can return the same command ID. Firmware must deduplicate and honor expiry. A GET changes neither command lifecycle nor LED state. See the [command polling contract](../../docs/API_CONTRACT.md#phase-3-command-polling-implementation) for full HTTP and JSON examples and error codes.
+
+Keep the backend and PostgreSQL host clocks synchronized. Polling compares deadlines against PostgreSQL time. Locate and acknowledgement use the Node.js process clock. Clock skew can cause disagreement around expiry or heartbeat freshness. Verify synchronization and exercise the boundary before deploying the backend and database on separate hosts.
+
+## Device command acknowledgement
+
+After an authenticated online heartbeat, queue Locate for a copy assigned to that LED and retrieve its command by authenticated polling. Set `$commandId` to the returned UUID, then acknowledge acceptance using the same controller credential:
+
+```powershell
+$ackUri = "http://127.0.0.1:3000/api/v1/devices/$deviceId/commands/$commandId/ack"
+$headers = @{ Authorization = "Bearer $controllerToken" }
+Invoke-RestMethod -Method Post -Uri $ackUri -Headers $headers -ContentType 'application/json' -Body '{"status":"accepted"}'
+```
+
+A `200` returns `commandId` and the recorded `status`. Accepted commands disappear from polling. Once firmware confirms acceptance and sufficient remaining time, it may start the timed LED operation. After successful automatic shutdown, report `{"status":"completed"}` to the same URL. Report `{"status":"failed","failureReason":"LED execution failed"}` for a known failure, or `{"status":"expired"}` once the server deadline has elapsed. Use generic reasons without private values or logs.
+
+Retry a lost response with the same body. Terminal retries preserve the original result. An acceptance retry does not extend the deadline and stops succeeding when the remaining time is insufficient. Deduplicate physical execution by command ID. A successful response records the device's report and does not establish current LED output. Heartbeats remain independent. See the [acknowledgement contract](../../docs/API_CONTRACT.md#phase-3-command-acknowledgement-implementation) for the provisional transition matrix, deadlines, and error codes.
+
+The first completion is eligible from `acceptedAt + durationMs` through the instant before `expiresAt`, using the validated stored payload. An earlier completion returns `409 COMMAND_COMPLETION_TOO_EARLY` and leaves the row unchanged. At the hard deadline a first completion returns `409 COMMAND_EXPIRED`. Failure may be reported before the timer would elapse. An identical completed retry still succeeds after expiry. Elapsed time is a consistency check on the report. It provides no physical output evidence.
 
 ## Public book catalog
 
@@ -38,7 +116,9 @@ Both reads return recorded relationships, including empty collections and any in
 
 ### Section reads
 
-`GET /api/v1/sections/{sectionId}` returns the section hierarchy fields plus its parent `bookcase` and `shelf`, and `devices.weightSensor` and `devices.led`. Each device summary contains recorded `status` and nullable `lastSeenAt`. An unassigned or retired-only device type returns null. Device status is stored inventory data. LED on/off state and live connectivity are outside this response.
+`GET /api/v1/sections/{sectionId}` returns the section hierarchy fields plus its parent `bookcase` and `shelf`, and `devices.weightSensor` and `devices.led`. Each device summary preserves recorded `status` and nullable `lastSeenAt` and adds provisional `effectiveStatus`. Use the latter for connectivity and `lastSeenAt` for last contact. Missing contact or contact older than 30 seconds gives `offline`; contact at exactly 30 seconds is fresh. A missing or retired-only assignment returns null. The read uses one server timestamp for both devices and does not update the database. Bookcase hierarchy responses keep their existing shape.
+
+For example, a device can return `{"status":"online","effectiveStatus":"offline","lastSeenAt":"2026-12-10T12:00:29.000Z"}` when the clock is `2026-12-10T12:01:00Z`. Connectivity and acknowledgements provide no current LED output field. A heartbeat extension and a per-command status read remain unapproved proposals. See the [API contract](../../docs/API_CONTRACT.md) for section response and frontend integration details.
 
 `GET /api/v1/sections/{sectionId}/copies` lists non-archived copies assigned to that section in the shared public-copy format. It returns `items` and `nextCursor`, sorts by ascending `copyId`, and takes `limit` from 1 to 100 (default 20) and a cursor specific to the section. An existing section with no active copies returns an empty page. Invalid input returns `400 VALIDATION_ERROR`, and a missing section returns `404 SECTION_NOT_FOUND`. Unknown measurements stay null regardless of assigned copies. The section detail shape and copy pagination are provisional pending frontend agreement.
 
@@ -149,6 +229,14 @@ Repeat execution reuses matching fixtures without overwriting their states. To c
 Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify both migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
 
 Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
+
+Run the heartbeat integration suite in the same disposable setup with `node --test tests/integration/device.test.js`, serially with the inventory and database suites. It creates its own logical devices and credentials and protects the target with the same database guard.
+
+Run `node --test tests/integration/locate.test.js` in the same disposable setup, serially with the other write suites. It verifies the persisted command, concurrent deduplication, redacted errors, and unchanged inventory and device records.
+
+Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies polling and the simulated heartbeat → Locate → polling → acknowledgement workflow, including retries, concurrency and exact deadline boundaries. The simulator tests HTTP and PostgreSQL behavior without physical hardware.
+
+Run `node --test tests/integration/section-status.test.js` in the same disposable setup to verify the effective-status boundary, reconnection, public response shape, and read-only behavior.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
