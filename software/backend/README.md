@@ -39,6 +39,29 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$devic
 
 A successful `200` returns the logical `deviceId` and UTC `receivedAt`. Synchronize the controller's clock, send a fresh report for each logical device, and use `error` for a detected device fault. Keep one heartbeat in flight per device and send a fresh report on reconnect. Reports more than 30 seconds old or more than 5 seconds in the future return `409 HEARTBEAT_STALE`; correct the clock or generate a fresh report. Check provisioning on `401`, `403`, or `404`. Back off on `503`. Firmware version is validated without persistence. See the [API contract](../../docs/API_CONTRACT.md) for all error codes and the difference between recorded health and effective connectivity.
 
+## Weight reading ingestion
+
+Phase 4 implements authenticated `POST /api/v1/devices/{deviceId}/readings`. Provision the controller for the logical weight sensor UUID, then use its exact configured section UUID and source `sensorId`. The Arduino must use a network-reachable address. Keep its clock synchronized and use HTTPS for deployment. On the local backend host, with the provisioned values in the PowerShell variables:
+
+```powershell
+$reading = @{
+    readingId = 'sensor-a-1042'
+    deviceId = $deviceId
+    sectionId = $sectionId
+    sensorId = $sensorId
+    weightGrams = 846.2
+    stable = $true
+    sequence = 1042
+    measuredAt = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+} | ConvertTo-Json -Compress
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$deviceId/readings" `
+    -Headers @{ Authorization = "Bearer $controllerToken" } -ContentType 'application/json' -Body $reading
+```
+
+Use the next sequence for an existing stream. New submissions return `201` with the database-generated `readingId`, original `deviceMessageId`, server `receivedAt`, and `processingStatus`. An identical retry returns `200` with the original identifiers and receipt time. Resend the same serialized body after a timeout. Persist unacknowledged messages and the contiguous sequence counter across reboot. A sequence conflict or gap must be resolved before proceeding. There is no automatic counter reset.
+
+Use nonnegative grams as a plain JSON decimal with up to three fractional digits. The provisional capacity is configurable through `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and update measured section weight; unstable observations are ignored for processing and still consume their sequence. Unsafe timing is retained for review and requires reconciliation. Active registration readings are also held for review. Verified baselines and inventory remain untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
+
 ## Public Locate
 
 Send a bodyless `POST /api/v1/copies/{copyId}/locate` with an available physical copy UUID. The assigned section must have an active LED with a recent online heartbeat. To exercise the route against a disposable lab database, report a fresh online heartbeat for the assigned LED first, then use an available copy in that section:
@@ -237,6 +260,8 @@ Run `node --test tests/integration/locate.test.js` in the same disposable setup,
 Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies polling and the simulated heartbeat → Locate → polling → acknowledgement workflow, including retries, concurrency and exact deadline boundaries. The simulator tests HTTP and PostgreSQL behavior without physical hardware.
 
 Run `node --test tests/integration/section-status.test.js` in the same disposable setup to verify the effective-status boundary, reconnection, public response shape, and read-only behavior.
+
+Run `node --test tests/integration/weight-reading.test.js` serially in the same disposable setup to verify ingestion, retries, sequence continuity, review handling, rollback, and baseline protection.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 

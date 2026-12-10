@@ -2,9 +2,24 @@ import { sendError } from '../middleware/error-handler.js';
 import { recordHeartbeat } from '../services/device.service.js';
 import { acknowledgeDeviceCommand, listQueuedLedCommands } from '../services/device-command.service.js';
 import { isInventoryId } from '../services/inventory.service.js';
+import { ingestWeightReading, parseReadingNumbers } from '../services/weight-reading.service.js';
 
 const fields = new Set(['deviceId', 'firmwareVersion', 'status', 'reportedAt']);
 const liveStatuses = new Set(['online', 'error']);
+const readingFields = new Set([
+  'readingId', 'deviceId', 'sectionId', 'sensorId', 'weightGrams', 'stable', 'sequence', 'measuredAt',
+]);
+const sourceIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const readingErrors = {
+  VALIDATION_ERROR: [400, 'Weight exceeds the configured measurement capacity.'],
+  DEVICE_NOT_FOUND: [404, 'Device not found.'],
+  DEVICE_TYPE_UNSUPPORTED: [403, 'Only weight sensors can submit readings.'],
+  DEVICE_ASSIGNMENT_CHANGED: [409, 'The reading does not match the device assignment.'],
+  SENSOR_NOT_CONFIGURED: [409, 'The weight sensor is not configured.'],
+  READING_ID_CONFLICT: [409, 'The message ID already identifies a different reading.'],
+  READING_SEQUENCE_CONFLICT: [409, 'The reading sequence has already been consumed.'],
+  READING_SEQUENCE_GAP: [409, 'An earlier reading sequence is missing.'],
+};
 const acknowledgementStatuses = new Set(['accepted', 'completed', 'failed', 'expired']);
 const acknowledgementErrors = {
   DEVICE_NOT_FOUND: [404, 'Device not found.'],
@@ -74,6 +89,47 @@ function parseReportedAt(value) {
   const normal = `${parts[1]}.${(parts[2] ?? '').padEnd(3, '0')}Z`;
   const parsed = new Date(normal);
   return Number.isFinite(parsed.getTime()) && parsed.toISOString() === normal ? parsed : null;
+}
+
+export async function postWeightReading(request, response) {
+  const { device, deviceReceivedAt: receivedAt } = response.locals;
+  if (device.type !== 'weight_sensor') {
+    return sendError(response, 403, 'DEVICE_TYPE_UNSUPPORTED', 'Only weight sensors can submit readings.');
+  }
+  const body = request.body;
+  if (!request.is('application/json') || !body || Array.isArray(body) ||
+      typeof body !== 'object' || Object.keys(body).length !== readingFields.size ||
+      Object.keys(body).some((field) => !readingFields.has(field)) ||
+      typeof body.deviceId !== 'string' || body.deviceId.toLowerCase() !== device.deviceId ||
+      typeof body.sectionId !== 'string' || !isInventoryId(body.sectionId) ||
+      typeof body.readingId !== 'string' || !sourceIdentifier.test(body.readingId) ||
+      typeof body.sensorId !== 'string' || !sourceIdentifier.test(body.sensorId) ||
+      typeof body.stable !== 'boolean') {
+    return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid weight reading payload.');
+  }
+
+  const numbers = parseReadingNumbers(body);
+  const measuredAt = parseReportedAt(body.measuredAt);
+  if (!numbers || !measuredAt) {
+    return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid weight, sequence, or measurement timestamp.');
+  }
+  const sectionId = body.sectionId.toLowerCase();
+  if (sectionId !== device.sectionId) {
+    return sendError(response, 409, 'DEVICE_ASSIGNMENT_CHANGED', 'The reading does not match the device assignment.');
+  }
+  const { weightGrams, weightMilligrams, sequence } = numbers;
+  const result = await ingestWeightReading({
+    deviceId: device.deviceId, sectionId, deviceMessageId: body.readingId, sensorId: body.sensorId,
+    weightGrams, stable: body.stable, sequence, measuredAt, receivedAt,
+  }, weightMilligrams);
+  if (result.error === 'READING_SERVICE_UNAVAILABLE') {
+    return sendError(response, 503, 'SERVICE_UNAVAILABLE', 'Weight reading ingestion is unavailable.');
+  }
+  if (result.error) {
+    const [status, message] = readingErrors[result.error];
+    return sendError(response, status, result.error, message);
+  }
+  return response.status(result.created ? 201 : 200).json(result.reading);
 }
 
 export async function postHeartbeat(request, response) {

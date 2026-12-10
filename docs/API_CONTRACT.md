@@ -213,7 +213,7 @@ Hardware messages go through the shared backend. **HTTP and MQTT over TLS are pr
 
 | Proposed operation | Access | Purpose |
 |---|---|---|
-| `POST /devices/{deviceId}/readings` | Device-authenticated | Submit a stable section weight reading. |
+| `POST /devices/{deviceId}/readings` | Device-authenticated | Persist a weight-sensor submission and report its processing disposition. |
 | `POST /devices/{deviceId}/heartbeat` | Device-authenticated | Report device liveness and firmware/device health. |
 | `GET /devices/{deviceId}/commands` | Device-authenticated | Poll pending commands if required by the selected transport. |
 | `POST /devices/{deviceId}/commands/{commandId}/ack` | Device-authenticated | Acknowledge command result when using HTTP. |
@@ -231,7 +231,42 @@ Hardware messages go through the shared backend. **HTTP and MQTT over TLS are pr
 }
 ```
 
-Every section reading comes from its one assigned weight sensor. The backend compares stable readings to the section baseline and evaluates differences against individual active copy weights and combinations of registered weights. A reading identifies a possible weight event, not by itself proof of a copy's identity. Sequence/reading IDs support deduplication.
+Every section reading comes from its one assigned weight sensor. The planned matching workflow compares stable readings to a verified baseline and evaluates individual registered weights and combinations. A reading identifies a possible weight event and provides no copy identity by itself.
+
+### Phase 4 weight-reading ingestion
+
+The HTTP request, bounds, ordering and receipt below are provisional pending hardware-team confirmation. Send the controller bearer token and JSON to `POST /api/v1/devices/{deviceId}/readings`. The path and body UUID must identify the same active logical weight sensor. The submitted `sectionId` and `sensorId` must match its live provisioning. The message and sensor identifiers use 1–128 characters, starting with an ASCII letter or digit and allowing letters, digits, dot, underscore, colon and hyphen thereafter. All fields in the request example above are required. Unknown fields are rejected.
+
+- `weightGrams` is a nonnegative plain JSON decimal literal with up to three fractional digits and nine whole-number digits, without an exponent. The service validates the original literal and persists the exact decimal. `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` sets the inclusive capacity in that format. It defaults to `20000` grams for local testing. These values are provisional software settings. Capacity and precision for physical hardware require calibration.
+- `readingId` in the request is an opaque hardware message ID and is stored as `deviceMessageId`. The server generates an independent UUID for the persisted reading. `sequence` is a plain nonnegative JSON safe integer, stored as PostgreSQL BigInt. The first accepted reading for a logical device may start at any valid sequence. Later new submissions must be contiguous, including unstable or review-required readings. A gap or reuse of a sequence with a different message is rejected before persistence.
+- `measuredAt` uses UTC with a trailing `Z` and up to three fractional-second digits. `receivedAt` is the server receipt time. The provisional window includes reports up to 120 seconds old and 5 seconds ahead. A structurally valid new message outside that window, or older than the last trustworthy sensor timestamp or current section observation, is stored as `review_required`. It consumes its sequence, leaves the last trustworthy observation and baseline intact, and sets `requiresReconciliation`. A later trustworthy observation may refresh the observed weight while reconciliation is still required. Equal timestamps are allowed when sequence advances.
+- A timely, ordered stable reading is `queued` and updates the latest measured section weight and its timestamp. A timely, ordered unstable reading is `ignored` and leaves that measurement unchanged. A timely stable reading during active registration is retained as `review_required` and leaves the observation and baseline unchanged. Active registration alone does not set the reconciliation flag. Registration readings must be explicitly classified before future processing.
+
+`201 Created` returns the durable receipt:
+
+```json
+{
+  "readingId": "55555555-5555-4555-8555-555555555555",
+  "deviceMessageId": "device-01-1042",
+  "processingStatus": "queued",
+  "receivedAt": "2026-12-10T12:00:00.250Z"
+}
+```
+
+An identical, still-authorized retry returns `200 OK` with the original UUID and receipt timestamp and the current processing status, even after the freshness window. Resend the original payload after a timeout or temporary failure. Persist unacknowledged messages and the sequence counter across reboot, and resend missing messages before newer messages. There is no automatic stream reset or production reconciliation endpoint. If continuity cannot be restored, stop the stream and arrange controlled reconciliation. This ingestion step leaves the verified baseline, heartbeat, inventory, and borrowing state unchanged. It creates no events or confirmed associations.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Malformed UUID, body, timestamp, weight, or sequence. Includes over-capacity weight. |
+| 401 | `DEVICE_UNAUTHENTICATED` | Missing or invalid bearer credential. |
+| 403 | `DEVICE_FORBIDDEN`, `DEVICE_TYPE_UNSUPPORTED` | Device outside controller scope or ineligible device type. |
+| 404 | `DEVICE_NOT_FOUND` | An authorized device is missing or retired. |
+| 409 | `DEVICE_ASSIGNMENT_CHANGED`, `SENSOR_NOT_CONFIGURED` | Section or source ID mismatch, or missing configured sensor ID. |
+| 409 | `READING_ID_CONFLICT`, `READING_SEQUENCE_CONFLICT`, `READING_SEQUENCE_GAP` | Conflicting message reuse, sequence already consumed, or missing preceding submission. |
+| 413 | `PAYLOAD_TOO_LARGE` | JSON parser size limit exceeded. |
+| 500 / 503 | `INTERNAL_ERROR` / `SERVICE_UNAVAILABLE` | Unexpected backend failure, temporary database unavailability, or invalid provisioning/capacity configuration. |
+
+An accepted `review_required` receipt is durable evidence for review. A rejected request creates no reading.
 
 ```json
 {
