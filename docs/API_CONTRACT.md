@@ -1,0 +1,644 @@
+# Smart Bookshelf API Contract
+
+**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. These routes describe the interface for parallel development; they are not implemented endpoints.
+
+## 1. API overview and base URL
+
+The React frontend and Arduino Nano RP2040 Connect use one Node.js/Express backend and one shared database. Hardware does not access the database directly. The backend is the source of truth for book metadata, physical copies, sections, weight events, and borrowings.
+
+- Proposed local base URL: `http://localhost:3000/api/v1`; deployments use their HTTPS origin with the same `/api/v1` prefix.
+- Existing backend health check: `GET /api/health` (outside this proposed contract).
+- Requests and responses are JSON. Timestamps are ISO 8601 UTC strings.
+- IDs are opaque strings; UUIDs are proposed.
+- Only administrators authenticate. Public book browsing, pending removals, candidate selection, borrowing confirmation, history, and locate requests do not require a reader account.
+- The Parallel Development Plan sketches `/api/books`, `/api/borrowings/...`, `/api/admin/...`, hardware routes under `/api/hardware/...`, snake_case fields (for example `copy_id`, `borrower_name`, and `weight_g`), a `books` response envelope, and Socket.IO event names such as `weight_event.review_required`. This contract instead uses `/api/v1/...`, camelCase fields, paginated `items` envelopes, device-scoped routes, and the event names listed below. These path, payload, envelope, and event-name differences are **proposals requiring team approval** before implementation; neither naming convention is frozen.
+- The database schema, weight calibration/tolerance, device authentication, and device provisioning remain unresolved.
+
+### Resource identity and status vocabulary
+
+`Book` is bibliographic metadata. `BookCopy` is one physical item and is the identity used for locating, borrowing, returning, and weight matching.
+
+```json
+{
+  "bookId": "book-uuid",
+  "title": "The Left Hand of Darkness",
+  "author": "Ursula K. Le Guin",
+  "isbn": "9780441478125"
+}
+```
+
+```json
+{
+  "copyId": "copy-uuid",
+  "bookId": "book-uuid",
+  "sectionId": "section-a-uuid",
+  "registeredWeight": 312.4,
+  "status": "available",
+  "archive": {
+    "archivedAt": null,
+    "archivedByAdminId": null,
+    "reason": null
+  }
+}
+```
+
+`BookCopy.status` has exactly these values: `available`, `awaiting_borrower_name`, `borrowed`, `archived`. An ambiguous or unmatched reading is a **weight event resolution status**, never a book-copy status. `sectionId` is the copy's original assigned section. A return is automatic only when the match is unambiguous and detected in that same section. A return detected in a different section is flagged for review; the system does not automatically change the assigned `sectionId`.
+
+Each bookcase may contain multiple shelves with unique shelf numbers within that bookcase. Every shelf has exactly two sections (`position` 1 and `position` 2), with distinct sides (`left` and `right`) unique within that shelf. Each section has exactly one weight sensor and one overhead LED, and may contain multiple copies.
+
+## 2. Books and BookCopies API
+
+| Method and path | Access | Purpose |
+|---|---|---|
+| `GET /books` | Public | Search/list metadata using `q`, `limit`, and `cursor`. |
+| `GET /books/{bookId}` | Public | Read book metadata. |
+| `POST /books` | Admin | Create book metadata without registering a physical copy. |
+| `PATCH /books/{bookId}` | Admin | Update title, author, or ISBN. |
+| `GET /books/{bookId}/copies` | Public | List physical copies for a book. |
+| `GET /copies` | Public | List copies; may filter by `bookId`, `sectionId`, and approved copy `status`. |
+| `GET /copies/{copyId}` | Public | Read one physical copy. |
+| `POST /copies/{copyId}/archive` | Admin | Archive a copy and set its archive information. |
+| `PATCH /copies/{copyId}` | Admin | Make an audited inventory correction, such as changing its assigned section. |
+
+Normal registration uses the weight-based workflow in section 7; it does not accept a manually entered `registeredWeight`. Admin inventory corrections remain protected and should be auditable. Archiving sets `status` to `archived`; it does not erase the copy or its borrowing history. An archived copy cannot be borrowed, located, or used as an active weight match.
+
+## 3. Bookcases, shelves, and sections API
+
+| Method and path | Access | Purpose |
+|---|---|---|
+| `GET /bookcases` | Public | List bookcases and their shelf/section hierarchy. |
+| `GET /bookcases/{bookcaseId}` | Public | Read one bookcase hierarchy. |
+| `POST /bookcases` | Admin | Create a bookcase. |
+| `PATCH /bookcases/{bookcaseId}` | Admin | Rename a bookcase. |
+| `DELETE /bookcases/{bookcaseId}` | Admin | Delete an empty bookcase. |
+| `POST /bookcases/{bookcaseId}/shelves` | Admin | Create a shelf with exactly two sections. |
+| `PATCH /shelves/{shelfId}` | Admin | Update shelf label/order. |
+| `DELETE /shelves/{shelfId}` | Admin | Delete an empty shelf and its sections. |
+| `GET /sections/{sectionId}` | Public | Read section location, sensor/LED state, and known copies. |
+| `GET /sections/{sectionId}/copies` | Public | List copies currently known in the section. |
+| `PATCH /sections/{sectionId}` | Admin | Make an audited section/device-assignment correction. |
+
+The backend rejects shelf changes that would leave other than exactly two sections. A section cannot have a second weight sensor or overhead LED. A missing or stale weight reading is not proof that a section is empty.
+
+## 4. Book-copy location and LED control API
+
+| Method and path | Access | Purpose |
+|---|---|---|
+| `GET /copies/{copyId}/location` | Public | Return the physical copy's known location and verification time. |
+| `POST /copies/{copyId}/locate` | Public | Request the overhead LED for that copy's section. |
+| `POST /sections/{sectionId}/led` | Admin | Set/cancel the section LED for maintenance. |
+
+Location and LED requests use `copyId`, not `bookId`, because a title may have multiple physical copies in different sections. Locate enqueues a command; acceptance does not mean the LED has already illuminated. A copy with no known current section cannot be located.
+
+```json
+{
+  "copyId": "copy-uuid",
+  "book": {
+    "bookId": "book-uuid",
+    "title": "The Left Hand of Darkness",
+    "author": "Ursula K. Le Guin",
+    "isbn": "9780441478125"
+  },
+  "sectionId": "section-a-uuid",
+  "status": "available",
+  "lastVerifiedAt": "2026-12-10T12:00:00Z"
+}
+```
+
+`POST /copies/{copyId}/locate` returns `202 Accepted` with `{ "commandId": "command-uuid", "status": "queued" }`.
+
+## 5. Weight events, borrowing confirmation, and public history
+
+| Method and path | Access | Purpose |
+|---|---|---|
+| `GET /borrowings/pending` | **Public** | Retrieve outstanding removal detections, including unique pending borrowings and unresolved removal candidates. Persists in the shared database across refresh/reconnect. |
+| `POST /weight-events/{weightEventId}/select-copies` | Public | Select the matching combination of physical copies for an ambiguous removal. |
+| `POST /borrowings/{borrowingId}/confirm` | Public | Add the mandatory borrower name to the existing pending borrowing. |
+| `GET /borrowings/{borrowingId}` | Public | Read a borrowing lifecycle record. |
+| `GET /borrowings/history` | Public | Read public borrowing history; supports `copyId`, `from`, `to`, `limit`, and `cursor`. |
+| `POST /admin/weight-events/{weightEventId}/resolve` | Admin | Resolve an unmatched/ambiguous event or correct inventory. |
+| `POST /admin/borrowings/{borrowingId}/cancel` | Admin | Correct an invalid borrowing/detection with an audit trail. |
+
+Weight events have a separate `resolutionStatus`: `awaiting_candidate_selection`, `unmatched`, `awaiting_admin_resolution`, `resolved`, or `dismissed`. Weight matching evaluates both individual registered weights and combinations of weights for multiple physical copies. A weight event can therefore identify multiple copies. If exactly one combination matches, it can be resolved automatically; if more than one combination matches, the event is ambiguous and the system must not guess. Public users can select the correct candidate combination for an ambiguous **removal**; this is not an inventory correction. Administrative corrections remain admin-only. An open borrowing is one whose `returnedAt` is null and whose lifecycle is `awaiting_borrower_name` or `borrowed`; at most one such record may exist per `copyId`.
+
+For a uniquely matched removal combination, create one pending borrowing record per detected physical copy, all linked to the same `weightEventId` and `removedAt`; change each copy's status to `awaiting_borrower_name`. For an ambiguous removal, the public selects one matching combination; resolving the event then creates one pending borrowing record per selected copy. Each copy can have only one open borrowing at a time. Confirmation requires a non-empty `borrowerName`, updates the existing record, sets `confirmedAt`, and changes that copy's status to `borrowed`. It must not create another borrowing.
+
+Automatically process a return only if the matching copy (or uniquely matched combination of copies) is unambiguous **and** the weight increase is detected in each copy's original assigned section. If a copy appears to return in another section, flag the event for review, leave the borrowing open, and do not change the copy status or assigned `sectionId`. Ambiguous or unmatched returns also require review and must not automatically change copy status.
+
+If a uniquely matched copy returns to its original section before the borrower name is supplied, the backend automatically closes the existing pending borrowing, preserves `removedAt`, leaves `confirmedAt` null, sets `returnedAt`, and changes the copy status to `available`. The lifecycle value for that record is `returned_unconfirmed`. For a confirmed loan, a matching return in the original section sets `returnedAt`, closes the borrowing, and changes the copy to `available`; its `sectionId` remains unchanged. Borrowing lifecycle values are not BookCopy statuses.
+
+`GET /borrowings/pending` remains the durable source of truth after refresh or lost real-time connection. Its `items` can contain a `type: "borrowing"` entry for a uniquely matched removal combination (one item per copy), or `type: "weight_event"` for an ambiguous/unmatched removal. Public borrowing history includes borrower names as shown in the V4.2 prototype; this public exposure is intentional and should be reviewed before deployment.
+
+## 6. Hardware weight readings and device commands
+
+Hardware messages go through the shared backend. **HTTP and MQTT over TLS are proposed alternatives for hardware communication; the choice is unresolved and requires team approval.** Broker, topic names, payload authentication, retry strategy, device provisioning, and device credentials also need approval. Devices never connect directly to the database.
+
+| Proposed operation | Access | Purpose |
+|---|---|---|
+| `POST /devices/{deviceId}/readings` | Device-authenticated | Submit a stable section weight reading. |
+| `POST /devices/{deviceId}/heartbeat` | Device-authenticated | Report device liveness and firmware/device health. |
+| `GET /devices/{deviceId}/commands` | Device-authenticated | Poll pending commands if required by the selected transport. |
+| `POST /devices/{deviceId}/commands/{commandId}/ack` | Device-authenticated | Acknowledge command result when using HTTP. |
+
+```json
+{
+  "readingId": "device-01-1042",
+  "deviceId": "device-01",
+  "sectionId": "section-a-uuid",
+  "sensorId": "sensor-a",
+  "weightGrams": 846.2,
+  "stable": true,
+  "sequence": 1042,
+  "measuredAt": "2026-12-10T12:00:00Z"
+}
+```
+
+Every section reading comes from its one assigned weight sensor. The backend compares stable readings to the section baseline and evaluates differences against individual active copy weights and combinations of registered weights. A reading identifies a possible weight event, not by itself proof of a copy's identity. Sequence/reading IDs support deduplication.
+
+```json
+{
+  "deviceId": "device-01",
+  "firmwareVersion": "1.0.0",
+  "status": "online",
+  "reportedAt": "2026-12-10T12:00:00Z"
+}
+```
+
+`POST /devices/{deviceId}/heartbeat` responds with `200 OK`, for example `{ "deviceId": "device-01", "receivedAt": "2026-12-10T12:00:00Z" }`.
+
+Weight-reading delivery over HTTP or MQTT is unresolved; both are proposed alternatives pending team approval. Hardware messages must be deduplicated by device and reading identity/sequence so retries cannot apply the same weight change twice. Process each reading and its weight event, copy inventory transitions, and related borrowing record changes in one database transaction. Enforce at most one open borrowing per `copyId`. If a section has an unresolved weight event, queue subsequent weight changes in sequence for review; do not match them against a potentially stale baseline or silently discard them. After resolution, process queued changes in order only when the baseline is still valid, otherwise flag them for review.
+
+```json
+{
+  "commandId": "command-uuid",
+  "deviceId": "device-01",
+  "sectionId": "section-a-uuid",
+  "type": "set_led",
+  "payload": { "state": "on", "durationMs": 10000 },
+  "issuedAt": "2026-12-10T12:00:01Z",
+  "expiresAt": "2026-12-10T12:00:31Z"
+}
+```
+
+Commands should be idempotent and expire. Device command acknowledgement states (`accepted`, `completed`, `failed`, `expired`) are command states, not copy statuses. The final LED command capabilities and sensor tolerance require hardware-team approval.
+
+## 7. Admin authentication, management, and registration
+
+Only the administrator signs in. Readers do not need accounts.
+
+| Method and path | Access | Purpose |
+|---|---|---|
+| `POST /admin/auth/login` | Public | Exchange admin credentials for an access token. |
+| `GET /admin/me` | Admin token | Return the authenticated admin profile. |
+| `POST /admin/auth/logout` | Admin token | Revoke the current session/token, if supported. |
+| `GET /admin/dashboard` | Admin token | Return inventory, device health, and borrowing summaries. |
+| `GET /admin/devices` | Admin token | List registered devices and health/last-seen status. |
+| `POST /admin/devices` | Admin token | Register a device and associate it with a section. |
+| `PATCH /admin/devices/{deviceId}` | Admin token | Update device assignment/status. |
+| `DELETE /admin/devices/{deviceId}` | Admin token | Retire a device. |
+| `GET /admin/weight-events` | Admin token | Review unresolved and historical weight events; filter by `resolutionStatus`, `sectionId`, and time range. |
+| `GET /admin/weight-events/{weightEventId}` | Admin token | Review one weight event, its candidate combinations, readings, and resolution history. |
+| `POST /admin/sections/{sectionId}/registrations` | Admin token | Start normal physical-copy registration and capture the stable pre-add weight. |
+| `POST /admin/registrations/{registrationId}/complete` | Admin token | Signal that one book has been placed; capture the next stable weight. |
+| `GET /admin/registrations/{registrationId}` | Admin token | Read registration progress/result. |
+
+Admin tokens are sent as `Authorization: Bearer <token>`. Token format/lifetime and logout implementation are proposed and unresolved. Do not expose admin or device credentials to public clients.
+
+Registration is admin-only and a separate operating mode from automatic return detection:
+
+1. Start registration for a section, identifying either existing book metadata with `bookId` or new metadata (`title`, `author`, `isbn`). The backend waits for and stores a stable section weight **before** the new physical book is added.
+2. After the baseline is returned, the administrator adds one copy and calls the completion endpoint.
+3. The backend takes the next stable section reading and calculates `registeredWeight = afterWeightGrams - beforeWeightGrams`. It creates a BookCopy only for a valid positive difference and returns its `copyId`. Normal registration does not ask an administrator to type a weight.
+4. While a registration session is active, its weight change is attributed to registration, not interpreted as a borrow or return. Registration must not run concurrently with another registration or return matching in the same section.
+
+Registration state values such as `awaiting_baseline`, `awaiting_book`, `awaiting_stable_reading`, `completed`, and `failed` are registration-session states, not BookCopy statuses. Manual weight entry, if ever needed for a correction, is not the normal registration workflow and must be an explicit, audited admin action.
+
+## 8. Real-time events
+
+**Real-time transport is unresolved. SSE at `GET /events` and Socket.IO are proposed alternatives** for backend-to-frontend updates, pending team approval. Hardware communication is separate (section 6). The selected transport should support reconnect; events notify clients but do not replace persisted API resources.
+
+The frontend subscribes on app load. No prior search is needed to show a removal, and the frontend also fetches `GET /borrowings/pending` on load/reconnect so events missed while disconnected are recovered.
+
+| Event | When | Minimum data |
+|---|---|---|
+| `removal.detected` | A stable weight decrease indicates a removal | `weightEventId`, `sectionId`, `removedAt`, `resolutionStatus`, `candidateCombinations` of `copyId` values |
+| `borrowing.pending` | A unique removal creates a pending borrowing | `borrowingId`, `copyId`, `removedAt`, `lifecycleStatus` |
+| `borrowing.confirmed` | Borrower name confirms an existing pending record | `borrowingId`, `copyId`, `confirmedAt` |
+| `copy.returned` | An unambiguous return closes a borrowing | `borrowingId`, `copyId`, `sectionId`, `returnedAt` |
+| `weight-event.resolution-required` | A removal is ambiguous/unmatched, or a return is not unambiguous | `weightEventId`, `sectionId`, `direction`, `resolutionStatus`, `candidateCombinations` |
+| `registration.completed` | The measured registration creates a copy | `registrationId`, `copyId`, `registeredWeight` |
+| `inventory.updated` | Known copy/section inventory changes | `sectionId`, affected `copyId` values |
+| `device.status_changed` | A device goes online/offline or reports an error | `deviceId`, `sectionId`, status |
+| `command.status_changed` | A device command changes state | `commandId`, status |
+
+Example SSE frame:
+
+```text
+id: event-uuid
+event: borrowing.pending
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","removedAt":"2026-12-10T12:00:02Z","lifecycleStatus":"awaiting_borrower_name"}
+```
+
+## 9. Request and response JSON examples
+
+### Public catalog and inventory responses
+
+`GET /books?limit=2`
+
+```json
+{
+  "items": [
+    {
+      "bookId": "book-uuid",
+      "title": "The Left Hand of Darkness",
+      "author": "Ursula K. Le Guin",
+      "isbn": "9780441478125",
+      "availability": { "availableCopies": 1, "activeCopies": 2 },
+      "copies": [
+        { "copyId": "copy-uuid", "sectionId": "section-a-uuid", "status": "available" },
+        { "copyId": "copy-2", "sectionId": "section-b-uuid", "status": "borrowed" }
+      ]
+    },
+    {
+      "bookId": "book-2",
+      "title": "A Wizard of Earthsea",
+      "author": "Ursula K. Le Guin",
+      "isbn": "9780547773742",
+      "availability": { "availableCopies": 1, "activeCopies": 1 },
+      "copies": [
+        { "copyId": "copy-3", "sectionId": "section-c-uuid", "status": "available" }
+      ]
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+`availability.availableCopies` counts copies whose status is `available`; `activeCopies` excludes archived copies. Each listed copy includes its physical ID and assigned section. For complete section details and current measured section weight, use `GET /copies` or `GET /bookcases`.
+
+`GET /copies?limit=2`
+
+```json
+{
+  "items": [
+    {
+      "copyId": "copy-uuid",
+      "bookId": "book-uuid",
+      "book": { "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
+      "sectionId": "section-a-uuid",
+      "registeredWeight": 312.4,
+      "status": "available",
+      "archive": { "archivedAt": null, "archivedByAdminId": null, "reason": null },
+      "section": {
+        "bookcaseId": "case-uuid",
+        "bookcaseName": "Bookcase A",
+        "shelfNumber": 1,
+        "side": "left",
+        "currentWeightGrams": 846.2,
+        "weightMeasuredAt": "2026-12-10T12:00:00Z"
+      }
+    },
+    {
+      "copyId": "copy-2",
+      "bookId": "book-uuid",
+      "book": { "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
+      "sectionId": "section-b-uuid",
+      "registeredWeight": 315.0,
+      "status": "borrowed",
+      "archive": { "archivedAt": null, "archivedByAdminId": null, "reason": null },
+      "section": {
+        "bookcaseId": "case-uuid",
+        "bookcaseName": "Bookcase A",
+        "shelfNumber": 1,
+        "side": "right",
+        "currentWeightGrams": 503.7,
+        "weightMeasuredAt": "2026-12-10T12:00:00Z"
+      }
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+`GET /bookcases`
+
+```json
+{
+  "items": [
+    {
+      "bookcaseId": "case-uuid",
+      "name": "Bookcase A",
+      "shelves": [
+        {
+          "shelfId": "shelf-uuid",
+          "shelfNumber": 1,
+          "sections": [
+            {
+              "sectionId": "section-a-uuid",
+              "position": 1,
+              "side": "left",
+              "currentWeightGrams": 846.2,
+              "weightMeasuredAt": "2026-12-10T12:00:00Z",
+              "copies": [
+                { "copyId": "copy-uuid", "bookId": "book-uuid", "title": "The Left Hand of Darkness", "status": "available" }
+              ]
+            },
+            {
+              "sectionId": "section-b-uuid",
+              "position": 2,
+              "side": "right",
+              "currentWeightGrams": 503.7,
+              "weightMeasuredAt": "2026-12-10T12:00:00Z",
+              "copies": [
+                { "copyId": "copy-2", "bookId": "book-uuid", "title": "The Left Hand of Darkness", "status": "borrowed" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+The bookcase response has both distinct section sides for each shelf and includes the latest measured section weight and copy IDs to let the frontend render a useful inventory view without additional searches.
+
+### Register a physical copy by measured weight (admin)
+
+`POST /admin/sections/section-a-uuid/registrations` for new metadata:
+
+```json
+{
+  "book": {
+    "title": "The Left Hand of Darkness",
+    "author": "Ursula K. Le Guin",
+    "isbn": "9780441478125"
+  }
+}
+```
+
+For another physical copy of existing metadata, supply `{ "bookId": "book-uuid" }` instead of `book`.
+
+`201 Created` after a stable pre-add reading:
+
+```json
+{
+  "registrationId": "registration-uuid",
+  "sectionId": "section-a-uuid",
+  "state": "awaiting_book",
+  "beforeWeightGrams": 846.2,
+  "instruction": "Add one physical copy, then complete this registration."
+}
+```
+
+After adding one book:
+
+`POST /admin/registrations/registration-uuid/complete`
+
+```json
+{}
+```
+
+`202 Accepted`; the backend waits for the next stable reading. `GET /admin/registrations/registration-uuid` returns the completed result:
+
+```json
+{
+  "registrationId": "registration-uuid",
+  "sectionId": "section-a-uuid",
+  "state": "completed",
+  "beforeWeightGrams": 846.2,
+  "afterWeightGrams": 1158.6,
+  "copy": {
+    "copyId": "copy-uuid",
+    "bookId": "book-uuid",
+    "sectionId": "section-a-uuid",
+    "registeredWeight": 312.4,
+    "status": "available",
+    "archive": {
+      "archivedAt": null,
+      "archivedByAdminId": null,
+      "reason": null
+    }
+  }
+}
+```
+
+### Retrieve pending removals after page load/reconnect (public)
+
+`GET /borrowings/pending`
+
+```json
+{
+  "items": [
+    {
+      "type": "borrowing",
+      "borrowingId": "borrowing-uuid",
+      "copyId": "copy-uuid",
+      "book": { "bookId": "book-uuid", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
+      "removedAt": "2026-12-10T12:00:02Z",
+      "confirmedAt": null,
+      "returnedAt": null,
+      "lifecycleStatus": "awaiting_borrower_name"
+    },
+    {
+      "type": "weight_event",
+      "weightEventId": "weight-event-uuid",
+      "sectionId": "section-b-uuid",
+      "direction": "removal",
+      "removedAt": "2026-12-10T12:01:00Z",
+      "resolutionStatus": "awaiting_candidate_selection",
+      "candidateCombinations": [
+        [
+          { "copyId": "copy-2", "bookId": "book-2", "title": "Example Title" }
+        ],
+        [
+          { "copyId": "copy-3", "bookId": "book-3", "title": "Another Title" }
+        ],
+        [
+          { "copyId": "copy-2", "bookId": "book-2", "title": "Example Title" },
+          { "copyId": "copy-3", "bookId": "book-3", "title": "Another Title" }
+        ]
+      ]
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+The list is backed by persisted records, not only an in-memory event stream.
+
+### Select a candidate copy for an ambiguous removal (public)
+
+`POST /weight-events/weight-event-uuid/select-copies`
+
+```json
+{ "copyIds": ["copy-2", "copy-3"] }
+```
+
+`201 Created` after validating that the selected set is one of the offered candidate combinations:
+
+```json
+{
+  "weightEventId": "weight-event-uuid",
+  "resolutionStatus": "resolved",
+  "copyIds": ["copy-2", "copy-3"],
+  "borrowings": [
+    {
+      "borrowingId": "borrowing-2",
+      "weightEventId": "weight-event-uuid",
+      "copyId": "copy-2",
+      "removedAt": "2026-12-10T12:01:00Z",
+      "confirmedAt": null,
+      "returnedAt": null,
+      "lifecycleStatus": "awaiting_borrower_name"
+    },
+    {
+      "borrowingId": "borrowing-3",
+      "weightEventId": "weight-event-uuid",
+      "copyId": "copy-3",
+      "removedAt": "2026-12-10T12:01:00Z",
+      "confirmedAt": null,
+      "returnedAt": null,
+      "lifecycleStatus": "awaiting_borrower_name"
+    }
+  ]
+}
+```
+
+Each selected copy becomes `awaiting_borrower_name` and receives its own pending borrowing record linked to the shared weight event; selection does not supply or imply a borrower name. Confirm each borrowing with a mandatory name.
+
+### Confirm an existing pending borrowing (public)
+
+`POST /borrowings/borrowing-uuid/confirm`
+
+```json
+{ "borrowerName": "Alex Morgan" }
+```
+
+`200 OK` (updates the existing record):
+
+```json
+{
+  "borrowingId": "borrowing-uuid",
+  "copyId": "copy-uuid",
+  "removedAt": "2026-12-10T12:00:02Z",
+  "borrowerName": "Alex Morgan",
+  "confirmedAt": "2026-12-10T12:05:00Z",
+  "returnedAt": null,
+  "lifecycleStatus": "borrowed"
+}
+```
+
+An empty or whitespace-only name returns `400`. Repeating a confirmation for the same record must not create a duplicate borrowing.
+
+### Return before name confirmation / return after confirmation
+
+No public request is required for a hardware-detected return. If the unique matching copy returns before confirmation, the automatic response/event and stored record are:
+
+```json
+{
+  "borrowingId": "borrowing-uuid",
+  "copyId": "copy-uuid",
+  "removedAt": "2026-12-10T12:00:02Z",
+  "borrowerName": null,
+  "confirmedAt": null,
+  "returnedAt": "2026-12-10T12:10:00Z",
+  "lifecycleStatus": "returned_unconfirmed",
+  "copyStatus": "available",
+  "sectionId": "section-a-uuid",
+  "originalSectionId": "section-a-uuid",
+  "detectedSectionId": "section-a-uuid"
+}
+```
+
+For a confirmed borrowing, an unambiguous return in the original section likewise fills `returnedAt`, closes the borrowing, sets `copyStatus` to `available`, and leaves `sectionId` unchanged. If a copy is detected in another section, create a weight event with `resolutionStatus: "awaiting_admin_resolution"` and do not close the borrowing or alter the copy's assigned section automatically.
+
+Example cross-section review event:
+
+```json
+{
+  "weightEventId": "return-event-uuid",
+  "direction": "return",
+  "copyIds": ["copy-uuid"],
+  "originalSectionId": "section-a-uuid",
+  "detectedSectionId": "section-b-uuid",
+  "resolutionStatus": "awaiting_admin_resolution"
+}
+```
+
+### Public borrowing history
+
+`GET /borrowings/history?limit=1`
+
+```json
+{
+  "items": [
+    {
+      "borrowingId": "borrowing-uuid",
+      "copyId": "copy-uuid",
+      "book": { "bookId": "book-uuid", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
+      "borrowerName": "Alex Morgan",
+      "removedAt": "2026-12-10T12:00:02Z",
+      "confirmedAt": "2026-12-10T12:05:00Z",
+      "returnedAt": null,
+      "lifecycleStatus": "borrowed"
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+### Admin authentication
+
+`POST /admin/auth/login`
+
+```json
+{ "email": "admin@example.test", "accessCode": "<secret>" }
+```
+
+```json
+{
+  "accessToken": "<token>",
+  "tokenType": "Bearer",
+  "expiresAt": "2026-12-10T13:00:00Z",
+  "admin": { "adminId": "admin-uuid", "email": "admin@example.test" }
+}
+```
+
+The credential field names are proposed; agree with the backend team before implementation. Never include real credentials in examples or source control.
+
+## 10. HTTP status codes and error responses
+
+| Code | Meaning |
+|---|---|
+| `200 OK` | Successful read or update, including confirmation of an existing borrowing. |
+| `201 Created` | Resource/registration session/pending borrowing created. |
+| `202 Accepted` | Reading, registration completion, or LED command accepted for asynchronous processing. |
+| `204 No Content` | Successful operation with no response body. |
+| `400 Bad Request` | Invalid JSON, missing borrower name, or malformed parameters. |
+| `401 Unauthorized` | Missing/invalid admin or device credentials. |
+| `403 Forbidden` | Caller lacks admin/device permissions. |
+| `404 Not Found` | Resource does not exist. |
+| `409 Conflict` | Duplicate/incompatible operation, invalid transition, non-candidate copy selection, or registration/return mode conflict. |
+| `422 Unprocessable Entity` | Well-formed request violates a domain rule, such as an invalid shelf hierarchy. |
+| `429 Too Many Requests` | Rate limit exceeded. |
+| `500 Internal Server Error` | Unexpected backend failure. |
+| `503 Service Unavailable` | Database or required service temporarily unavailable. |
+
+All errors use a consistent JSON shape; `details` is optional and contains no secrets:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "borrowerName is required.",
+    "details": [
+      { "field": "borrowerName", "issue": "must be a non-empty string" }
+    ],
+    "requestId": "request-uuid"
+  }
+}
+```
+
+Clients branch on HTTP status and stable `error.code`, not the human-readable message. Do not return stack traces, admin credentials, or device secrets.
