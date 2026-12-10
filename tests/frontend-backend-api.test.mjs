@@ -2,131 +2,190 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createBackendApi } from '../software/frontend/src/backendApi.js';
 
-const location = { bookcase: 'Bookcase A', shelf: 1, section: 'A', section_id: 1 };
-const book = {
-  book_id: 1,
-  copy_id: 103,
-  title: 'Atomic Habits',
-  author: 'James Clear',
-  weight_g: 350,
+const section = {
+  bookcaseId: 'case-uuid',
+  bookcaseName: 'Bookcase A',
+  shelfNumber: 1,
+  side: 'left',
+  currentWeightGrams: 846.2,
+  weightMeasuredAt: '2026-12-10T12:00:00Z',
+};
+const copy = {
+  copyId: 'copy-uuid',
+  bookId: 'book-uuid',
+  book: { title: 'The Left Hand of Darkness', author: 'Ursula K. Le Guin', isbn: '9780441478125' },
+  sectionId: 'section-a-uuid',
+  registeredWeight: 312.4,
   status: 'awaiting_borrower_name',
-  location,
+  section,
 };
 const loan = {
-  id: 42,
-  copy_id: 103,
-  title: book.title,
-  location,
-  borrower_name: null,
-  removed_at: '2026-12-10T12:00:00Z',
-  returned_at: null,
+  type: 'borrowing',
+  borrowingId: 'borrowing-uuid',
+  copyId: copy.copyId,
+  book: copy.book,
+  removedAt: '2026-12-10T12:00:02Z',
+  confirmedAt: null,
+  returnedAt: null,
+  lifecycleStatus: 'awaiting_borrower_name',
 };
+const candidate = {
+  type: 'weight_event',
+  weightEventId: 'weight-event-uuid',
+  sectionId: copy.sectionId,
+  direction: 'removal',
+  resolutionStatus: 'awaiting_candidate_selection',
+  candidateCombinations: [[{ copyId: copy.copyId, title: copy.book.title }]],
+};
+const items = (value, nextCursor = null) => Response.json({ items: value, nextCursor });
+const noContent = () => new Response(null, { status: 204 });
 
 function fixture() {
   const calls = [];
   const routes = new Map([
-    ['GET /api/books', () => Response.json({ books: [book] })],
+    ['GET /copies', () => items([copy], 'page/2')],
+    ['GET /copies?cursor=page%2F2', () => items([{ ...copy, copyId: 'archive-uuid', status: 'archived' }])],
     [
-      'GET /api/bookcases',
+      'GET /bookcases',
       () =>
-        Response.json({
-          bookcases: [
-            {
-              id: 1,
-              name: 'Bookcase A',
-              shelves: [
-                {
-                  number: 1,
-                  sections: [
-                    {
-                      id: 1,
-                      side: 'A',
-                      weight_g: 1200,
-                      led_on: false,
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        }),
+        items([
+          {
+            bookcaseId: section.bookcaseId,
+            name: section.bookcaseName,
+            shelves: [
+              {
+                shelfId: 'shelf-uuid',
+                shelfNumber: 1,
+                sections: [{ sectionId: copy.sectionId, side: 'left', currentWeightGrams: 846.2 }],
+              },
+            ],
+          },
+        ]),
     ],
-    ['GET /api/borrowings/pending', () => Response.json({ borrowings: [loan] })],
-    ['GET /api/borrowings/history', () => Response.json({ borrowings: [loan] })],
+    ['GET /borrowings/pending', () => items([loan, candidate])],
+    ['GET /borrowings/history', () => items([loan])],
+    ['POST /admin/auth/login', () => Response.json({ accessToken: 'fixture-token' })],
+    [
+      'GET /admin/devices',
+      () => items([{ deviceId: 'sensor_01', sectionId: copy.sectionId, status: 'online' }]),
+    ],
+    ['GET /admin/weight-events', () => items([])],
   ]);
   const api = createBackendApi({
     fetcher(path, options) {
-      const key = `${options.method} ${path}`;
+      assert.ok(path.startsWith('/api/v1/'), path);
+      const key = `${options.method} ${path.slice('/api/v1'.length)}`;
       calls.push({ key, headers: options.headers, body: options.body && JSON.parse(options.body) });
-      return routes.get(key)?.() ?? Response.json({ message: 'Unexpected request' }, { status: 404 });
+      return (
+        routes.get(key)?.() ?? Response.json({ error: { message: 'Unexpected request' } }, { status: 404 })
+      );
     },
   });
   return { api, calls, routes };
 }
 
-test('loads public API data and keeps the last snapshot on a failed refresh', async () => {
-  const { api, routes } = fixture();
+test('loads paginated inventory and distinguishes pending names from weight events', async () => {
+  const { api, calls, routes } = fixture();
   await api.refresh();
-  assert.equal(api.getSnapshot().ready, true);
-  assert.equal(api.getSnapshot().books[0].isbn, '');
-  assert.equal(api.getSnapshot().sections[0].bookcase_id, 1);
-  assert.equal(api.getSnapshot().pending[0].id, 42);
+  const data = api.getSnapshot();
+  assert.equal(data.ready, true);
+  assert.equal(data.books.length, 1);
+  assert.equal(data.books[0].copy_id, 'copy-uuid');
+  assert.equal(data.books[0].weight_g, 312.4);
+  assert.equal(data.sections[0].bookcase_id, 'case-uuid');
+  assert.equal(data.sections[0].side, 'A');
+  assert.equal(data.pending[0].location.section_id, 'section-a-uuid');
+  assert.equal(data.weightEvents[0].weightEventId, 'weight-event-uuid');
+  assert.ok(calls.some(({ key }) => key === 'GET /copies?cursor=page%2F2'));
   routes.set(
-    'GET /api/books',
+    'GET /copies',
     () => new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } }),
   );
   await api.refresh();
-  assert.equal(api.getSnapshot().books[0].title, 'Atomic Habits');
+  assert.equal(api.getSnapshot().books[0].title, copy.book.title);
   assert.match(api.getSnapshot().error, /Expected JSON/);
 });
 
-test('sends locate and name confirmation, then reads the updated backend data', async () => {
+test('locates by copy ID, submits candidate IDs, and confirms a name on an existing loan', async () => {
   const { api, calls, routes } = fixture();
-  routes.set('POST /api/sections/1/locate', () => new Response(null, { status: 204 }));
-  routes.set('POST /api/borrowings/42/confirm', () => {
-    routes.set('GET /api/borrowings/pending', () => Response.json({ borrowings: [] }));
-    routes.set('GET /api/borrowings/history', () =>
-      Response.json({
-        borrowings: [{ ...loan, borrower_name: 'Alex' }],
-      }),
-    );
-    return new Response(null, { status: 204 });
+  routes.set('POST /copies/copy-uuid/locate', () => Response.json({ status: 'queued' }, { status: 202 }));
+  routes.set('POST /weight-events/weight-event-uuid/select-copies', () =>
+    Response.json({ resolutionStatus: 'resolved' }, { status: 201 }),
+  );
+  routes.set('POST /borrowings/borrowing-uuid/confirm', () => {
+    routes.set('GET /borrowings/pending', () => items([]));
+    routes.set('GET /borrowings/history', () => items([{ ...loan, borrowerName: 'Alex' }]));
+    return Response.json({ ...loan, borrowerName: 'Alex' });
   });
-  await api.locate(1);
-  await assert.rejects(api.confirmBorrowing(42, { borrower_name: '  ' }), /Enter a borrower name/);
-  await api.confirmBorrowing(42, { borrower_name: ' Alex ' });
-  assert.equal(api.getSnapshot().pending.length, 0);
+  assert.match(await api.locate(copy.copyId), /queued/);
+  await api.selectCopies(candidate.weightEventId, [copy.copyId]);
+  await assert.rejects(
+    api.confirmBorrowing(loan.borrowingId, { borrower_name: '  ' }),
+    /Enter a borrower name/,
+  );
+  await api.confirmBorrowing(loan.borrowingId, { borrower_name: ' Alex ' });
+  assert.deepEqual(api.getSnapshot().pending, []);
   assert.equal(api.getSnapshot().borrowings[0].borrower_name, 'Alex');
   assert.deepEqual(
     calls.filter(({ key }) => key.startsWith('POST')).map(({ key, body }) => [key, body]),
     [
-      ['POST /api/sections/1/locate', undefined],
-      ['POST /api/borrowings/42/confirm', { borrower_name: 'Alex' }],
+      ['POST /copies/copy-uuid/locate', undefined],
+      ['POST /weight-events/weight-event-uuid/select-copies', { copyIds: ['copy-uuid'] }],
+      ['POST /borrowings/borrowing-uuid/confirm', { borrowerName: 'Alex' }],
     ],
   );
 });
 
-test('protects admin calls and discards admin state when a token expires', async () => {
+test('uses the protected measured registration lifecycle without sending a weight', async () => {
   const { api, calls, routes } = fixture();
-  await assert.rejects(api.archiveCopy(103), /Sign in/);
-  routes.set('POST /api/admin/login', () => Response.json({ access_token: 'fixture-token' }));
-  routes.set('GET /api/admin/devices', () => Response.json({ devices: [{ device_id: 'sensor_01' }] }));
-  routes.set('GET /api/admin/events', () => Response.json({ events: [] }));
-  routes.set('POST /api/admin/books', () => Response.json({ copy_id: 104 }, { status: 201 }));
-  routes.set('DELETE /api/admin/book-copies/103', () =>
-    Response.json({ message: 'Expired token' }, { status: 401 }),
+  const id = 'registration-uuid';
+  routes.set('POST /admin/sections/section-a-uuid/registrations', () =>
+    Response.json({ registrationId: id, state: 'awaiting_book', beforeWeightGrams: 846.2 }, { status: 201 }),
   );
-  await api.login({ email: 'admin@example.test', access_code: 'fixture-password' });
-  assert.equal(api.getSnapshot().devices[0].device_id, 'sensor_01');
-  assert.equal(
-    await api.saveCopy(null, { title: 'New book', author: 'Author', isbn: '', section_id: 1, total_g: 2000 }),
-    104,
+  routes.set('POST /admin/registrations/registration-uuid/complete', () =>
+    Response.json({ state: 'awaiting_stable_reading' }, { status: 202 }),
   );
-  const create = calls.find(({ key }) => key === 'POST /api/admin/books');
-  assert.deepEqual(create.body, { title: 'New book', author: 'Author', isbn: '', section_id: 1 });
-  assert.equal(create.headers.Authorization, 'Bearer fixture-token');
-  assert.equal(calls.find(({ key }) => key === 'GET /api/books').headers.Authorization, undefined);
-  await assert.rejects(api.archiveCopy(103), /Expired token/);
+  routes.set('GET /admin/registrations/registration-uuid', () =>
+    Response.json({
+      registrationId: id,
+      state: 'completed',
+      copy: { copyId: 'new-copy', registeredWeight: 312.4 },
+    }),
+  );
+  routes.set('POST /copies/copy-uuid/archive', () =>
+    Response.json({ error: { code: 'UNAUTHORIZED', message: 'Expired token' } }, { status: 401 }),
+  );
+  routes.set('PATCH /books/book-uuid', noContent);
+  routes.set('PATCH /copies/copy-uuid', noContent);
+
+  await assert.rejects(api.archiveCopy(copy.copyId), /Sign in/);
+  await api.login({ email: 'admin@example.test', access_code: 'fixture-code' });
+  assert.equal(api.getSnapshot().devices[0].status, 'online');
+  const registration = await api.startRegistration(copy.sectionId, { bookId: copy.bookId });
+  assert.equal(registration.beforeWeightGrams, 846.2);
+  await api.completeRegistration(id);
+  assert.equal((await api.getRegistration(id)).copy.registeredWeight, 312.4);
+  const start = calls.find(({ key }) => key === 'POST /admin/sections/section-a-uuid/registrations');
+  assert.deepEqual(start.body, { bookId: 'book-uuid' });
+  assert.equal(start.headers.Authorization, 'Bearer fixture-token');
+  assert.equal(calls.find(({ key }) => key === 'GET /copies').headers.Authorization, undefined);
+  assert.deepEqual(calls.find(({ key }) => key === 'POST /admin/auth/login').body, {
+    email: 'admin@example.test',
+    accessCode: 'fixture-code',
+  });
+  await api.saveCopy(copy.copyId, {
+    book_id: copy.bookId,
+    section_id: 'section-b-uuid',
+    title: 'New title',
+    author: 'Author',
+    isbn: '',
+    updateMetadata: true,
+    moveCopy: true,
+  });
+  assert.deepEqual(calls.find(({ key }) => key === 'PATCH /copies/copy-uuid').body, {
+    sectionId: 'section-b-uuid',
+  });
+  await assert.rejects(api.archiveCopy(copy.copyId), /Expired token/);
   assert.equal(api.getSnapshot().admin, false);
   assert.deepEqual(api.getSnapshot().devices, []);
 });

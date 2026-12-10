@@ -84,26 +84,14 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
                 run(() => api.renameBookcase(bookcase.id, name));
               }}
             >
-              {demoMode ? (
-                <label className="field">
-                  Bookcase name
-                  <input
-                    key={bookcase.name}
-                    name="name"
-                    defaultValue={bookcase.name}
-                    required
-                    maxLength={60}
-                  />
-                </label>
-              ) : (
-                <h3>{bookcase.name}</h3>
-              )}
+              <label className="field">
+                Bookcase name
+                <input key={bookcase.name} name="name" defaultValue={bookcase.name} required maxLength={60} />
+              </label>
               <div className="actions">
-                {demoMode && (
-                  <button className="secondary" disabled={busy}>
-                    Save name
-                  </button>
-                )}
+                <button className="secondary" disabled={busy}>
+                  Save name
+                </button>
                 <button
                   type="button"
                   className="secondary"
@@ -140,7 +128,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
               </thead>
               <tbody>
                 {state.books.map((book) => {
-                  const section = state.sections.find((item) => item.id === book.location.section_id);
+                  const section = state.sections.find((item) => item.id === book.location?.section_id);
                   const editable = book.status === AVAILABLE && !section.review;
                   return (
                     <tr key={book.copy_id}>
@@ -215,7 +203,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
               <tbody>
                 {state.sections.map((section) => {
                   const device = state.devices?.find((item) => item.section_id === section.id);
-                  const books = state.books.filter((book) => book.location.section_id === section.id);
+                  const books = state.books.filter((book) => book.location?.section_id === section.id);
                   const expected = books
                     .filter((book) => book.status === AVAILABLE)
                     .reduce((sum, book) => sum + book.weight_g, 0);
@@ -226,12 +214,12 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
                         {demoMode
                           ? `Virtual sensor ${section.id}`
                           : device
-                            ? `${device.device_id} · ${device.online ? 'Online' : 'Offline'}`
+                            ? `${device.device_id} · ${device.status ?? 'Unknown'}`
                             : '—'}
                       </td>
-                      <td>{section.weight_g} g</td>
+                      <td>{section.weight_g == null ? '—' : `${section.weight_g} g`}</td>
                       <td>{expected} g</td>
-                      <td>{section.led_on ? 'ON' : 'OFF'}</td>
+                      <td>{section.led_on == null ? '—' : section.led_on ? 'ON' : 'OFF'}</td>
                       <td>{books.length}</td>
                       <td>{section.review ? 'Review required' : 'Monitoring'}</td>
                     </tr>
@@ -368,15 +356,15 @@ export function registrationSections(state, copy) {
     (section) =>
       !section.review &&
       (!demoMode ||
-        copy?.location.section_id === section.id ||
+        copy?.location?.section_id === section.id ||
         (section.weight_g <= MAX_WEIGHT - 20 &&
-          state.books.filter((book) => book.location.section_id === section.id).length < COPY_LIMIT)),
+          state.books.filter((book) => book.location?.section_id === section.id).length < COPY_LIMIT)),
   );
 }
 
 export function RegistrationDialog({ state, copy, selectedSection, onClose, onSave }) {
   const sections = registrationSections(state, copy);
-  const preferred = copy?.location.section_id ?? selectedSection;
+  const preferred = copy?.location?.section_id ?? selectedSection;
   const [sectionId, setSectionId] = useState(
     sections.find((section) => section.id === preferred)?.id ?? sections[0]?.id,
   );
@@ -395,10 +383,16 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
           setBusy(true);
           setError('');
           try {
+            const title = fields.get('title').trim();
+            const author = fields.get('author').trim();
+            const isbn = fields.get('isbn').trim();
             const id = await api.saveCopy(copy?.copy_id, {
-              title: fields.get('title'),
-              author: fields.get('author'),
-              isbn: fields.get('isbn'),
+              title,
+              author,
+              isbn,
+              book_id: copy?.book_id,
+              updateMetadata: copy && (title !== copy.title || author !== copy.author || isbn !== copy.isbn),
+              moveCopy: copy && sectionId !== copy.location?.section_id,
               section_id: sectionId,
               weight_g: Number(fields.get('weight')),
               total_g: Number(total),
@@ -413,7 +407,9 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
       >
         <p>
           {copy
-            ? 'Edit the catalog details, weight or assigned section.'
+            ? demoMode
+              ? 'Edit the catalog details, weight or assigned section.'
+              : 'Catalog edits affect all copies of this title.'
             : demoMode
               ? 'Register one book by measuring the increase in section weight.'
               : 'Place one book in the assigned section and wait for a stable weight reading before registering it.'}
@@ -435,7 +431,7 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
           <select
             value={section?.id ?? ''}
             onChange={(event) => {
-              setSectionId(Number(event.target.value));
+              setSectionId(sections.find((item) => String(item.id) === event.target.value)?.id);
               setTotal('');
               setError('');
             }}
@@ -452,12 +448,13 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
             ))}
           </select>
         </label>
-        {copy ? (
+        {copy && demoMode ? (
           <label className="field">
             Corrected individual weight (g)
             <input name="weight" type="number" min="20" max="10000" required defaultValue={copy.weight_g} />
           </label>
         ) : (
+          !copy &&
           demoMode &&
           section && (
             <>
@@ -496,6 +493,201 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
           </button>
         </div>
       </form>
+    </Modal>
+  );
+}
+
+export function MeasuredRegistrationDialog({
+  state,
+  selectedSection,
+  registration,
+  setRegistration,
+  onClose,
+  onSave,
+}) {
+  const sections = registrationSections(state);
+  const [bookId, setBookId] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const catalog = Array.from(new Map(state.books.map((copy) => [copy.book_id, copy])).values());
+  const registrationId = registration?.registrationId;
+  const phase = registration?.state;
+
+  useEffect(() => {
+    if (!registrationId || busy || phase === 'completed' || phase === 'failed') return;
+    let active = true;
+    let timer;
+    async function check() {
+      try {
+        const updated = await api.getRegistration(registrationId);
+        if (!active) return;
+        setRegistration(updated);
+      } catch (failure) {
+        if (active) setError(failure.message);
+      }
+      if (active) timer = window.setTimeout(check, 4_000);
+    }
+    timer = window.setTimeout(check, 1_000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [registrationId, phase, busy, setRegistration]);
+
+  async function run(action) {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      title="Register a book"
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+    >
+      {!registration ? (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            const fields = new FormData(event.currentTarget);
+            const title = fields.get('title')?.trim();
+            const author = fields.get('author')?.trim();
+            if (!bookId && (!title || !author)) {
+              setError('Enter a title and an author.');
+              return;
+            }
+            const book = bookId ? { bookId } : { book: { title, author, isbn: fields.get('isbn').trim() } };
+            run(async () => setRegistration(await api.startRegistration(fields.get('section'), book)));
+          }}
+        >
+          <p>Leave the section undisturbed while the sensor captures the starting weight.</p>
+          <label className="field">
+            Assigned section
+            <select
+              name="section"
+              required
+              defaultValue={
+                sections.some((section) => section.id === selectedSection) ? selectedSection : sections[0]?.id
+              }
+            >
+              {sections.map((section) => (
+                <option key={section.id} value={section.id}>
+                  {locationLabel(sectionLocation(state, section))}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            Book
+            <select value={bookId} onChange={(event) => setBookId(event.target.value)}>
+              <option value="">New title</option>
+              {catalog.map((book) => (
+                <option key={book.book_id} value={book.book_id}>
+                  {book.title} · {book.author}
+                </option>
+              ))}
+            </select>
+          </label>
+          {!bookId && (
+            <>
+              <label className="field">
+                Title
+                <input name="title" required maxLength={100} />
+              </label>
+              <label className="field">
+                Author
+                <input name="author" required maxLength={100} />
+              </label>
+              <label className="field">
+                ISBN (optional)
+                <input name="isbn" maxLength={30} />
+              </label>
+            </>
+          )}
+          <div className="dialog-actions">
+            <button type="submit" className="primary" disabled={busy || !sections.length}>
+              Start registration
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <div role="status">
+            {phase === 'awaiting_baseline' && <p>Waiting for a stable starting weight.</p>}
+            {phase === 'awaiting_book' && (
+              <p>
+                {registration.instruction ??
+                  'Add one physical copy to the section, then select Complete registration.'}
+              </p>
+            )}
+            {phase === 'awaiting_stable_reading' && (
+              <p>Waiting for a stable reading after the book was added.</p>
+            )}
+            {phase === 'completed' && <p>Copy registered at {registration.copy.registeredWeight} g.</p>}
+            {phase === 'failed' && (
+              <p>{registration.error?.message ?? 'The backend could not complete registration.'}</p>
+            )}
+            {registration.beforeWeightGrams != null && (
+              <p>Starting weight: {registration.beforeWeightGrams} g</p>
+            )}
+          </div>
+          <div className="dialog-actions">
+            {phase === 'awaiting_book' && (
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  run(async () => {
+                    await api.completeRegistration(registrationId);
+                    setRegistration({ ...registration, state: 'awaiting_stable_reading' });
+                  })
+                }
+              >
+                Complete registration
+              </button>
+            )}
+            {phase === 'completed' && (
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  run(async () => {
+                    await api.refresh();
+                    onSave(registration.sectionId, registration.copy.copyId);
+                  })
+                }
+              >
+                Done
+              </button>
+            )}
+            {phase === 'failed' && (
+              <button
+                className="secondary"
+                onClick={() => {
+                  setRegistration(null);
+                  setError('');
+                }}
+              >
+                Start again
+              </button>
+            )}
+          </div>
+        </>
+      )}
+      {error && (
+        <p className="autherror" role="alert">
+          {error}
+        </p>
+      )}
     </Modal>
   );
 }

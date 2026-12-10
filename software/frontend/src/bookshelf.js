@@ -16,5 +16,6 @@ export function sectionLocation(state, section) {
 }
 
 export function locationLabel(location) {
+  if (!location) return 'Location unavailable';
   return `${location.bookcase} · Shelf ${location.shelf} · ${location.section}`;
 }

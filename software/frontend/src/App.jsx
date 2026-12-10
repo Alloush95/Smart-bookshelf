@@ -1,7 +1,14 @@
 import { api, demoMode } from './api.js';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Activity, AdminDashboard, LoginDialog, RegistrationDialog, registrationSections } from './Admin.jsx';
-import { BookCollection, LoanTable, SectionDetail, ShelfPreview } from './Library.jsx';
+import {
+  Activity,
+  AdminDashboard,
+  LoginDialog,
+  RegistrationDialog,
+  MeasuredRegistrationDialog,
+  registrationSections,
+} from './Admin.jsx';
+import { BookCollection, LoanTable, PendingWeightEvents, SectionDetail, ShelfPreview } from './Library.jsx';
 import { AVAILABLE } from './bookshelf.js';
 import './styles.css';
 
@@ -14,6 +21,7 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
   const [dialog, setDialog] = useState(null);
+  const [registration, setRegistration] = useState(null);
   const [focusTarget, setFocusTarget] = useState(null);
   const [locateNotice, setLocateNotice] = useState('');
   const [locating, setLocating] = useState(false);
@@ -52,7 +60,7 @@ export default function App() {
   }
 
   async function selectBook(book, locate = false) {
-    const sectionId = book.location.section_id;
+    const sectionId = book.location?.section_id;
     setSelection({ sectionId, copyId: book.copy_id });
     setLocateNotice('');
     if (adminPage) {
@@ -62,7 +70,7 @@ export default function App() {
     if (!locate || locating) return;
     setLocating(true);
     try {
-      setLocateNotice((await api.locate(sectionId)) ?? '');
+      setLocateNotice((await api.locate(demoMode ? sectionId : book.copy_id)) ?? '');
     } catch (error) {
       setLocateNotice(error.message);
     } finally {
@@ -83,7 +91,10 @@ export default function App() {
     ['Available', state.books.filter((book) => book.status === AVAILABLE).length],
     ['Named loans', state.borrowings.filter((loan) => !loan.returned_at && loan.borrower_name).length],
     ['Awaiting borrower name', state.pending.length],
-    ['Weight events to review', state.sections.filter((section) => section.review).length],
+    [
+      'Weight events to review',
+      state.weightEvents?.length ?? state.sections.filter((section) => section.review).length,
+    ],
   ];
 
   return (
@@ -107,6 +118,8 @@ export default function App() {
                 className="reset"
                 onClick={() => {
                   api.signOut();
+                  setRegistration(null);
+                  setDialog(null);
                   navigate('library');
                 }}
               >
@@ -119,7 +132,13 @@ export default function App() {
               )}
             </>
           ) : (
-            <button className="reset" onClick={() => setDialog({ kind: 'login' })}>
+            <button
+              className="reset"
+              onClick={() => {
+                setRegistration(null);
+                setDialog({ kind: 'login' });
+              }}
+            >
               Admin login
             </button>
           )}
@@ -153,6 +172,15 @@ export default function App() {
               Retry
             </button>
           </div>
+        )}
+        {!demoMode && state.admin && registration && !dialog && (
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => setDialog({ kind: 'registration', copy: null })}
+          >
+            Resume registration
+          </button>
         )}
         {state.ready === false ? (
           !state.error && <p role="status">Loading bookshelf from the API…</p>
@@ -214,7 +242,7 @@ export default function App() {
                   className="secondary rowbtn"
                   onClick={() => {
                     const loan = state.pending[0];
-                    setSelection({ sectionId: loan.location.section_id, copyId: loan.copy_id });
+                    setSelection({ sectionId: loan.location?.section_id, copyId: loan.copy_id });
                     setFocusTarget('detail');
                   }}
                 >
@@ -222,6 +250,7 @@ export default function App() {
                 </button>
               </div>
             )}
+            {state.weightEvents?.length > 0 && <PendingWeightEvents events={state.weightEvents} />}
             <div className="layout">
               <div>
                 <BookCollection
@@ -281,7 +310,23 @@ export default function App() {
           }}
         />
       )}
-      {state.admin && dialog?.kind === 'registration' && (
+      {state.admin && dialog?.kind === 'registration' && !demoMode && !dialog.copy && (
+        <MeasuredRegistrationDialog
+          state={state}
+          selectedSection={activeSection?.id}
+          registration={registration}
+          setRegistration={setRegistration}
+          onClose={() => setDialog(null)}
+          onSave={(sectionId, copyId) => {
+            setSelection({ sectionId, copyId });
+            setQuery('');
+            setFilter('all');
+            setRegistration(null);
+            setDialog(null);
+          }}
+        />
+      )}
+      {state.admin && dialog?.kind === 'registration' && (demoMode || dialog.copy) && (
         <RegistrationDialog
           state={state}
           copy={dialog.copy}

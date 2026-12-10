@@ -22,7 +22,13 @@ const statusStyles = {
   [PENDING]: 'Unidentified_Removal',
 };
 const colors = ['#815139', '#436650', '#385b78', '#865e7e', '#a57638', '#42566b'];
-const color = (id) => colors[(id - 101) % colors.length];
+function color(id) {
+  const index =
+    typeof id === 'number' ? id - 101 : [...id].reduce((sum, char) => sum + char.charCodeAt(0), 0);
+  return colors[Math.abs(index) % colors.length];
+}
+const weight = (value) => (value == null ? '—' : `${value} g`);
+const ledLabel = (value) => (value == null ? 'unknown' : value ? 'ON' : 'OFF');
 export const grams = (value) => `${value > 0 ? '+' : ''}${value} g`;
 export const formatDate = (value) =>
   new Date(value).toLocaleString([], {
@@ -107,7 +113,7 @@ export function BookCollection({
                 {book.author} · {locationLabel(book.location)} · {book.weight_g} g
               </div>
               <Status status={book.status} />
-              {sections.find((section) => section.id === book.location.section_id)?.review && (
+              {sections.find((section) => section.id === book.location?.section_id)?.review && (
                 <span className="warning"> · Section unresolved</span>
               )}
             </div>
@@ -115,7 +121,7 @@ export function BookCollection({
               type="button"
               className="secondary rowbtn"
               aria-label={`${book.status === AVAILABLE ? 'Locate' : 'View'} ${book.title}`}
-              disabled={locating && book.status === AVAILABLE}
+              disabled={book.status === AVAILABLE && (locating || !book.location)}
               onClick={() => selectBook(book, book.status === AVAILABLE)}
             >
               {book.status === AVAILABLE ? 'Locate ↗' : 'View'}
@@ -170,7 +176,13 @@ export function LoanTable({ loans }) {
                   <Status status={loan.borrower_name ? BORROWED : PENDING} />
                 )}
                 <br />
-                <span className="tiny">{loan.returned_at ? loan.return_method : loan.removal_method}</span>
+                <span className="tiny">
+                  {loan.lifecycle === 'cancelled'
+                    ? 'Cancelled'
+                    : loan.returned_at
+                      ? loan.return_method
+                      : loan.removal_method}
+                </span>
               </td>
             </tr>
           ))}
@@ -209,9 +221,9 @@ export function ShelfPreview({ state, selectedId, selectSection }) {
                       .filter((section) => section.shelf === shelf)
                       .map((section) => {
                         const present = state.books.filter(
-                          (book) => book.location.section_id === section.id && book.status === AVAILABLE,
+                          (book) => book.location?.section_id === section.id && book.status === AVAILABLE,
                         );
-                        const led = section.led_on ? 'ON' : 'OFF';
+                        const led = ledLabel(section.led_on);
                         return (
                           <button
                             type="button"
@@ -219,7 +231,7 @@ export function ShelfPreview({ state, selectedId, selectSection }) {
                             onClick={() => selectSection(section.id)}
                             className={`slot ${section.id === selectedId ? 'active' : ''} ${section.review ? 'unresolved' : ''}`}
                             aria-pressed={section.id === selectedId}
-                            aria-label={`${locationLabel(sectionLocation(state, section))}, ${section.weight_g} grams, LED ${led}`}
+                            aria-label={`${locationLabel(sectionLocation(state, section))}, ${weight(section.weight_g)}, LED ${led}`}
                           >
                             <span className="slotname">Section {section.side}</span>
                             <span className="ceiling-light">
@@ -247,7 +259,7 @@ export function ShelfPreview({ state, selectedId, selectSection }) {
                               <span className="sensor-bar" />
                             </span>
                             <span className="ledarea">
-                              <span className="slotweight">{section.weight_g} g</span>
+                              <span className="slotweight">{weight(section.weight_g)}</span>
                               <span className="tiny">
                                 {present.length} registered present{section.review ? ' · Check weight' : ''}
                               </span>
@@ -264,7 +276,7 @@ export function ShelfPreview({ state, selectedId, selectSection }) {
       </div>
       <div className="shelf-caption tiny">
         <span>● One LED + one weight sensor per section</span>
-        <span>{lit ? `${lit} LED on` : 'All LEDs off'}</span>
+        <span>{demoMode && (lit ? `${lit} LED on` : 'All LEDs off')}</span>
       </div>
     </section>
   );
@@ -435,7 +447,8 @@ function BorrowForm({ loans, selectedCopy, run, busy }) {
         onSubmit={(event) => {
           event.preventDefault();
           const fields = new FormData(event.currentTarget);
-          run(() => api.confirmBorrowing(Number(fields.get('loan')), { borrower_name: fields.get('name') }));
+          const loan = loans.find((item) => String(item.id) === fields.get('loan'));
+          if (loan) run(() => api.confirmBorrowing(loan.id, { borrower_name: fields.get('name') }));
         }}
       >
         <label className="field">
@@ -466,7 +479,7 @@ function BorrowForm({ loans, selectedCopy, run, busy }) {
 export function SectionDetail({ state, section, selectedCopy, detailRef }) {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const books = state.books.filter((book) => book.location.section_id === section.id);
+  const books = state.books.filter((book) => book.location?.section_id === section.id);
   const available = books.filter((book) => book.status === AVAILABLE);
   const missing = books.filter((book) => book.status !== AVAILABLE);
   const selected = books.find((book) => book.copy_id === selectedCopy);
@@ -508,9 +521,9 @@ export function SectionDetail({ state, section, selectedCopy, detailRef }) {
       </div>
       <div className="readings">
         {[
-          ['Previous total', `${section.previous_g} g`],
-          ['Current total', `${section.weight_g} g`],
-          ['Last change', grams(section.delta_g)],
+          ['Previous total', weight(section.previous_g)],
+          ['Current total', weight(section.weight_g)],
+          ['Last change', section.delta_g == null ? '—' : grams(section.delta_g)],
         ].map(([label, value]) => (
           <div className="reading" key={label}>
             <span>{label}</span>
@@ -520,7 +533,7 @@ export function SectionDetail({ state, section, selectedCopy, detailRef }) {
       </div>
       <div className="section-summary">
         Expected inventory: {available.reduce((total, book) => total + book.weight_g, 0)} g · LED{' '}
-        {section.led_on ? 'ON' : 'OFF'} · {books.length} assigned copies
+        {ledLabel(section.led_on)} · {books.length} assigned copies
       </div>
       {demoMode && (
         <div className="actions">
@@ -576,5 +589,65 @@ export function SectionDetail({ state, section, selectedCopy, detailRef }) {
         {notice}
       </div>
     </section>
+  );
+}
+
+export function PendingWeightEvents({ events }) {
+  return (
+    <section className="card">
+      <h2>Detected weight changes</h2>
+      {events.map((event) => (
+        <PendingWeightEvent key={event.weightEventId} event={event} />
+      ))}
+    </section>
+  );
+}
+
+function PendingWeightEvent({ event }) {
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const canSelect =
+    event.direction === 'removal' && event.resolutionStatus === 'awaiting_candidate_selection';
+  return (
+    <div className="warnbox">
+      <b>{canSelect ? 'Choose the removed books' : 'Weight change needs administrator review'}</b>
+      {canSelect && (
+        <form
+          onSubmit={async (submitEvent) => {
+            submitEvent.preventDefault();
+            if (busy) return;
+            const index = new FormData(submitEvent.currentTarget).get('combination');
+            const combination = index == null ? null : event.candidateCombinations[Number(index)];
+            if (!combination) return;
+            setBusy(true);
+            try {
+              await api.selectCopies(
+                event.weightEventId,
+                combination.map(({ copyId }) => copyId),
+              );
+              setNotice('Selection saved.');
+            } catch (error) {
+              setNotice(error.message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <fieldset disabled={busy} className="candidate-options">
+            <legend>Detected combinations</legend>
+            {event.candidateCombinations.map((combination, index) => (
+              <label className="candidate" key={combination.map(({ copyId }) => copyId).join(',')}>
+                <input type="radio" name="combination" value={index} required />
+                {combination.map(({ title, copyId }) => `${title} (#${copyId})`).join(' + ')}
+              </label>
+            ))}
+            <button type="submit" className="primary">
+              Confirm selected books
+            </button>
+          </fieldset>
+        </form>
+      )}
+      <p role="status">{notice}</p>
+    </div>
   );
 }

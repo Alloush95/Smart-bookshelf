@@ -1,40 +1,16 @@
+import { toInventory } from './backendInventory.js';
+
 const publicData = {
   books: [],
   bookcases: [],
   sections: [],
   borrowings: [],
   pending: [],
+  weightEvents: [],
 };
 const adminData = { devices: [], events: [], adminError: '' };
-const publicPaths = ['/api/books', '/api/bookcases', '/api/borrowings/pending', '/api/borrowings/history'];
-
-function list(payload, key, path) {
-  if (!Array.isArray(payload?.[key])) {
-    throw new Error(`Invalid API response from ${path}: expected "${key}" array.`);
-  }
-  return payload[key];
-}
-
-function inventory(booksResponse, bookcasesResponse) {
-  const books = list(booksResponse, 'books', publicPaths[0]).map((book) => ({
-    ...book,
-    isbn: book.isbn ?? '',
-  }));
-  const bookcases = list(bookcasesResponse, 'bookcases', publicPaths[1]);
-  const sections = bookcases.flatMap((bookcase) =>
-    list(bookcase, 'shelves', publicPaths[1]).flatMap((shelf) =>
-      list(shelf, 'sections', publicPaths[1]).map((section) => ({
-        ...section,
-        shelf: shelf.number,
-        bookcase_id: bookcase.id,
-        previous_g: section.previous_g ?? section.weight_g,
-        delta_g: section.delta_g ?? 0,
-        review: section.review_required,
-      })),
-    ),
-  );
-  return { books, bookcases, sections };
-}
+const publicPaths = ['/copies', '/bookcases', '/borrowings/pending', '/borrowings/history'];
+const pathId = (id) => encodeURIComponent(id);
 
 export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
   const listeners = new Set();
@@ -47,7 +23,7 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     listeners.forEach((listener) => listener());
   }
 
-  function signOut() {
+  function clearSession() {
     token = null;
     publish({ ...adminData, admin: false });
   }
@@ -59,7 +35,7 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
 
     let response;
     try {
-      response = await fetcher(path, {
+      response = await fetcher(`/api/v1${path}`, {
         method,
         headers,
         body: JSON.stringify(body),
@@ -74,11 +50,11 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
       throw new Error(`Could not reach the API at ${path}.`);
     }
 
-    if (response.status === 401 && session && session === token) signOut();
+    if (response.status === 401 && session && session === token) clearSession();
     const isJson = response.headers.get('content-type')?.includes('json');
     const data = isJson ? await response.json() : null;
     if (!response.ok) {
-      throw new Error(data?.message ?? `API request to ${path} failed (HTTP ${response.status}).`);
+      throw new Error(data?.error?.message ?? `API request to ${path} failed (HTTP ${response.status}).`);
     }
     if (!isJson && response.status !== 204) {
       throw new Error(`Expected JSON from ${path}. Check the API connection.`);
@@ -86,37 +62,59 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     return data;
   }
 
+  async function pages(path, session) {
+    const items = [];
+    const seen = new Set();
+    let cursor = null;
+    do {
+      const url = cursor ? `${path}?cursor=${encodeURIComponent(cursor)}` : path;
+      const page = await request(url, { session });
+      if (!Array.isArray(page?.items))
+        throw new Error(`Invalid API response from ${path}: expected an items array.`);
+      items.push(...page.items);
+      cursor = page.nextCursor ?? null;
+      if (cursor && seen.has(cursor)) throw new Error(`Repeated pagination cursor from ${path}.`);
+      seen.add(cursor);
+    } while (cursor);
+    return items;
+  }
+
   async function loadAdmin(session) {
-    try {
-      const [devices, events] = await Promise.all([
-        request('/api/admin/devices', { session }),
-        request('/api/admin/events', { session }),
-      ]);
-      if (token === session) {
-        publish({
-          devices: list(devices, 'devices', '/api/admin/devices'),
-          events: list(events, 'events', '/api/admin/events'),
-          adminError: '',
-        });
-      }
-    } catch (error) {
-      if (token === session) publish({ adminError: error.message });
+    const [devices, events] = await Promise.allSettled([
+      pages('/admin/devices', session),
+      pages('/admin/weight-events', session),
+    ]);
+    if (token !== session) return;
+
+    const updates = {
+      adminError: [devices, events]
+        .filter((result) => result.status === 'rejected')
+        .map((result) => result.reason.message)
+        .join(' '),
+    };
+    if (devices.status === 'fulfilled') {
+      updates.devices = devices.value.map((device) => ({
+        device_id: device.deviceId,
+        section_id: device.sectionId,
+        status: device.status,
+      }));
     }
+    if (events.status === 'fulfilled') {
+      updates.events = events.value.map((event) => ({
+        id: event.weightEventId,
+        kind: event.resolutionStatus,
+        text: `Section ${event.detectedSectionId ?? event.sectionId ?? '—'} · ${event.direction ?? 'weight change'}`,
+        time: event.removedAt ?? event.detectedAt,
+      }));
+    }
+    publish(updates);
   }
 
   async function load() {
     const session = token;
     try {
-      const [books, bookcases, pending, history] = await Promise.all(
-        publicPaths.map((path) => request(path)),
-      );
-      publish({
-        ...inventory(books, bookcases),
-        pending: list(pending, 'borrowings', publicPaths[2]),
-        borrowings: list(history, 'borrowings', publicPaths[3]),
-        ready: true,
-        error: '',
-      });
+      const resources = await Promise.all(publicPaths.map((path) => pages(path)));
+      publish({ ...toInventory(...resources), ready: true, error: '' });
     } catch (error) {
       publish({ error: error.message });
     }
@@ -149,59 +147,82 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     },
     getSnapshot: () => snapshot,
     refresh,
-    async locate(id) {
-      await mutate(`/api/sections/${id}/locate`, 'POST');
-      return 'Locate command sent.';
+    async locate(copyId) {
+      await mutate(`/copies/${pathId(copyId)}/locate`, 'POST');
+      return 'Locate command queued.';
     },
     async confirmBorrowing(id, { borrower_name }) {
-      const name = borrower_name.trim();
-      if (!name || name.length > 80) throw new Error('Enter a borrower name of 1–80 characters.');
-      await mutate(`/api/borrowings/${id}/confirm`, 'POST', { borrower_name: name });
+      const borrowerName = borrower_name.trim();
+      if (!borrowerName) throw new Error('Enter a borrower name.');
+      await mutate(`/borrowings/${pathId(id)}/confirm`, 'POST', { borrowerName });
       return 'Borrowing confirmed.';
     },
+    selectCopies(eventId, copyIds) {
+      return mutate(`/weight-events/${pathId(eventId)}/select-copies`, 'POST', { copyIds });
+    },
     async login({ email, access_code }) {
-      const response = await request('/api/admin/login', {
+      const response = await request('/admin/auth/login', {
         method: 'POST',
-        body: { email: email.trim(), password: access_code },
+        body: { email: email.trim(), accessCode: access_code },
       });
-      if (typeof response?.access_token !== 'string' || !response.access_token) {
+      if (typeof response?.accessToken !== 'string' || !response.accessToken) {
         throw new Error('The API did not return an administrator access token.');
       }
-      token = response.access_token;
+      token = response.accessToken;
       publish({ ...adminData, admin: true });
-      // The next refresh loads protected resources using the new token.
       await activeRefresh;
       await refresh();
     },
-    signOut,
+    async signOut() {
+      const session = token;
+      clearSession();
+      if (session) {
+        try {
+          await request('/admin/auth/logout', { method: 'POST', session });
+        } catch {
+          // Local sign-out also works if token revocation is unavailable.
+        }
+      }
+    },
     createBookcase(name) {
-      return mutate('/api/admin/bookcases', 'POST', { name: name.trim() }, true);
+      return mutate('/bookcases', 'POST', { name: name.trim() }, true);
+    },
+    renameBookcase(id, name) {
+      return mutate(`/bookcases/${pathId(id)}`, 'PATCH', { name: name.trim() }, true);
     },
     createShelf(id) {
-      return mutate(`/api/admin/bookcases/${id}/shelves`, 'POST', undefined, true);
+      return mutate(`/bookcases/${pathId(id)}/shelves`, 'POST', undefined, true);
     },
     async saveCopy(id, values) {
-      const details = {
-        title: values.title.trim(),
-        author: values.author.trim(),
-        isbn: values.isbn.trim(),
-        section_id: values.section_id,
-      };
+      const { book_id, section_id, title, author, isbn } = values;
+      const details = { title: title.trim(), author: author.trim(), isbn: isbn.trim() };
       if (!details.title || !details.author) throw new Error('Enter a title and an author.');
-      if (id) {
-        await mutate(
-          `/api/admin/book-copies/${id}`,
-          'PATCH',
-          { ...details, weight_g: values.weight_g },
-          true,
-        );
-        return id;
-      }
-      const result = await mutate('/api/admin/books', 'POST', details, true);
-      return result?.copy_id ?? null;
+      if (values.updateMetadata) await mutate(`/books/${pathId(book_id)}`, 'PATCH', details, true);
+      if (values.moveCopy) await mutate(`/copies/${pathId(id)}`, 'PATCH', { sectionId: section_id }, true);
+      return id;
     },
     archiveCopy(id) {
-      return mutate(`/api/admin/book-copies/${id}`, 'DELETE', undefined, true);
+      return mutate(`/copies/${pathId(id)}/archive`, 'POST', {}, true);
+    },
+    startRegistration(sectionId, book) {
+      if (!token) throw new Error('Sign in as an administrator.');
+      return request(`/admin/sections/${pathId(sectionId)}/registrations`, {
+        method: 'POST',
+        body: book,
+        session: token,
+      });
+    },
+    completeRegistration(id) {
+      if (!token) throw new Error('Sign in as an administrator.');
+      return request(`/admin/registrations/${pathId(id)}/complete`, {
+        method: 'POST',
+        body: {},
+        session: token,
+      });
+    },
+    getRegistration(id) {
+      if (!token) throw new Error('Sign in as an administrator.');
+      return request(`/admin/registrations/${pathId(id)}`, { session: token });
     },
   };
 }

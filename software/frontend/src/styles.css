@@ -1000,3 +1000,13 @@ dialog::backdrop {
 .layout > div {
   min-width: 0;
 }
+
+.candidate-options {
+  border: 0;
+  padding: 8px 0 0;
+  margin: 0;
+}
+
+.candidate-options button {
+  margin-top: 8px;
+}
