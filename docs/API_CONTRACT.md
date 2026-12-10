@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public book, copy, bookcase, and section reads in sections 2 and 3 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
+**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public inventory reads in sections 2 through 4 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
 
 ## 1. API overview and base URL
 
@@ -94,11 +94,13 @@ Section copies provisionally uses the public copy-list item shape in section 9 w
 
 | Method and path | Access | Purpose |
 |---|---|---|
-| `GET /copies/{copyId}/location` | Public | Return the physical copy's known location and verification time. |
+| `GET /copies/{copyId}/location` | Public | Return the physical copy's recorded assignment, status, and verification time when known. |
 | `POST /copies/{copyId}/locate` | Public | Request the overhead LED for that copy's section. |
 | `POST /sections/{sectionId}/led` | Admin | Set/cancel the section LED for maintenance. |
 
 Location and LED requests use `copyId`, not `bookId`, because a title may have multiple physical copies in different sections. Locate enqueues a command; acceptance does not mean the LED has already illuminated. A copy with no known current section cannot be located.
+
+For the provisional location read, `sectionId` is the recorded assigned section for every visible copy status, including `borrowed` and `awaiting_borrower_name`. A returned assignment does not establish physical presence. `lastVerifiedAt` requires trustworthy copy-specific verification. The current implementation has no such record, so this field is null. Section measurements and device heartbeats do not verify individual copies. Malformed copy IDs return `400 VALIDATION_ERROR`, and missing or archived copies return `404 COPY_NOT_FOUND`.
 
 ```json
 {
@@ -111,7 +113,7 @@ Location and LED requests use `copyId`, not `bookId`, because a title may have m
   },
   "sectionId": "section-a-uuid",
   "status": "available",
-  "lastVerifiedAt": "2026-12-10T12:00:00Z"
+  "lastVerifiedAt": null
 }
 ```
 

@@ -25,6 +25,7 @@ const bookPath = (bookId) => `${catalogPath}/${bookId}`;
 const copiesPath = (bookId) => `${bookPath(bookId)}/copies`;
 const copyListPath = '/api/v1/copies';
 const copyPath = (copyId) => `${copyListPath}/${copyId}`;
+const copyLocationPath = (copyId) => `${copyPath(copyId)}/location`;
 const bookcaseListPath = '/api/v1/bookcases';
 const bookcasePath = (bookcaseId) => `${bookcaseListPath}/${bookcaseId}`;
 const sectionPath = (sectionId) => `/api/v1/sections/${sectionId}`;
@@ -32,7 +33,7 @@ const sectionCopiesPath = (sectionId) => `${sectionPath(sectionId)}/copies`;
 const inventoryPaths = [
   catalogPath, bookPath(id(1)), copiesPath(id(1)), copyListPath, copyPath(id(301)),
   bookcaseListPath, bookcasePath(id(201)),
-  sectionPath(id(203)), sectionCopiesPath(id(203)),
+  sectionPath(id(203)), sectionCopiesPath(id(203)), copyLocationPath(id(301)),
 ];
 const measuredAt = '2026-01-02T03:04:05.000Z';
 const emptyBookcases = Array.from({ length: 21 }, (_, i) => ({
@@ -625,11 +626,55 @@ test('section reads use shared validation and missing-resource errors', async ()
   }
 });
 
+test('public copy location returns the assigned section and ignores section and device timestamps', async () => {
+  const { body: section } = await read(sectionPath(id(203)));
+  assert.equal(section.currentWeightGrams, 812.25);
+  assert.equal(section.weightMeasuredAt, measuredAt);
+  assert.equal(section.devices.weightSensor.lastSeenAt, measuredAt);
+  assert.deepEqual(await read(copyLocationPath(id(301))), {
+    status: 200,
+    body: { copyId: id(301), book: books[0], sectionId: id(203), status: 'available', lastVerifiedAt: null },
+  });
+});
+
+test('borrowed and pending copies retain their assignment and status with unknown verification', async () => {
+  for (const [copyId, sectionId, status] of [
+    [id(302), id(204), 'borrowed'],
+    [id(303), id(203), 'awaiting_borrower_name'],
+  ]) {
+    assert.deepEqual(await read(copyLocationPath(copyId)), {
+      status: 200, body: { copyId, book: books[0], sectionId, status, lastVerifiedAt: null },
+    });
+  }
+});
+
+test('copy location preserves a null ISBN', async () => {
+  assert.deepEqual(await read(copyLocationPath(id(306))), {
+    status: 200,
+    body: {
+      copyId: id(306), book: { ...books[3], isbn: null }, sectionId: id(204),
+      status: 'available', lastVerifiedAt: null,
+    },
+  });
+});
+
+test('copy location uses the shared error shape for invalid, missing, and archived copies', async () => {
+  const invalid = assertError(await read(copyLocationPath('not-a-uuid')), 400, 'VALIDATION_ERROR');
+  assert.deepEqual(invalid.details, [{ field: 'copyId', issue: 'must be a UUID' }]);
+  assertError(await read(copyLocationPath('%E0%A4%A')), 400, 'VALIDATION_ERROR');
+
+  const archived = assertError(await read(copyLocationPath(id(304))), 404, 'COPY_NOT_FOUND');
+  const missing = assertError(await read(copyLocationPath(id(999))), 404, 'COPY_NOT_FOUND');
+  assert.deepEqual(Object.keys(archived), ['code', 'message', 'requestId']);
+  assert.deepEqual(Object.keys(missing), Object.keys(archived));
+  assert.equal(archived.message, missing.message);
+  assert.notEqual(archived.requestId, missing.requestId);
+});
+
 test('health still responds and later inventory routes remain absent', async () => {
   assert.deepEqual(await read('/api/health'), {
     status: 200, body: { status: 'ok', message: 'Backend is running' },
   });
-  assert.equal((await fetch(origin + copyPath(id(301)) + '/location')).status, 404);
   assert.equal((await fetch(origin + copyPath(id(301)) + '/locate', { method: 'POST' })).status, 404);
   assert.equal((await fetch(origin + sectionPath(id(203)) + '/led', { method: 'POST' })).status, 404);
 });

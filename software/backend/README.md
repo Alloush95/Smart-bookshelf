@@ -2,7 +2,7 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The Express application serves `GET /api/health` and public inventory reads for books, copies, bookcases, and sections. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
+The Express application serves `GET /api/health` and public inventory reads for books, copies, assigned copy locations, bookcases, and sections. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
 
 ## Public book catalog
 
@@ -23,6 +23,8 @@ The nested copies collection provisionally uses `items` and `nextCursor`, sorts 
 `GET /api/v1/copies` accepts optional `bookId`, `sectionId`, and `status` filters. A copy must match every supplied filter. Results use the public copy-list shape and sort by ascending `copyId`. The `limit` defaults to 20 and supports 1 through 100. Pass each opaque cursor with the same filters. You can change the page size between requests. The last page has a null cursor.
 
 `GET /api/v1/copies/{copyId}` returns one object in the same shape as a list item. The provisional public policy hides archived copies, so `status=archived` returns an empty list and an archived copy ID returns the same `404 COPY_NOT_FOUND` as a missing ID. Malformed query values and copy IDs return `400 VALIDATION_ERROR`. Use the section as the recorded assignment and the copy status as its inventory status. Section measurements describe the whole section and stay null when unknown.
+
+`GET /api/v1/copies/{copyId}/location` returns the copy's assigned section, recorded status, and book metadata. A borrowed or pending copy retains its assignment. The current implementation returns `lastVerifiedAt: null` because copy-specific physical verification is unavailable. Malformed copy IDs return `400 VALIDATION_ERROR`, and missing or archived IDs return `404 COPY_NOT_FOUND`.
 
 ### Bookcase reads
 

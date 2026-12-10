@@ -209,6 +209,16 @@ export async function findCopy(copyId) {
   return copy === null ? null : serializeCopy(copy);
 }
 
+export async function findCopyLocation(copyId) {
+  const { prisma } = await import('../config/database.js');
+  const copy = await prisma.bookCopy.findUnique({
+    where: { copyId, status: activeCopyStatus },
+    select: { copyId: true, book: { select: bookMetadata }, sectionId: true, status: true },
+  });
+  // Section readings and device status do not verify an individual copy.
+  return copy === null ? null : { ...copy, lastVerifiedAt: null };
+}
+
 function serializeSection({ copies, currentWeightGrams, ...section }) {
   return {
     ...section,

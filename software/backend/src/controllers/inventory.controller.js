@@ -1,7 +1,7 @@
 import { sendError } from '../middleware/error-handler.js';
 import {
   bookcasesCursorScope, bookCopiesCursorScope, copiesCursorScope, decodeCursor, findBook,
-  findBookcase, findCopy, findSection, isInventoryId, listBookcases, listBookCopies,
+  findBookcase, findCopy, findCopyLocation, findSection, isInventoryId, listBookcases, listBookCopies,
   listBooks, listCopies, listSectionCopies, sectionCopiesCursorScope,
 } from '../services/inventory.service.js';
 
@@ -103,13 +103,23 @@ export async function getCopies(request, response) {
   return response.status(200).json(result);
 }
 
+function sendCopyResult(response, copy) {
+  if (copy === null) return sendError(response, 404, 'COPY_NOT_FOUND', 'Copy not found.');
+  return response.status(200).json(copy);
+}
+
 export async function getCopy(request, response) {
   const { copyId } = request.params;
   if (!isInventoryId(copyId)) return invalidParameter(response, 'copyId', 'must be a UUID');
 
-  const copy = await findCopy(copyId);
-  if (copy === null) return sendError(response, 404, 'COPY_NOT_FOUND', 'Copy not found.');
-  return response.status(200).json(copy);
+  return sendCopyResult(response, await findCopy(copyId));
+}
+
+export async function getCopyLocation(request, response) {
+  const { copyId } = request.params;
+  if (!isInventoryId(copyId)) return invalidParameter(response, 'copyId', 'must be a UUID');
+
+  return sendCopyResult(response, await findCopyLocation(copyId));
 }
 
 export async function getBookcases(request, response) {
