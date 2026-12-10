@@ -1,0 +1,501 @@
+import { api, demoMode } from './api.js';
+import { useEffect, useRef, useState } from 'react';
+import { LoanTable, Status, grams } from './Library.jsx';
+import { AVAILABLE, COPY_LIMIT, MAX_WEIGHT, locationLabel, sectionLocation } from './bookshelf.js';
+
+export function Activity({ events }) {
+  return (
+    <section className="card">
+      <div className="sectionhead">
+        <h2>System activity</h2>
+        <span className="tiny">Commands &amp; sensor events</span>
+      </div>
+      <div className="timeline" aria-live="polite">
+        {events.map((event, index) => (
+          <div className="event" key={`${event.time}-${events.length - index}`}>
+            <time dateTime={event.time}>{new Date(event.time).toLocaleTimeString()}</time>
+            <div>
+              <b>{event.kind}</b>
+              <p>{event.text}</p>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+export function AdminDashboard({ state, selectBook, openRegistration, canRegister }) {
+  const [notice, setNotice] = useState('');
+
+  const [busy, setBusy] = useState(false);
+
+  async function run(action) {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      await action();
+      setNotice('');
+      return true;
+    } catch (error) {
+      setNotice(error.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="pageintro">
+        <div className="eyebrow">Administration</div>
+        <h1>Manage your bookshelf.</h1>
+        <p>Manage books, review borrowing records and monitor shelf devices.</p>
+        <div role="status">{notice || state.adminError}</div>
+      </div>
+      <div className="admin-grid">
+        <section className="card">
+          <div className="sectionhead">
+            <h2>Shelf settings</h2>
+            {demoMode && <span className="tiny">Demo configuration</span>}
+          </div>
+          <form
+            onSubmit={async (event) => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              if (await run(() => api.createBookcase(new FormData(form).get('name')))) form.reset();
+            }}
+          >
+            <label className="field">
+              Bookcase name
+              <input name="name" required maxLength={60} placeholder="e.g. Bookcase B" />
+            </label>
+            <button className="secondary" disabled={busy}>
+              + Add bookcase
+            </button>
+          </form>
+          {state.bookcases.map((bookcase) => (
+            <form
+              key={bookcase.id}
+              className="shelf-config"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const name = new FormData(event.currentTarget).get('name');
+                run(() => api.renameBookcase(bookcase.id, name));
+              }}
+            >
+              {demoMode ? (
+                <label className="field">
+                  Bookcase name
+                  <input
+                    key={bookcase.name}
+                    name="name"
+                    defaultValue={bookcase.name}
+                    required
+                    maxLength={60}
+                  />
+                </label>
+              ) : (
+                <h3>{bookcase.name}</h3>
+              )}
+              <div className="actions">
+                {demoMode && (
+                  <button className="secondary" disabled={busy}>
+                    Save name
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy}
+                  onClick={() => run(() => api.createShelf(bookcase.id))}
+                >
+                  + Add shelf
+                </button>
+              </div>
+              <p className="tiny">
+                {state.sections.filter((section) => section.bookcase_id === bookcase.id).length / 2} shelves ·
+                2 sections per shelf
+              </p>
+            </form>
+          ))}
+        </section>
+        <section className="card">
+          <div className="sectionhead">
+            <h2>Book management</h2>
+            <button className="primary" disabled={!canRegister} onClick={() => openRegistration(null)}>
+              + Register book
+            </button>
+          </div>
+          <div className="tablewrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Book</th>
+                  <th>Location</th>
+                  <th>Weight</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {state.books.map((book) => {
+                  const section = state.sections.find((item) => item.id === book.location.section_id);
+                  const editable = book.status === AVAILABLE && !section.review;
+                  return (
+                    <tr key={book.copy_id}>
+                      <td>{book.title}</td>
+                      <td>{locationLabel(book.location)}</td>
+                      <td>{book.weight_g} g</td>
+                      <td>
+                        <Status status={book.status} />
+                      </td>
+                      <td>
+                        <div className="admin-books-actions">
+                          <button className="secondary rowbtn" onClick={() => selectBook(book)}>
+                            View
+                          </button>
+                          <button
+                            className="secondary rowbtn"
+                            disabled={!editable || busy}
+                            onClick={() => openRegistration(book)}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            className="danger rowbtn"
+                            disabled={!editable || busy}
+                            onClick={() => {
+                              if (
+                                window.confirm(
+                                  'Remove this copy from the collection? Its history will be preserved.',
+                                )
+                              ) {
+                                run(() => api.archiveCopy(book.copy_id));
+                              }
+                            }}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <section className="card">
+          <div className="sectionhead">
+            <h2>Shelf &amp; device overview</h2>
+            {demoMode && (
+              <button className="secondary" disabled={busy} onClick={() => run(() => api.allLedsOff())}>
+                Turn all LEDs off
+              </button>
+            )}
+          </div>
+          <p className="tiny">
+            One shared weight sensor and one overhead LED per section
+            {demoMode && ' · Simulated hardware only'}
+          </p>
+          <div className="tablewrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Section</th>
+                  <th>Weight sensor</th>
+                  <th>Measured</th>
+                  <th>Expected</th>
+                  <th>LED</th>
+                  <th>Copies</th>
+                  <th>State</th>
+                </tr>
+              </thead>
+              <tbody>
+                {state.sections.map((section) => {
+                  const device = state.devices?.find((item) => item.section_id === section.id);
+                  const books = state.books.filter((book) => book.location.section_id === section.id);
+                  const expected = books
+                    .filter((book) => book.status === AVAILABLE)
+                    .reduce((sum, book) => sum + book.weight_g, 0);
+                  return (
+                    <tr key={section.id}>
+                      <td>{locationLabel(sectionLocation(state, section))}</td>
+                      <td>
+                        {demoMode
+                          ? `Virtual sensor ${section.id}`
+                          : device
+                            ? `${device.device_id} · ${device.online ? 'Online' : 'Offline'}`
+                            : '—'}
+                      </td>
+                      <td>{section.weight_g} g</td>
+                      <td>{expected} g</td>
+                      <td>{section.led_on ? 'ON' : 'OFF'}</td>
+                      <td>{books.length}</td>
+                      <td>{section.review ? 'Review required' : 'Monitoring'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <section className="card">
+          <h2>All borrowing records</h2>
+          <LoanTable loans={state.borrowings} />
+        </section>
+        <Activity events={state.events} />
+      </div>
+    </>
+  );
+}
+
+function Modal({ title, onClose, children }) {
+  const ref = useRef(null);
+
+  useEffect(() => {
+    ref.current.showModal();
+  }, []);
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby="dialog-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="sectionhead">
+        <h2 id="dialog-title">{title}</h2>
+        <button className="ghost" type="button" onClick={onClose} aria-label="Close">
+          ×
+        </button>
+      </div>
+      {children}
+    </dialog>
+  );
+}
+
+export function LoginDialog({ onClose, onLogin }) {
+  const [email, setEmail] = useState('');
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  return (
+    <Modal title="Administrator login" onClose={onClose}>
+      <form
+        onSubmit={async (event) => {
+          event.preventDefault();
+          if (busy) return;
+          setBusy(true);
+          setError('');
+          try {
+            await api.login({ email, access_code: code });
+            if (!api.getSnapshot().admin) throw new Error('The administrator session has expired.');
+            onLogin();
+          } catch (failure) {
+            setError(failure.message);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <p>Manage the bookshelf, books and borrowing records.</p>
+        {demoMode && (
+          <div className="authnote">
+            <b>Demo administrator</b>
+            <p>
+              Email: <strong>admin@example.test</strong>
+              <br />
+              Access code: <strong>demo1234</strong>
+            </p>
+            <div className="demochoices">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  setEmail('admin@example.test');
+                  setCode('demo1234');
+                  setError('');
+                }}
+              >
+                Use demo credentials
+              </button>
+            </div>
+          </div>
+        )}
+        <label className="field">
+          {demoMode ? 'Demo email' : 'Email'}
+          <input
+            type="email"
+            required
+            maxLength={120}
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            placeholder={demoMode ? 'admin@example.test' : undefined}
+            autoComplete="username"
+          />
+        </label>
+        <label className="field">
+          {demoMode ? 'Demo access code' : 'Password'}
+          <input
+            type="password"
+            required
+            value={code}
+            onChange={(event) => setCode(event.target.value)}
+            placeholder={demoMode ? 'demo1234' : undefined}
+            autoComplete="current-password"
+          />
+        </label>
+        <div className="autherror" role="alert">
+          {error}
+        </div>
+        <div className="dialog-actions">
+          <button className="primary" disabled={busy}>
+            Admin sign in
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export function registrationSections(state, copy) {
+  return state.sections.filter(
+    (section) =>
+      !section.review &&
+      (!demoMode ||
+        copy?.location.section_id === section.id ||
+        (section.weight_g <= MAX_WEIGHT - 20 &&
+          state.books.filter((book) => book.location.section_id === section.id).length < COPY_LIMIT)),
+  );
+}
+
+export function RegistrationDialog({ state, copy, selectedSection, onClose, onSave }) {
+  const sections = registrationSections(state, copy);
+  const preferred = copy?.location.section_id ?? selectedSection;
+  const [sectionId, setSectionId] = useState(
+    sections.find((section) => section.id === preferred)?.id ?? sections[0]?.id,
+  );
+  const [total, setTotal] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const section = sections.find((item) => item.id === sectionId);
+
+  return (
+    <Modal title={copy ? 'Edit book copy' : 'Register a book'} onClose={onClose}>
+      <form
+        onSubmit={async (event) => {
+          event.preventDefault();
+          if (busy || !section) return;
+          const fields = new FormData(event.currentTarget);
+          setBusy(true);
+          setError('');
+          try {
+            const id = await api.saveCopy(copy?.copy_id, {
+              title: fields.get('title'),
+              author: fields.get('author'),
+              isbn: fields.get('isbn'),
+              section_id: sectionId,
+              weight_g: Number(fields.get('weight')),
+              total_g: Number(total),
+            });
+            onSave(sectionId, id);
+          } catch (failure) {
+            setError(failure.message);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <p>
+          {copy
+            ? 'Edit the catalog details, weight or assigned section.'
+            : demoMode
+              ? 'Register one book by measuring the increase in section weight.'
+              : 'Place one book in the assigned section and wait for a stable weight reading before registering it.'}
+        </p>
+        <label className="field">
+          Title
+          <input name="title" required maxLength={100} defaultValue={copy?.title} />
+        </label>
+        <label className="field">
+          Author
+          <input name="author" required maxLength={100} defaultValue={copy?.author} />
+        </label>
+        <label className="field">
+          ISBN (optional)
+          <input name="isbn" maxLength={30} defaultValue={copy?.isbn} />
+        </label>
+        <label className="field">
+          Assigned section
+          <select
+            value={section?.id ?? ''}
+            onChange={(event) => {
+              setSectionId(Number(event.target.value));
+              setTotal('');
+              setError('');
+            }}
+          >
+            {!section && (
+              <option value="" disabled>
+                Select an available section
+              </option>
+            )}
+            {sections.map((item) => (
+              <option key={item.id} value={item.id}>
+                {locationLabel(sectionLocation(state, item))} ({item.weight_g} g)
+              </option>
+            ))}
+          </select>
+        </label>
+        {copy ? (
+          <label className="field">
+            Corrected individual weight (g)
+            <input name="weight" type="number" min="20" max="10000" required defaultValue={copy.weight_g} />
+          </label>
+        ) : (
+          demoMode &&
+          section && (
+            <>
+              <div className="reg-preview">
+                Stable weight before adding: <b>{section.weight_g} g</b>
+              </div>
+              <label className="field">
+                Simulated new total after adding the book (g)
+                <input
+                  type="number"
+                  min={section.weight_g + 20}
+                  max={Math.min(MAX_WEIGHT, section.weight_g + 10_000)}
+                  step="1"
+                  required
+                  value={total}
+                  onChange={(event) => setTotal(event.target.value)}
+                />
+              </label>
+              <div className="reg-preview">
+                Detected individual weight: {total === '' ? '—' : grams(Number(total) - section.weight_g)}
+              </div>
+            </>
+          )
+        )}
+        {error && (
+          <p className="autherror" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="dialog-actions">
+          <button type="button" className="secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" disabled={busy || !section}>
+            {copy ? 'Save changes' : 'Register copy'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

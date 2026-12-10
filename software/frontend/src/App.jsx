@@ -1,8 +1,300 @@
+import { api, demoMode } from './api.js';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Activity, AdminDashboard, LoginDialog, RegistrationDialog, registrationSections } from './Admin.jsx';
+import { BookCollection, LoanTable, SectionDetail, ShelfPreview } from './Library.jsx';
+import { AVAILABLE } from './bookshelf.js';
+import './styles.css';
+
 export default function App() {
+  const state = useSyncExternalStore(api.subscribe, api.getSnapshot);
+  const [page, setPage] = useState('library');
+  const [selection, setSelection] = useState(
+    demoMode ? { sectionId: 1, copyId: 101 } : { sectionId: null, copyId: null },
+  );
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState('all');
+  const [dialog, setDialog] = useState(null);
+  const [focusTarget, setFocusTarget] = useState(null);
+  const [locateNotice, setLocateNotice] = useState('');
+  const [locating, setLocating] = useState(false);
+  const historyRef = useRef(null);
+  const detailRef = useRef(null);
+  const activeSection =
+    state.sections.find((section) => section.id === selection.sectionId) ?? state.sections[0];
+  const canRegister = registrationSections(state).length > 0;
+  const adminPage = page === 'admin' && state.admin;
+
+  useEffect(() => {
+    if (demoMode) return;
+    const refresh = () => api.refresh();
+    refresh();
+    const timer = window.setInterval(refresh, 4_000);
+    window.addEventListener('online', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!focusTarget || adminPage) return;
+    const element = focusTarget === 'history' ? historyRef.current : detailRef.current;
+    element?.focus({ preventScroll: true });
+    element?.scrollIntoView({ block: 'start' });
+    setFocusTarget(null);
+  }, [adminPage, focusTarget]);
+
+  function navigate(nextPage) {
+    setPage(nextPage);
+    window.scrollTo(0, 0);
+  }
+
+  async function selectBook(book, locate = false) {
+    const sectionId = book.location.section_id;
+    setSelection({ sectionId, copyId: book.copy_id });
+    setLocateNotice('');
+    if (adminPage) {
+      setPage('library');
+      setFocusTarget('detail');
+    }
+    if (!locate || locating) return;
+    setLocating(true);
+    try {
+      setLocateNotice((await api.locate(sectionId)) ?? '');
+    } catch (error) {
+      setLocateNotice(error.message);
+    } finally {
+      setLocating(false);
+    }
+  }
+
+  function reset() {
+    if (!window.confirm('Reset the V4.2 demo data?')) return;
+    api.reset();
+    setSelection({ sectionId: 1, copyId: 101 });
+    setQuery('');
+    setFilter('all');
+    navigate('library');
+  }
+
+  const stats = [
+    ['Available', state.books.filter((book) => book.status === AVAILABLE).length],
+    ['Named loans', state.borrowings.filter((loan) => !loan.returned_at && loan.borrower_name).length],
+    ['Awaiting borrower name', state.pending.length],
+    ['Weight events to review', state.sections.filter((section) => section.review).length],
+  ];
+
   return (
-    <main>
-      <h1>Smart Bookshelf</h1>
-      <p>Frontend is running</p>
-    </main>
+    <>
+      <header>
+        <div className="brand">
+          <div className="logo" aria-hidden="true">
+            ▥
+          </div>
+          <div>
+            <strong>Smart Bookshelf</strong>
+            <small>{demoMode ? 'Interactive concept prototype · V4.2' : 'Shared library'}</small>
+          </div>
+        </div>
+        <div className="header-right">
+          <span className="simulation">● {demoMode ? 'Simulation mode' : 'Backend API mode'}</span>
+          <span className="accountpill">{state.admin ? 'Administrator' : 'Public access'}</span>
+          {state.admin ? (
+            <>
+              <button
+                className="reset"
+                onClick={() => {
+                  api.signOut();
+                  navigate('library');
+                }}
+              >
+                Sign out
+              </button>
+              {demoMode && (
+                <button className="reset" onClick={reset}>
+                  Reset demo
+                </button>
+              )}
+            </>
+          ) : (
+            <button className="reset" onClick={() => setDialog({ kind: 'login' })}>
+              Admin login
+            </button>
+          )}
+        </div>
+      </header>
+      <nav className="navbar" aria-label="Main navigation">
+        <button className={`navbtn ${adminPage ? '' : 'active'}`} onClick={() => navigate('library')}>
+          Library
+        </button>
+        <button
+          className="navbtn"
+          onClick={() => {
+            setPage('library');
+            setFocusTarget('history');
+          }}
+        >
+          Borrowing history
+        </button>
+        {state.admin && (
+          <button className={`navbtn ${adminPage ? 'active' : ''}`} onClick={() => navigate('admin')}>
+            Admin dashboard
+          </button>
+        )}
+      </nav>
+      <main>
+        {state.error && (
+          <div className="warnbox" role="status">
+            {state.ready && 'Showing the last successful update. '}
+            {state.error}{' '}
+            <button type="button" className="secondary rowbtn" onClick={() => api.refresh()}>
+              Retry
+            </button>
+          </div>
+        )}
+        {state.ready === false ? (
+          !state.error && <p role="status">Loading bookshelf from the API…</p>
+        ) : adminPage ? (
+          <AdminDashboard
+            state={state}
+            selectBook={selectBook}
+            canRegister={canRegister}
+            openRegistration={(copy) => setDialog({ kind: 'registration', copy })}
+          />
+        ) : (
+          <>
+            <div className="intro">
+              <div>
+                <div className="eyebrow">
+                  Library / {state.bookcases.length === 1 ? state.bookcases[0].name : 'Shared bookcases'}
+                </div>
+                <h1>Your books, easy to find.</h1>
+                <p>Search, light up a section, and track books automatically by weight.</p>
+              </div>
+              {state.admin && (
+                <button
+                  className="primary"
+                  disabled={!canRegister}
+                  onClick={() => setDialog({ kind: 'registration', copy: null })}
+                >
+                  + Register book
+                </button>
+              )}
+            </div>
+            <div className="access-banner">
+              {state.admin ? (
+                <span>
+                  <b>Administrator access</b> · Manage books, sections and sensors.
+                </span>
+              ) : (
+                <>
+                  <span>
+                    <b>Open library</b> · Search, locate, borrow, return and view borrowing history. Name
+                    required to confirm borrowing.
+                  </span>
+                  <span className="rolebadge">No login required</span>
+                </>
+              )}
+            </div>
+            <div className="stats">
+              {stats.map(([label, total]) => (
+                <div className="stat" key={label}>
+                  <span>{label}</span>
+                  <b>{total}</b>
+                </div>
+              ))}
+            </div>
+            {state.pending.length > 0 && (
+              <div className="warnbox pending-alert" role="status">
+                <b>Borrower name required</b>
+                <span>{state.pending.map((loan) => loan.title).join(', ')}</span>
+                <button
+                  className="secondary rowbtn"
+                  onClick={() => {
+                    const loan = state.pending[0];
+                    setSelection({ sectionId: loan.location.section_id, copyId: loan.copy_id });
+                    setFocusTarget('detail');
+                  }}
+                >
+                  Confirm a loan
+                </button>
+              </div>
+            )}
+            <div className="layout">
+              <div>
+                <BookCollection
+                  books={state.books}
+                  sections={state.sections}
+                  selection={selection.copyId}
+                  selectBook={selectBook}
+                  query={query}
+                  setQuery={setQuery}
+                  filter={filter}
+                  setFilter={setFilter}
+                  locating={locating}
+                  notice={locateNotice}
+                />
+                <section className="card" tabIndex={-1} ref={historyRef} aria-labelledby="history-heading">
+                  <div className="sectionhead">
+                    <h2 id="history-heading">Borrowing history</h2>
+                    <span className="tiny">{demoMode ? 'Local demo records · Read only' : 'Read only'}</span>
+                  </div>
+                  <p className="tiny">
+                    Confirmed loans and unconfirmed removals are visible to everyone.
+                    {demoMode && ' Use fictional names in the demo.'}
+                  </p>
+                  <LoanTable loans={state.borrowings} />
+                </section>
+              </div>
+              <div>
+                <ShelfPreview
+                  state={state}
+                  selectedId={activeSection?.id}
+                  selectSection={(sectionId) => setSelection({ sectionId, copyId: null })}
+                />
+                {activeSection && (
+                  <SectionDetail
+                    key={activeSection.id}
+                    state={state}
+                    section={activeSection}
+                    selectedCopy={selection.copyId}
+                    detailRef={detailRef}
+                  />
+                )}
+                {state.admin && <Activity events={state.events} />}
+              </div>
+            </div>
+          </>
+        )}
+        {demoMode && (
+          <div className="footer">Demo data and simulated hardware · Use fictional borrower names.</div>
+        )}
+      </main>
+      {dialog?.kind === 'login' && (
+        <LoginDialog
+          onClose={() => setDialog(null)}
+          onLogin={() => {
+            setDialog(null);
+            navigate('admin');
+          }}
+        />
+      )}
+      {state.admin && dialog?.kind === 'registration' && (
+        <RegistrationDialog
+          state={state}
+          copy={dialog.copy}
+          selectedSection={activeSection?.id}
+          onClose={() => setDialog(null)}
+          onSave={(sectionId, copyId) => {
+            setSelection({ sectionId, copyId });
+            setQuery('');
+            setFilter('all');
+            setDialog(null);
+          }}
+        />
+      )}
+    </>
   );
 }
