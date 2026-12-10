@@ -26,12 +26,51 @@ int minIndex = 0;
 int scrollbarHeight = 0;
 int scrollbarYPosition;
 
-String books[] =
+struct Book
+{
+  String name;
+  int weight;
+  int slotNumber;
+  int shelfNumber;
+};
+
+const int shelves = 2;
+const int slotsPerShelf = 3;
+
+int slotsShelves[shelves][slotsPerShelf] =
+{
+  {1,3,5}, {2,4,6}
+};
+
+Book harryPotter =
 {
   "Harry Potter",
-  "Hunger Games",
+  500,
+  0,
+  0,
+};
+
+Book theStranger = 
+{
   "The Stranger",
+  150,
+  0,
+  1,
+};
+
+Book sourceCode =
+{
   "Source Code",
+  300,
+  1,
+  1,
+};
+
+Book books[] =
+{
+  harryPotter,
+  theStranger,
+  sourceCode
 };
 
 int currentMenuSize = sizeof(books) / sizeof(books[0]);
@@ -53,69 +92,7 @@ void loop() {
 }
 
 
-Action rawAction() {
-  int a0 = analogRead(A0);
-  int a1 = analogRead(A1);
-  if (a0 > CLICK_T) return CLICK;
-  if (a0 < LOW_T)   return UP;
-  if (a0 > HIGH_T)  return DOWN;
-  if (a1 < LOW_T)   return LEFT;
-  if (a1 > HIGH_T)  return RIGHT;
-  return NONE;
-}
-
-Action ReadJoystickAction()
-{
-  Action reading = rawAction();
-  if(reading != lastReading)
-  {
-    lastReading = reading;
-    lastChange = millis();
-  }
-
-  if(millis() - lastChange > DEBOUNCE_TIME && reading != stableAction)
-  {
-    stableAction = reading;
-    holdTimer = millis();
-    repeatTimer = millis();
-    return stableAction;
-  }
-
-  if(stableAction != Action::NONE && stableAction != Action::CLICK 
-    && millis() - holdTimer > HOLD_TIME && millis() - repeatTimer > REPEAT_TIME)
-  {
-      repeatTimer = millis();
-      return stableAction;
-  }
-
-  return Action::NONE;
-}
-
-void ControlInterfaceIndex(Action action)
-{
-  switch(action)
-  {
-    case NONE:
-      break;
-    case UP:
-      currentIndex--;
-      break;
-    case DOWN:
-      currentIndex++;
-      break;
-  }
-  if(currentIndex < 0)
-    currentIndex = 0;
-  if(currentIndex >= currentMenuSize)
-    currentIndex = currentMenuSize - 1;
-}
-
-void InteractCurrentButton()
-{
-  Serial.println(books[currentIndex]);
-}
-
-void showMenu(String items[], int itemN, int selected, char* menuName) 
+void showMenu(Book items[], int itemN, int selected, char* menuName) 
 {
   if(selected == 0)
   {
@@ -156,7 +133,7 @@ void showMenu(String items[], int itemN, int selected, char* menuName)
   u8g2.drawBox(0, itemY + 16*(selected-minIndex) - 15, 128, 15);
   u8g2.setFontMode(0);
   u8g2.setDrawColor(0);
-  u8g2.drawStr(0, itemY + 16*(selected-minIndex), items[selected].c_str());
+  u8g2.drawStr(0, itemY + 16*(selected-minIndex), items[selected].name.c_str());
   
   u8g2.setDrawColor(1);
   for(int i = minIndex; i < itemN; i++)
@@ -164,7 +141,7 @@ void showMenu(String items[], int itemN, int selected, char* menuName)
     if( i > maxIndex) break;
     if(i != selected)
     {
-      u8g2.drawStr(0, itemY, items[i].c_str());
+      u8g2.drawStr(0, itemY, items[i].name.c_str());
     }
     itemY += 16;
   }
