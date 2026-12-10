@@ -566,7 +566,8 @@ test('bookcase reads use shared validation and missing-resource errors', async (
   assert.deepEqual(Object.keys(missing), ['code', 'message', 'requestId']);
 });
 
-test('public section details match the hierarchy and expose only recorded device summaries', async () => {
+test('public section details match the hierarchy and expose recorded and effective device status', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(measuredAt) + 31_000 });
   const { body: bookcase } = await read(bookcasePath(id(201)));
   const [left, right] = bookcase.shelves[0].sections;
   const parent = {
@@ -579,8 +580,8 @@ test('public section details match the hierarchy and expose only recorded device
       ...left,
       ...parent,
       devices: {
-        weightSensor: { status: 'online', lastSeenAt: measuredAt },
-        led: { status: 'error', lastSeenAt: null },
+        weightSensor: { status: 'online', effectiveStatus: 'offline', lastSeenAt: measuredAt },
+        led: { status: 'error', effectiveStatus: 'offline', lastSeenAt: null },
       },
     },
   });
@@ -589,7 +590,7 @@ test('public section details match the hierarchy and expose only recorded device
     body: {
       ...right,
       ...parent,
-      devices: { weightSensor: { status: 'offline', lastSeenAt: null }, led: null },
+      devices: { weightSensor: { status: 'offline', effectiveStatus: 'offline', lastSeenAt: null }, led: null },
     },
   });
 });

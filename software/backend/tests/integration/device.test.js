@@ -190,7 +190,7 @@ test('missing or invalid controller configuration fails closed while inventory a
     assert.equal((await fetch(base + '/api/health')).status, 200);
     const section = await fetch(base + `/api/v1/sections/${id(3)}`);
     assert.equal(section.status, 200);
-    assert.deepEqual(Object.keys((await section.json()).devices.led).sort(), ['lastSeenAt', 'status']);
+    assert.deepEqual(Object.keys((await section.json()).devices.led).sort(), ['effectiveStatus', 'lastSeenAt', 'status']);
   }
   assert.deepEqual(await snapshotApplicationRows(guard), before);
 });

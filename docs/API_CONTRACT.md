@@ -90,7 +90,28 @@ The backend rejects shelf changes that would leave other than exactly two sectio
 
 The public bookcase list uses the hierarchy in section 9 with `items` and `nextCursor`. It provisionally accepts `limit` (default 20, maximum 100) and a cursor issued for the bookcase list. Bookcases sort by ascending `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and non-archived copy summaries by `copyId`. Bookcase detail provisionally returns a single item in the same shape. An existing empty bookcase returns `200` with `shelves: []`. Malformed identifiers return `400 VALIDATION_ERROR`, and a well-formed UUID with no bookcase returns `404 BOOKCASE_NOT_FOUND`. Confirm the list pagination and detail shape with the frontend team.
 
-Section detail provisionally returns the section fields from the bookcase hierarchy, plus `bookcase: { bookcaseId, name }`, `shelf: { shelfId, shelfNumber }`, and `devices: { weightSensor, led }`. Each device entry contains its recorded `status` and nullable `lastSeenAt`, or is null when there is no non-retired assignment of that type. These fields describe recorded device information. Unknown measurements stay null, and copy summaries describe recorded assignments.
+Section detail provisionally returns the section fields from the bookcase hierarchy, plus `bookcase: { bookcaseId, name }`, `shelf: { shelfId, shelfNumber }`, and `devices: { weightSensor, led }`. Each non-retired assignment includes its recorded `status`, nullable `lastSeenAt`, and the additive provisional field `effectiveStatus`. A missing or retired-only assignment is null. Unknown measurements stay null, and copy summaries describe recorded assignments.
+
+`effectiveStatus` is calculated for both device types at the same server time. Missing contact and contact older than 30 seconds give `offline`. At exactly 30 seconds contact is still fresh. A fresh report preserves its recorded `online`, `error`, or `offline` status. This read does not alter recorded health. The frontend can display `effectiveStatus` for current connectivity and `lastSeenAt` for last contact. Bookcase list and detail retain their existing hierarchy without device summaries.
+
+Example device fields in a section response evaluated at `2026-12-10T12:01:00Z`:
+
+```json
+{
+  "devices": {
+    "weightSensor": {
+      "status": "online",
+      "effectiveStatus": "offline",
+      "lastSeenAt": "2026-12-10T12:00:29.000Z"
+    },
+    "led": {
+      "status": "online",
+      "effectiveStatus": "online",
+      "lastSeenAt": "2026-12-10T12:00:30.000Z"
+    }
+  }
+}
+```
 
 Section copies provisionally uses the public copy-list item shape in section 9 with `items` and `nextCursor`. It lists non-archived copies assigned to the section in ascending `copyId` order and accepts `limit` (default 20, maximum 100) and a cursor issued for that section's copy list. An existing section with no active copies returns `200` with `items: []` and `nextCursor: null`. Malformed identifiers or query parameters return `400 VALIDATION_ERROR`. A well-formed UUID with no section returns `404 SECTION_NOT_FOUND`. Confirm the detail shape and copy-list pagination with the frontend team.
 
@@ -153,6 +174,10 @@ The backend persists a `set_led` command for the section's LED with `{"state":"o
 | 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability. |
 
 `202` confirms a stored command and the assignment used to target it. It provides no evidence of LED execution or copy presence. Locate targets only the assigned section. Public section toggles, cross-section lights-off behavior, and maintenance controls still require team decisions.
+
+**Unapproved proposals.** Current LED output and per-command frontend status are unavailable in the public reads. For live output, consider an optional LED-only report on the authenticated heartbeat, sampled from the controller's output state after local timeout logic. Acknowledgement can corroborate that firmware reported completing a timed operation. Output can change independently afterward. Persist a reported output state, its own server receipt time, and an ordering value only if the team approves a durable live output read. Missing or stale reports should produce `unknown`; connectivity or command state should never supply a substitute.
+
+For frontend Locate progress, consider a read keyed by the command ID returned by Locate. Expose a minimal status and deadline for that command, with an effective expired state for a queued or accepted row past the deadline. Avoid publishing section command history or hardware diagnostics. The same representation could be used after refresh or reconnect and with a future `command.status_changed` event. Both interfaces are proposals and are not implemented.
 
 ## 5. Weight events, borrowing confirmation, and public history
 

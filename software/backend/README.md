@@ -108,7 +108,9 @@ Both reads return recorded relationships, including empty collections and any in
 
 ### Section reads
 
-`GET /api/v1/sections/{sectionId}` returns the section hierarchy fields plus its parent `bookcase` and `shelf`, and `devices.weightSensor` and `devices.led`. Each device summary contains recorded `status` and nullable `lastSeenAt`. An unassigned or retired-only device type returns null. Device status is stored inventory data. LED on/off state and live connectivity are outside this response.
+`GET /api/v1/sections/{sectionId}` returns the section hierarchy fields plus its parent `bookcase` and `shelf`, and `devices.weightSensor` and `devices.led`. Each device summary preserves recorded `status` and nullable `lastSeenAt` and adds provisional `effectiveStatus`. Use the latter for connectivity and `lastSeenAt` for last contact. Missing contact or contact older than 30 seconds gives `offline`; contact at exactly 30 seconds is fresh. A missing or retired-only assignment returns null. The read uses one server timestamp for both devices and does not update the database. Bookcase hierarchy responses keep their existing shape.
+
+For example, a device can return `{"status":"online","effectiveStatus":"offline","lastSeenAt":"2026-12-10T12:00:29.000Z"}` when the clock is `2026-12-10T12:01:00Z`. Connectivity and acknowledgements provide no current LED output field. A heartbeat extension and a per-command status read remain unapproved proposals. See the [API contract](../../docs/API_CONTRACT.md) for section response and frontend integration details.
 
 `GET /api/v1/sections/{sectionId}/copies` lists non-archived copies assigned to that section in the shared public-copy format. It returns `items` and `nextCursor`, sorts by ascending `copyId`, and takes `limit` from 1 to 100 (default 20) and a cursor specific to the section. An existing section with no active copies returns an empty page. Invalid input returns `400 VALIDATION_ERROR`, and a missing section returns `404 SECTION_NOT_FOUND`. Unknown measurements stay null regardless of assigned copies. The section detail shape and copy pagination are provisional pending frontend agreement.
 
@@ -225,6 +227,8 @@ Run the heartbeat integration suite in the same disposable setup with `node --te
 Run `node --test tests/integration/locate.test.js` in the same disposable setup, serially with the other write suites. It verifies the persisted command, concurrent deduplication, redacted errors, and unchanged inventory and device records.
 
 Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies polling and the simulated heartbeat → Locate → polling → acknowledgement workflow, including retries, concurrency and exact deadline boundaries. The simulator tests HTTP and PostgreSQL behavior without physical hardware.
+
+Run `node --test tests/integration/section-status.test.js` in the same disposable setup to verify the effective-status boundary, reconnection, public response shape, and read-only behavior.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
