@@ -264,7 +264,7 @@ Authorization: Bearer <provisioned-controller-token>
 
 An eligible empty queue returns `200 OK` with `{"items":[]}`. The server returns at most 20 eligible commands, ordered by `issuedAt`, then `commandId`, both ascending. A command must target the authorized non-retired LED and its current section, be queued, and have an expiry strictly after server time. This step supports only the current Locate payload shown above. Other payloads and non-queued lifecycle states are excluded. As with Locate, missing or stale heartbeat contact, a recorded offline state, or an error report blocks delivery until a fresh online heartbeat. Polling does not refresh health.
 
-The proposed interval is 1–2 seconds. On network failure or `503`, retry with backoff and jitter. A repeated or concurrent poll can return the same queued `commandId` until acknowledgement or expiry. Firmware must deduplicate by command ID, honor the expiry, and avoid restarting the LED timer on duplicate delivery. This GET neither acknowledges a command nor extends its deadline. Retrieval confirms neither receipt nor execution. The future acknowledgement endpoint will handle command lifecycle transitions.
+The proposed interval is 1–2 seconds. On network failure or `503`, retry with backoff and jitter. A repeated or concurrent poll can return the same queued `commandId` until acknowledgement or expiry. Firmware must deduplicate by command ID, honor the expiry, and avoid restarting the LED timer on duplicate delivery. This GET neither acknowledges a command nor extends its deadline. Retrieval confirms neither receipt nor execution. Report lifecycle transitions through the acknowledgement endpoint.
 
 | HTTP status | Error code | Meaning |
 |---|---|---|
@@ -274,6 +274,49 @@ The proposed interval is 1–2 seconds. On network failure or `503`, retry with 
 | 403 | `DEVICE_TYPE_UNSUPPORTED` | The logical device is not an LED. |
 | 404 | `DEVICE_NOT_FOUND` | An authorized device is missing or retired. |
 | 409 | `LED_UNAVAILABLE` | The assigned LED is effectively offline or reporting an error. |
+| 500 | `INTERNAL_ERROR` | Unexpected backend failure. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability or invalid/missing provisioning. |
+
+### Phase 3 command acknowledgement implementation
+
+The HTTP bodies, lifecycle and retry rules below are provisional pending hardware-team confirmation. Send the controller bearer credential for the active logical LED, and use that LED's UUID and its command UUID.
+
+```http
+POST /api/v1/devices/22222222-2222-4222-8222-222222222222/commands/33333333-3333-4333-8333-333333333333/ack
+Authorization: Bearer <provisioned-controller-token>
+Content-Type: application/json
+
+{"status":"accepted"}
+```
+
+Send `{"status":"completed"}`, `{"status":"failed","failureReason":"LED execution failed"}`, or `{"status":"expired"}` for the other outcomes. Only `failed` permits and requires `failureReason`. It must be nonblank printable ASCII, at most 160 characters before trimming. Leading and trailing spaces are trimmed. Use a short generic reason and omit secrets, internal errors and device logs. Unknown JSON fields are rejected. The backend verifies ownership, current section assignment, and the supported Locate command type and payload.
+
+`200 OK` returns the recorded status:
+
+```json
+{"commandId":"33333333-3333-4333-8333-333333333333","status":"accepted"}
+```
+
+| Stored status | New transitions | Retry behavior |
+|---|---|---|
+| `queued` | `accepted` before the deadline with more than the LED duration remaining; `expired` at or after the deadline | Completion or failure requires acceptance first. |
+| `accepted` | `completed` or `failed` before the deadline; `expired` at or after the deadline | Retrying `accepted` succeeds only while more than the LED duration remains. It preserves `acceptedAt`. |
+| `completed`, `failed`, `expired` | None | Retrying the identical terminal outcome returns the original status even after the deadline. A failed retry must include the same trimmed reason. A different outcome, including a retry of acceptance, conflicts. |
+
+The existing Locate profile uses a 10-second LED duration and a 30-second command lifetime. The server checks time after acquiring the LED and command locks. At exactly `expiresAt`, a new execution-related acknowledgement is too late and `expired` is permitted. A rejected request leaves the command unchanged. An expired deadline makes queued work ineligible for polling and Locate conflict checks even when the row still has its earlier status. Acknowledgements use server-generated transition timestamps and preserve the original deadline.
+
+The workflow is online heartbeat → public Locate → authenticated poll → successful acceptance → execute and shut off on the local timer → report completion or failure. Before switching on, firmware must confirm acceptance and verify enough time remains for both the timed operation and the final acknowledgement. Network delay can consume that margin after a successful acceptance. Firmware owns output timing and deduplicates by `commandId` so retrying a lost response never restarts the timer. `completed` is a firmware report that the timed operation finished, including automatic shutdown. A late outcome can be rejected despite actual operation. Neither acknowledgement nor deadline rejection verifies current LED output or copy presence. Acknowledgement does not refresh heartbeat or change recorded connectivity. A valid completion or failure can still be recorded while recorded heartbeat health is offline or error.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid identifier or JSON acknowledgement. |
+| 401 | `DEVICE_UNAUTHENTICATED` | Missing or invalid bearer credential. |
+| 403 | `DEVICE_FORBIDDEN`, `DEVICE_TYPE_UNSUPPORTED` | Device outside controller scope or not an LED. |
+| 404 | `DEVICE_NOT_FOUND`, `COMMAND_NOT_FOUND` | Authorized device missing or retired, or command missing or owned by another device. |
+| 409 | `DEVICE_ASSIGNMENT_CHANGED`, `COMMAND_UNSUPPORTED` | Section mismatch or unsupported command type or payload. |
+| 409 | `COMMAND_STATE_CONFLICT` | An invalid transition or a conflicting terminal outcome. |
+| 409 | `COMMAND_EXPIRED`, `COMMAND_NOT_EXPIRED`, `COMMAND_INSUFFICIENT_TIME` | Deadline passed, expiry reported prematurely, or insufficient time remains to accept execution. |
+| 413 | `PAYLOAD_TOO_LARGE` | JSON request body exceeded the parser limit. |
 | 500 | `INTERNAL_ERROR` | Unexpected backend failure. |
 | 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability or invalid/missing provisioning. |
 

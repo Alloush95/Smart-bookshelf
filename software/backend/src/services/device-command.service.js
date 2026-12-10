@@ -3,6 +3,70 @@ import { effectiveDeviceStatus } from './device.service.js';
 const locatePayload = { state: 'on', durationMs: 10_000 };
 const locateLifetimeMs = 30_000;
 const pollLimit = 20;
+const terminalStatuses = new Set(['completed', 'failed', 'expired']);
+const acknowledgementFields = {
+  accepted: 'acceptedAt', completed: 'completedAt', failed: 'failedAt', expired: 'expiredAt',
+};
+
+function isLocateCommand(command) {
+  return command.type === 'set_led' &&
+    command.payload?.state === locatePayload.state &&
+    command.payload?.durationMs === locatePayload.durationMs &&
+    Object.keys(command.payload).length === Object.keys(locatePayload).length;
+}
+
+export async function acknowledgeDeviceCommand(deviceId, commandId, status, failureReason) {
+  const { prisma } = await import('../config/database.js');
+  return prisma.$transaction(async (transaction) => {
+    // Locate also locks the LED before inspecting its commands.
+    const [device] = await transaction.$queryRaw`
+      SELECT section_id AS "sectionId", type::text AS type
+      FROM devices
+      WHERE device_id = ${deviceId}::uuid AND retired_at IS NULL
+      FOR UPDATE
+    `;
+    if (!device) return { error: 'DEVICE_NOT_FOUND' };
+    if (device.type !== 'led') return { error: 'DEVICE_TYPE_UNSUPPORTED' };
+
+    const [command] = await transaction.$queryRaw`
+      SELECT section_id AS "sectionId", type::text AS type, payload, status::text AS status,
+             expires_at AS "expiresAt", failure_reason AS "failureReason"
+      FROM device_commands
+      WHERE command_id = ${commandId}::uuid AND device_id = ${deviceId}::uuid
+      FOR UPDATE
+    `;
+    if (!command) return { error: 'COMMAND_NOT_FOUND' };
+    if (device.sectionId !== command.sectionId) return { error: 'DEVICE_ASSIGNMENT_CHANGED' };
+    if (!isLocateCommand(command)) return { error: 'COMMAND_UNSUPPORTED' };
+
+    const result = { commandId, status };
+    if (terminalStatuses.has(command.status)) {
+      return command.status === status && (status !== 'failed' || command.failureReason === failureReason)
+        ? result : { error: 'COMMAND_STATE_CONFLICT' };
+    }
+
+    const now = new Date();
+    const remaining = command.expiresAt - now;
+    if (status === 'expired') {
+      if (remaining > 0) return { error: 'COMMAND_NOT_EXPIRED' };
+    } else {
+      if (remaining <= 0) return { error: 'COMMAND_EXPIRED' };
+      if (status !== 'accepted' && command.status !== 'accepted') {
+        return { error: 'COMMAND_STATE_CONFLICT' };
+      }
+      if (status === 'accepted' && remaining <= locatePayload.durationMs) {
+        return { error: 'COMMAND_INSUFFICIENT_TIME' };
+      }
+      if (command.status === status) return result;
+    }
+
+    await transaction.deviceCommand.update({
+      where: { commandId },
+      data: { status, [acknowledgementFields[status]]: now, ...(status === 'failed' && { failureReason }) },
+    });
+    return result;
+  }, { isolationLevel: 'ReadCommitted' });
+}
 
 export async function listQueuedLedCommands(deviceId) {
   const { prisma } = await import('../config/database.js');
@@ -74,10 +138,7 @@ export async function queueLocate(copyId) {
     if (outstanding.length > 0) {
       const [command] = outstanding;
       if (outstanding.length === 1 && command.status === 'queued' &&
-          command.sectionId === copy.sectionId && command.type === 'set_led' &&
-          command.payload?.state === locatePayload.state &&
-          command.payload?.durationMs === locatePayload.durationMs &&
-          Object.keys(command.payload).length === Object.keys(locatePayload).length) {
+          command.sectionId === copy.sectionId && isLocateCommand(command)) {
         return { commandId: command.commandId };
       }
       return { error: 'LED_COMMAND_IN_PROGRESS' };

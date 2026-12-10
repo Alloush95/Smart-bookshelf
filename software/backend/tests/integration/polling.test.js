@@ -244,18 +244,227 @@ test('a refused PostgreSQL connection returns a redacted 503', async () => {
         process.env.POLL_TEST_DEVICE_ID + '/commands', {
           headers: { Authorization: 'Bearer ' + process.env.POLL_TEST_TOKEN },
         });
-      console.log(JSON.stringify({ status: response.status, body: await response.json() }));
+      const ack = await fetch('http://127.0.0.1:' + server.address().port + '/api/v1/devices/' +
+        process.env.POLL_TEST_DEVICE_ID + '/commands/' + process.env.ACK_TEST_COMMAND_ID + '/ack', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + process.env.POLL_TEST_TOKEN, 'Content-Type': 'application/json' },
+          body: '{"status":"accepted"}',
+        });
+      console.log(JSON.stringify(await Promise.all([response, ack].map(async (item) =>
+        ({ status: item.status, body: await item.json() })))));
     } finally {
       server.close();
       await disconnectDatabase();
     }
   `], {
     cwd: new URL('../../', import.meta.url),
-    env: { ...process.env, DATABASE_URL: url.toString(), POLL_TEST_DEVICE_ID: led, POLL_TEST_TOKEN: token },
+    env: {
+      ...process.env, DATABASE_URL: url.toString(), POLL_TEST_DEVICE_ID: led,
+      POLL_TEST_TOKEN: token, ACK_TEST_COMMAND_ID: id(90),
+    },
     timeout: 15_000,
   });
-  const result = JSON.parse(stdout);
-  assertError(result, 503, 'SERVICE_UNAVAILABLE');
-  assert.equal(result.body.error.message, 'The database is temporarily unavailable.');
-  assert.deepEqual(JSON.parse(stderr), { code: 'SERVICE_UNAVAILABLE', requestId: result.body.error.requestId });
+  const results = JSON.parse(stdout);
+  assert.equal(results.length, 2);
+  for (const result of results) {
+    assertError(result, 503, 'SERVICE_UNAVAILABLE');
+    assert.equal(result.body.error.message, 'The database is temporarily unavailable.');
+  }
+  assert.deepEqual(stderr.trim().split('\n').map((line) => JSON.parse(line)), results.map(({ body: { error } }) => ({
+    code: error.code, requestId: error.requestId,
+  })));
+});
+
+async function acknowledge(commandId, body, { deviceId = led, credential = token, raw = false } = {}) {
+  const response = await fetch(`${origin}/api/v1/devices/${deviceId}/commands/${commandId}/ack`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(credential && { Authorization: `Bearer ${credential}` }) },
+    body: raw ? body : JSON.stringify(body),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+function assertAcknowledgement(result, commandId, status) {
+  assert.deepEqual(result, { status: 200, body: { commandId, status } });
+}
+
+function readCommand(commandId) {
+  return prisma.deviceCommand.findUniqueOrThrow({ where: { commandId } });
+}
+
+test('simulated heartbeat, Locate, poll, acknowledgement, completion, replay and fresh Locate', async (t) => {
+  const heartbeat = await fetch(`${origin}/api/v1/devices/${led}/heartbeat`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: led, status: 'online', reportedAt: new Date().toISOString() }),
+  });
+  assert.equal(heartbeat.status, 200);
+  const locatePath = `${origin}/api/v1/copies/${id(6)}/locate`;
+  const locate = await fetch(locatePath, { method: 'POST' });
+  assert.equal(locate.status, 202);
+  const { commandId, status } = await locate.json();
+  assert.equal(status, 'queued');
+  const queued = await readCommand(commandId);
+  assert.equal(queued.status, 'queued');
+  assert.deepEqual((await poll()).body.items.map((command) => command.commandId), [commandId]);
+  const before = await snapshotApplicationRows(guard);
+  const acceptance = await acknowledge(commandId, { status: 'accepted' });
+  assertAcknowledgement(acceptance, commandId, 'accepted');
+  const accepted = await readCommand(commandId);
+  assert.equal(accepted.status, 'accepted');
+  assert.ok(accepted.acceptedAt >= queued.issuedAt && accepted.acceptedAt.getTime() <= Date.now());
+  assert.deepEqual(accepted, { ...queued, acceptedAt: accepted.acceptedAt, status: 'accepted' });
+  assert.deepEqual(await poll(), { status: 200, body: { items: [] } });
+  assertAcknowledgement(await acknowledge(commandId, { status: 'accepted' }), commandId, 'accepted');
+  assert.deepEqual(await readCommand(commandId), accepted);
+
+  t.mock.timers.enable({ apis: ['Date'], now: accepted.acceptedAt.getTime() + queued.payload.durationMs });
+  const completion = await acknowledge(commandId, { status: 'completed' });
+  assertAcknowledgement(completion, commandId, 'completed');
+  const completed = await readCommand(commandId);
+  assert.ok(completed.completedAt >= accepted.acceptedAt && completed.completedAt.getTime() <= Date.now());
+  assert.deepEqual(completed, { ...accepted, completedAt: completed.completedAt, status: 'completed' });
+  assertAcknowledgement(await acknowledge(commandId, { status: 'completed' }), commandId, 'completed');
+  assert.deepEqual(await readCommand(commandId), completed);
+  assert.deepEqual({ ...await snapshotApplicationRows(guard), device_commands: before.device_commands }, before);
+  const next = await fetch(locatePath, { method: 'POST' });
+  assert.equal(next.status, 202);
+  assert.notEqual((await next.json()).commandId, commandId);
+  assert.deepEqual(await readCommand(commandId), completed);
+  t.diagnostic(JSON.stringify({ led, queued, acceptance: acceptance.body, acceptedAt: accepted.acceptedAt,
+    completion: completion.body, completedAt: completed.completedAt }));
+});
+
+test('accepted commands can fail even with a faulted heartbeat and exact failure replay preserves history', async () => {
+  const command = await prisma.deviceCommand.create({ data: commandData({ status: 'accepted' }) });
+  await prisma.device.update({ where: { deviceId: led }, data: { status: 'error' } });
+  const before = await snapshotApplicationRows(guard);
+  const failed = { status: 'failed', failureReason: 'LED execution failed' };
+  assertAcknowledgement(await acknowledge(command.commandId, failed), command.commandId, 'failed');
+  const stored = await readCommand(command.commandId);
+  assert.ok(stored.failedAt >= command.acceptedAt && stored.failedAt.getTime() <= Date.now());
+  assert.deepEqual(stored, { ...command, ...failed, failedAt: stored.failedAt });
+  assertAcknowledgement(await acknowledge(command.commandId, failed), command.commandId, 'failed');
+  assertError(await acknowledge(command.commandId, { ...failed, failureReason: 'Different outcome' }),
+    409, 'COMMAND_STATE_CONFLICT');
+  assertError(await acknowledge(command.commandId, { status: 'completed' }), 409, 'COMMAND_STATE_CONFLICT');
+  assert.deepEqual(await readCommand(command.commandId), stored);
+  assert.deepEqual({ ...await snapshotApplicationRows(guard), device_commands: before.device_commands }, before);
+});
+
+test('completion remains eligible with offline heartbeat and exact terminal replay survives expiry', async (t) => {
+  const command = await prisma.deviceCommand.create({ data: commandData({ status: 'accepted' }) });
+  await prisma.device.update({ where: { deviceId: led }, data: { status: 'offline' } });
+  assertAcknowledgement(await acknowledge(command.commandId, { status: 'completed' }), command.commandId, 'completed');
+  const completed = await readCommand(command.commandId);
+  t.mock.timers.enable({ apis: ['Date'], now: command.expiresAt });
+  assertAcknowledgement(await acknowledge(command.commandId, { status: 'completed' }), command.commandId, 'completed');
+  assertError(await acknowledge(command.commandId, { status: 'accepted' }), 409, 'COMMAND_STATE_CONFLICT');
+  assert.deepEqual(await readCommand(command.commandId), completed);
+});
+
+test('acknowledgement deadlines are strict and expiry is allowed exactly at the boundary', async (t) => {
+  const queued = await prisma.deviceCommand.create({ data: commandData() });
+  const accepted = await prisma.deviceCommand.create({
+    data: commandData({ status: 'accepted', expiresAt: queued.expiresAt }),
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: queued.expiresAt.getTime() - 10_000 });
+  assertError(await acknowledge(queued.commandId, { status: 'expired' }), 409, 'COMMAND_NOT_EXPIRED');
+  assertError(await acknowledge(queued.commandId, { status: 'accepted' }), 409, 'COMMAND_INSUFFICIENT_TIME');
+  assertError(await acknowledge(accepted.commandId, { status: 'accepted' }), 409, 'COMMAND_INSUFFICIENT_TIME');
+  t.mock.timers.setTime(queued.expiresAt.getTime());
+  assertError(await acknowledge(queued.commandId, { status: 'accepted' }), 409, 'COMMAND_EXPIRED');
+  assertError(await acknowledge(accepted.commandId, { status: 'accepted' }), 409, 'COMMAND_EXPIRED');
+  assertError(await acknowledge(accepted.commandId, { status: 'completed' }), 409, 'COMMAND_EXPIRED');
+  assertError(await acknowledge(accepted.commandId, { status: 'failed', failureReason: 'Output fault' }),
+    409, 'COMMAND_EXPIRED');
+  for (const command of [queued, accepted]) {
+    assert.deepEqual(await readCommand(command.commandId), command);
+    assertAcknowledgement(await acknowledge(command.commandId, { status: 'expired' }), command.commandId, 'expired');
+    t.mock.timers.setTime(queued.expiresAt.getTime() + 1);
+    const stored = await readCommand(command.commandId);
+    assert.deepEqual(stored, { ...command, status: 'expired', expiredAt: new Date(Date.now() - 1) });
+    assertAcknowledgement(await acknowledge(command.commandId, { status: 'expired' }), command.commandId, 'expired');
+    assertError(await acknowledge(command.commandId, { status: 'accepted' }), 409, 'COMMAND_STATE_CONFLICT');
+    assert.deepEqual(await readCommand(command.commandId), stored);
+    t.mock.timers.setTime(queued.expiresAt.getTime());
+  }
+});
+
+test('the acknowledgement API rejects invalid payloads, ownership and section mismatches', async () => {
+  const command = await prisma.deviceCommand.create({ data: commandData() });
+  const wrongOwner = await prisma.deviceCommand.create({ data: commandData({ deviceId: otherLed, sectionId: id(4) }) });
+  const wrongSection = await prisma.deviceCommand.create({ data: commandData({ sectionId: id(4) }) });
+  const unsupported = await prisma.deviceCommand.create({ data: commandData({ payload: { state: 'off' } }) });
+  const before = await snapshotApplicationRows(guard);
+  const body = { status: 'accepted' };
+  assertError(await acknowledge(command.commandId, body, { credential: null }), 401, 'DEVICE_UNAUTHENTICATED');
+  assertError(await acknowledge(command.commandId, body, { credential: '0'.repeat(64) }), 401, 'DEVICE_UNAUTHENTICATED');
+  assertError(await acknowledge(command.commandId, body, { credential: otherToken }), 403, 'DEVICE_FORBIDDEN');
+  assertError(await acknowledge(command.commandId, body, { deviceId: 'invalid' }), 400, 'VALIDATION_ERROR');
+  assertError(await acknowledge('invalid', body), 400, 'VALIDATION_ERROR');
+  assertError(await acknowledge(command.commandId, body, { deviceId: sensor }), 403, 'DEVICE_TYPE_UNSUPPORTED');
+  for (const deviceId of [retired, missing]) {
+    assertError(await acknowledge(command.commandId, body, { deviceId }), 404, 'DEVICE_NOT_FOUND');
+  }
+  const invisible = await acknowledge(wrongOwner.commandId, body);
+  const absent = await acknowledge(id(150), body);
+  assertError(invisible, 404, 'COMMAND_NOT_FOUND');
+  assertError(absent, 404, 'COMMAND_NOT_FOUND');
+  assert.equal(invisible.body.error.message, absent.body.error.message);
+  assertError(await acknowledge(wrongSection.commandId, body), 409, 'DEVICE_ASSIGNMENT_CHANGED');
+  assertError(await acknowledge(unsupported.commandId, body), 409, 'COMMAND_UNSUPPORTED');
+  for (const invalidBody of [[], { status: 'queued' }, { ...body, field: true },
+    { ...body, failureReason: 'unexpected' }, { status: 'failed' }, { status: 'failed', failureReason: ' ' },
+    { status: 'failed', failureReason: 'a'.repeat(161) }, { status: 'failed', failureReason: 'a\nb' }]) {
+    assertError(await acknowledge(command.commandId, invalidBody), 400, 'VALIDATION_ERROR');
+  }
+  assertError(await acknowledge(command.commandId, '{', { raw: true }), 400, 'VALIDATION_ERROR');
+  assertError(await acknowledge(command.commandId, { status: 'failed', failureReason: 'a'.repeat(110_000) }),
+    413, 'PAYLOAD_TOO_LARGE');
+  assertError(await acknowledge(command.commandId, { status: 'completed' }), 409, 'COMMAND_STATE_CONFLICT');
+  assertError(await acknowledge(command.commandId, { status: 'failed', failureReason: 'Failure' }),
+    409, 'COMMAND_STATE_CONFLICT');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('concurrent acceptance, Locate, and conflicting terminal reports preserve a single outcome', async () => {
+  const command = await prisma.deviceCommand.create({ data: commandData() });
+  const body = { status: 'accepted' };
+  const [locate, ...replies] = await Promise.all([
+    fetch(`${origin}/api/v1/copies/${id(6)}/locate`, { method: 'POST' }),
+    ...Array.from({ length: 5 }, () => acknowledge(command.commandId, body)),
+  ]);
+  if (locate.status === 202) assert.equal((await locate.json()).commandId, command.commandId);
+  else assertError({ status: locate.status, body: await locate.json() }, 409, 'LED_COMMAND_IN_PROGRESS');
+  for (const reply of replies) assertAcknowledgement(reply, command.commandId, 'accepted');
+  const accepted = await readCommand(command.commandId);
+  const reports = [{ status: 'completed' }, { status: 'failed', failureReason: 'Output fault' }];
+  const outcomes = await Promise.all(reports.map((report) => acknowledge(command.commandId, report)));
+  assert.deepEqual(outcomes.map((outcome) => outcome.status).sort(), [200, 409]);
+  const winner = outcomes.find(({ status }) => status === 200);
+  const stored = await readCommand(command.commandId);
+  assert.equal(stored.status, winner.body.status);
+  assert.equal(stored.acceptedAt.getTime(), accepted.acceptedAt.getTime());
+  assert.equal(await prisma.deviceCommand.count(), 1);
+  assertError(outcomes.find(({ status }) => status === 409), 409, 'COMMAND_STATE_CONFLICT');
+});
+
+test('unexpected acknowledgement database errors return redacted JSON without changing application rows', async () => {
+  const command = await prisma.deviceCommand.create({ data: commandData() });
+  const before = await snapshotApplicationRows(guard);
+  const client = await connectClient(testUrlString);
+  try {
+    await client.query('ALTER TABLE public.device_commands RENAME TO ack_test_hidden_commands');
+    try {
+      const result = await acknowledge(command.commandId, { status: 'accepted' });
+      assertError(result, 500, 'INTERNAL_ERROR');
+      assert.equal(result.body.error.message, 'An unexpected error occurred.');
+    } finally {
+      await client.query('ALTER TABLE public.ack_test_hidden_commands RENAME TO device_commands');
+    }
+  } finally {
+    await client.end();
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
 });

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getDeviceCommands, postHeartbeat } from '../controllers/device.controller.js';
+import { getDeviceCommands, postCommandAcknowledgement, postHeartbeat } from '../controllers/device.controller.js';
 import { createDeviceAuth } from '../middleware/device-auth.js';
 
 export function createDeviceRouter(configuration) {
@@ -10,5 +10,6 @@ export function createDeviceRouter(configuration) {
     response.set('Cache-Control', 'no-store');
     next();
   }, authenticateDevice, getDeviceCommands);
+  router.post('/:deviceId/commands/:commandId/ack', authenticateDevice, postCommandAcknowledgement);
   return router;
 }

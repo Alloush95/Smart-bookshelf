@@ -62,6 +62,20 @@ The proposed response has an `items` array with up to 20 queued, unexpired Locat
 
 Keep heartbeat reporting separate from polling. An offline or faulted LED receives `409 LED_UNAVAILABLE`. Retry transport and temporary service failures with backoff and jitter. Check provisioning on authentication or authorization failures. Duplicate polls can return the same command ID. Firmware must deduplicate and honor expiry. A GET changes neither command lifecycle nor LED state. See the [command polling contract](../../docs/API_CONTRACT.md#phase-3-command-polling-implementation) for full HTTP and JSON examples and error codes.
 
+## Device command acknowledgement
+
+After an authenticated online heartbeat, queue Locate for a copy assigned to that LED and retrieve its command by authenticated polling. Set `$commandId` to the returned UUID, then acknowledge acceptance using the same controller credential:
+
+```powershell
+$ackUri = "http://127.0.0.1:3000/api/v1/devices/$deviceId/commands/$commandId/ack"
+$headers = @{ Authorization = "Bearer $controllerToken" }
+Invoke-RestMethod -Method Post -Uri $ackUri -Headers $headers -ContentType 'application/json' -Body '{"status":"accepted"}'
+```
+
+A `200` returns `commandId` and the recorded `status`. Accepted commands disappear from polling. Once firmware confirms acceptance and sufficient remaining time, it may start the timed LED operation. After successful automatic shutdown, report `{"status":"completed"}` to the same URL. Report `{"status":"failed","failureReason":"LED execution failed"}` for a known failure, or `{"status":"expired"}` once the server deadline has elapsed. Use generic reasons without private values or logs.
+
+Retry a lost response with the same body. Terminal retries preserve the original result. An acceptance retry does not extend the deadline and stops succeeding when the remaining time is insufficient. Deduplicate physical execution by command ID. A successful response records the device's report and does not establish current LED output. Heartbeats remain independent. See the [acknowledgement contract](../../docs/API_CONTRACT.md#phase-3-command-acknowledgement-implementation) for the provisional transition matrix, deadlines, and error codes.
+
 ## Public book catalog
 
 `GET /api/v1/books` is public. Omit `q` or send a blank search to list all metadata. Search trims surrounding whitespace and matches literal substrings of title, author, or ISBN case-insensitively. The page size defaults to 20 and accepts integers from 1 to 100. Query parameters must be supplied at most once.
@@ -210,7 +224,7 @@ Run the heartbeat integration suite in the same disposable setup with `node --te
 
 Run `node --test tests/integration/locate.test.js` in the same disposable setup, serially with the other write suites. It verifies the persisted command, concurrent deduplication, redacted errors, and unchanged inventory and device records.
 
-Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies retrieval of a command created by Locate, authorization, filtering, bounded ordering, concurrent polling, and unchanged records.
+Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies polling and the simulated heartbeat → Locate → polling → acknowledgement workflow, including retries, concurrency and exact deadline boundaries. The simulator tests HTTP and PostgreSQL behavior without physical hardware.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
