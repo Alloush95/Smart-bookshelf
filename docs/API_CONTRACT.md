@@ -311,7 +311,24 @@ The transaction writes one resolved return event and one confirmed copy associat
 
 Both resolvers acquire the same transaction-scoped PostgreSQL advisory lock before section, sensor, reading, and local inventory locks. The lock prevents a removal or return in another section from changing the eligible loan set during matching. No foreign section locks are acquired. Advisory contention is bounded, and busy local copy or borrowing locks defer without waiting, including locks held by Locate. Unrelated inventory reads and ordinary ingestion do not acquire this advisory lock. Future borrower confirmation, registration, candidate selection, or administrative writes that can affect detection eligibility must take the same advisory lock before section locks and follow the existing lock order.
 
-Serializing these writes does not establish physical sequence across sensors. An unresolved or not-yet-processed removal elsewhere could add a plausible candidate after a return is matched. Keep live processing disabled until that condition is addressed or conservatively handled. Unresolved-event persistence and safe queue processing remain future work. The matching limits and calibration thresholds remain provisional.
+Serializing these writes does not establish physical sequence across sensors. An unresolved or not-yet-processed removal elsewhere could add a plausible candidate after a return is matched. Keep live processing disabled until that condition is addressed or conservatively handled. The matching limits and calibration thresholds remain provisional.
+
+### Phase 4 internal unresolved event persistence
+
+`recordUnresolvedWeightEvent` runs the classifier and matcher under the same advisory and section-first locks as removal and return resolution. It records a significant eligible reading according to its match result:
+
+| Match result | Stored resolution status |
+|---|---|
+| Complete ambiguous removal | `awaiting_candidate_selection` |
+| Complete unmatched removal or return | `unmatched` |
+| Ambiguous return, or a sole foreign or mixed-section return | `awaiting_admin_resolution` |
+| Incomplete search in either direction | `awaiting_admin_resolution` |
+
+The event stores the verified baseline, the selected reading's measured weight, and the exact signed delta. `detectedAt` uses server time at or after measurement and receipt. A future-skewed reading defers until then. `resolvedAt` is null. Complete candidate lists retain deterministic nested arrays of physical copy summaries with `copyId`, `bookId`, and `title`. Return summaries add `originalSectionId` for internal review. The event's `sectionId` is the detecting section. Unmatched and incomplete searches record an empty array. Incomplete searches never expose a partial list for selection. The schema has no separate review-reason field. Specific search-limit reasons are not durable.
+
+Recording an event marks its source reading `processed`, meaning detection is complete and the event is durable. Resolution is tracked separately by the event status. No confirmed associations, inventory changes, loan changes, baseline advancement, or observation changes occur. A consistent replay returns `already_recorded` with the original event ID and status. Replays preserve candidate evidence and timestamps. Unique matches, insignificant changes, and blocked conditions leave records unchanged. Baseline, inventory, and continuity problems must be addressed before matching can proceed.
+
+Later readings can still queue and update the latest trustworthy observation. The unresolved event blocks normal matching against the held baseline. The next queue-processing step should defer automatic return resolution if another section has a possible unresolved or unprocessed removal at or before the return, allowing for clock uncertainty. If ordering or a trustworthy progress bound cannot be established, the return should stay deferred or go to review. The shared writer lock serializes database operations and supplies no cross-sensor physical ordering guarantee. Live ingestion still does not invoke event processing. Public candidate selection is Phase 5; administrative resolution and reconciliation are Phase 6.
 
 ```json
 {

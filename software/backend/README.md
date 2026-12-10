@@ -229,6 +229,14 @@ Both resolvers take advisory lock `(170024, 5)` before section, sensor, reading,
 
 Return and removal resolution remain internal. Database write coordination does not order physical events from different sections. An unresolved or not-yet-processed removal may hide a competing return candidate, so live processing remains disabled. See the [atomic return contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-original-section-return-resolution).
 
+### Internal unresolved event persistence
+
+`recordUnresolvedWeightEvent` uses the same transaction, advisory lock, classifier and matcher as the resolvers. It records complete ambiguous removals as `awaiting_candidate_selection`, complete unmatched changes as `unmatched`, and ambiguous returns, wrong-section return candidates, and incomplete searches as `awaiting_admin_resolution`. Blocked, insignificant, or uniquely resolvable readings do not create an unresolved event. A matching baseline or continuity problem must be resolved separately.
+
+Complete matches retain nested candidate summaries in deterministic order. Return candidates include the original section ID for review. Unmatched and incomplete searches store empty lists. The event stores the selected measured weight and exact delta, with a server detection time and null resolution time. The reading becomes `processed` to indicate durable detection. Event resolution and confirmed copy associations are separate. A verified retry preserves the event ID, evidence, and timestamps. The transaction preserves inventory, borrowings, observations, and the verified baseline.
+
+Later stable readings still queue, and the unresolved event blocks matching. Before enabling automatic queue processing, defer cross-section returns when an unresolved or unprocessed removal could add a competing loan and physical ordering is uncertain. Public candidate selection and administrative resolution remain Phase 5 and Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
+
 ### Backend work still required
 
 Database constraints do **not** implement these workflows or invariants:
@@ -302,6 +310,8 @@ Run `node --test tests/unit/weight-matching.test.js` for direct search tests and
 Run `node --test tests/integration/weight-resolution.test.js` in the same disposable setup for atomic removal, consistent inventory reads, concurrent retries, and forced late-stage rollback.
 
 Run `node --test tests/integration/weight-return.test.js` serially in the same setup for confirmed, unconfirmed, mixed returns, wrong-section protection, historical retries, cross-section contention, and rollback.
+
+Run `node --test tests/integration/unresolved-weight-event.test.js` serially in the same setup for unresolved status mapping, evidence preservation, queue blocking, retries, and rollback.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 

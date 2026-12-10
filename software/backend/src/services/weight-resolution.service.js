@@ -1,5 +1,6 @@
 import { Prisma } from '../generated/prisma/client.ts';
 import { matchQueuedWeightReading } from './weight-matching.service.js';
+import { isInventoryId } from './inventory.service.js';
 
 const ExactDecimal = Prisma.Decimal.clone({ precision: 70 });
 const openBorrowing = {
@@ -8,6 +9,7 @@ const openBorrowing = {
 const removalProvenance = {
   select: { sectionId: true, direction: true, resolutionStatus: true, copies: { select: { copyId: true } } },
 };
+const unresolvedStatuses = ['awaiting_candidate_selection', 'unmatched', 'awaiting_admin_resolution'];
 
 function sameCopies(ids, expected) {
   return ids.length === expected.length && new Set(ids).size === expected.length &&
@@ -20,17 +22,23 @@ function fromSectionRemoval(loan, sectionId) {
     removal.resolutionStatus === 'resolved' && removal.copies.some(({ copyId }) => copyId === loan.copyId);
 }
 
+function consistentEventReading(event, reading) {
+  return reading.processingStatus === 'processed' && reading.stable && event.sectionId === reading.sectionId &&
+    event.detectedAt >= reading.measuredAt && event.detectedAt >= reading.receivedAt &&
+    event.currentWeightGrams.eq(reading.weightGrams) &&
+    (event.direction === 'return' ? event.deltaWeightGrams.gt(0) : event.deltaWeightGrams.lt(0)) &&
+    new ExactDecimal(event.currentWeightGrams.toString()).minus(event.previousWeightGrams.toString())
+      .eq(event.deltaWeightGrams.toString());
+}
+
 function existingResolutionResult(direction, event, reading) {
   const copyIds = event.copies.map(({ copyId }) => copyId);
   const candidates = event.candidateCombinations;
   const isReturn = direction === 'return';
   const loans = isReturn ? event.returnBorrowings : event.removalBorrowings;
-  if (reading.processingStatus !== 'processed' || !reading.stable || event.sectionId !== reading.sectionId ||
+  if (!consistentEventReading(event, reading) ||
       event.direction !== direction || event.resolutionStatus !== 'resolved' || !event.resolvedAt ||
-      event.detectedAt < reading.measuredAt || event.detectedAt < reading.receivedAt || event.resolvedAt < event.detectedAt ||
-      !event.currentWeightGrams.eq(reading.weightGrams) || !(isReturn ? event.deltaWeightGrams.gt(0) : event.deltaWeightGrams.lt(0)) ||
-      !new ExactDecimal(event.currentWeightGrams.toString()).minus(event.previousWeightGrams.toString())
-        .eq(event.deltaWeightGrams.toString()) ||
+      event.resolvedAt < event.detectedAt ||
       copyIds.length === 0 || !Array.isArray(candidates) || candidates.length !== 1 ||
       !Array.isArray(candidates[0]) || !sameCopies(candidates[0].map((copy) => copy?.copyId), copyIds) ||
       !sameCopies(loans.map(({ copyId }) => copyId), copyIds) ||
@@ -49,8 +57,82 @@ function existingResolutionResult(direction, event, reading) {
   return { outcome: 'already_resolved', weightEventId: event.weightEventId, copyIds: copyIds.sort() };
 }
 
+function validUnresolvedCandidates(event) {
+  const { candidateCombinations: combinations, direction, resolutionStatus, sectionId } = event;
+  if (!Array.isArray(combinations)) return false;
+  if (resolutionStatus === 'unmatched') return combinations.length === 0;
+  if (resolutionStatus === 'awaiting_candidate_selection' && (direction !== 'removal' || combinations.length < 2)) {
+    return false;
+  }
+  if (resolutionStatus === 'awaiting_admin_resolution' && direction === 'removal') {
+    return combinations.length === 0;
+  }
+  const seen = new Set();
+  for (const combination of combinations) {
+    if (!Array.isArray(combination) || combination.length === 0 || !combination.every((copy) =>
+      typeof copy?.copyId === 'string' && isInventoryId(copy.copyId) &&
+      typeof copy.bookId === 'string' && isInventoryId(copy.bookId) && typeof copy.title === 'string' &&
+      (direction === 'removal' || (typeof copy.originalSectionId === 'string' && isInventoryId(copy.originalSectionId))))) return false;
+    const ids = combination.map(({ copyId }) => copyId);
+    if (new Set(ids).size !== ids.length) return false;
+    const key = JSON.stringify(ids.sort());
+    if (seen.has(key)) return false;
+    seen.add(key);
+  }
+  return direction !== 'return' || combinations.length !== 1 ||
+    combinations[0].some(({ originalSectionId }) => originalSectionId !== sectionId);
+}
+
+function existingUnresolvedResult(event, reading) {
+  if (!consistentEventReading(event, reading) || !unresolvedStatuses.includes(event.resolutionStatus) ||
+      event.resolvedAt !== null || event.copies.length || event.removalBorrowings.length || event.returnBorrowings.length ||
+      !validUnresolvedCandidates(event)) {
+    return { outcome: 'blocked', reason: 'EXISTING_UNRESOLVED_EVENT_INCONSISTENT' };
+  }
+  return { outcome: 'already_recorded', weightEventId: event.weightEventId, resolutionStatus: event.resolutionStatus };
+}
+
+function unresolvedStatus(match) {
+  if (match.outcome === 'search_limit_exceeded') return 'awaiting_admin_resolution';
+  if (!match.searchComplete) return null;
+  if (match.outcome === 'unmatched') return 'unmatched';
+  if (match.outcome === 'ambiguous') return match.direction === 'removal' ? 'awaiting_candidate_selection' : 'awaiting_admin_resolution';
+  if (match.disposition === 'suspected_wrong_section_return') return 'awaiting_admin_resolution';
+  return null;
+}
+
+async function loadCandidateEvidence(transaction, match) {
+  if (!match.searchComplete || match.outcome === 'unmatched') return [];
+  const copyIds = [...new Set(match.combinations.flatMap((combination) => combination.copyIds))];
+  const copies = await transaction.bookCopy.findMany({
+    where: { copyId: { in: copyIds } },
+    select: { copyId: true, bookId: true, sectionId: true, book: { select: { title: true } } },
+  });
+  if (copies.length !== copyIds.length) return null;
+
+  const summaries = new Map(copies.map(({ copyId, bookId, book }) => [copyId, { copyId, bookId, title: book.title }]));
+  if (match.direction === 'return') {
+    const sections = new Map(copies.map(({ copyId, sectionId }) => [copyId, sectionId]));
+    const loans = await transaction.borrowing.findMany({
+      where: { ...openBorrowing, copyId: { in: copyIds } },
+      select: { copyId: true, removalEvent: removalProvenance },
+    });
+    if (!sameCopies(loans.map(({ copyId }) => copyId), copyIds) ||
+        loans.some((loan) => !fromSectionRemoval(loan, sections.get(loan.copyId)))) return null;
+    for (const { copyId, removalEvent } of loans) summaries.get(copyId).originalSectionId = removalEvent.sectionId;
+  }
+  return match.combinations.map(({ copyIds: ids }) => ids.map((copyId) => summaries.get(copyId)));
+}
+
 function requireCount(operation, expected, actual) {
   if (actual !== expected) throw new Error(`Weight resolution could not complete ${operation}.`);
+}
+
+async function markReadingProcessed(transaction, sectionId, readingId) {
+  const processed = await transaction.weightReading.updateMany({
+    where: { readingId, sectionId, processingStatus: 'queued' }, data: { processingStatus: 'processed' },
+  });
+  requireCount('reading status update', 1, processed.count);
 }
 
 async function loadReturnBorrowings(transaction, copies, sectionId, measuredAt) {
@@ -84,9 +166,14 @@ export function resolveUniqueReturn(options) {
   return resolveWeightChange('return', options);
 }
 
+export function recordUnresolvedWeightEvent(options) {
+  return resolveWeightChange('unresolved', options);
+}
+
 async function resolveWeightChange(direction, { sectionId, readingId, noiseToleranceGrams, matchingToleranceGrams }) {
   const { prisma } = await import('../config/database.js');
   const isReturn = direction === 'return';
+  const recordingUnresolved = direction === 'unresolved';
   let waitingForResolutionLock = true;
   try {
     return await prisma.$transaction(async (transaction) => {
@@ -126,7 +213,12 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
         },
       });
       if (existing) {
-        if (['awaiting_candidate_selection', 'unmatched', 'awaiting_admin_resolution'].includes(existing.resolutionStatus)) {
+        if (recordingUnresolved) {
+          return unresolvedStatuses.includes(existing.resolutionStatus)
+            ? existingUnresolvedResult(existing, reading)
+            : { outcome: 'deferred', reason: 'READING_HAS_TERMINAL_EVENT' };
+        }
+        if (unresolvedStatuses.includes(existing.resolutionStatus)) {
           return { outcome: 'blocked', reason: 'WEIGHT_EVENT_UNRESOLVED' };
         }
         return existingResolutionResult(direction, existing, reading);
@@ -148,6 +240,27 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
       const match = await matchQueuedWeightReading(transaction, {
         sectionId, readingId, noiseToleranceGrams, matchingToleranceGrams,
       });
+      if (recordingUnresolved) {
+        if (match.outcome === 'blocked') return { outcome: 'blocked', reason: match.reason };
+        const resolutionStatus = unresolvedStatus(match);
+        if (!resolutionStatus) return { outcome: 'deferred', reason: 'UNIQUE_MATCH_REQUIRES_RESOLUTION' };
+        const detectedAt = new Date();
+        if (detectedAt < reading.measuredAt || detectedAt < reading.receivedAt) {
+          return { outcome: 'deferred', reason: 'READING_TIME_NOT_REACHED' };
+        }
+        const candidateCombinations = await loadCandidateEvidence(transaction, match);
+        if (!candidateCombinations) return { outcome: 'blocked', reason: 'CANDIDATE_EVIDENCE_CHANGED' };
+        const { weightEventId } = await transaction.weightEvent.create({
+          data: {
+            readingId, sectionId, previousWeightGrams: section.baselineWeightGrams,
+            currentWeightGrams: reading.weightGrams, deltaWeightGrams: match.deltaWeightGrams,
+            direction: match.direction, resolutionStatus, candidateCombinations, detectedAt, resolvedAt: null,
+          },
+          select: { weightEventId: true },
+        });
+        await markReadingProcessed(transaction, sectionId, readingId);
+        return { outcome: 'recorded', weightEventId, resolutionStatus };
+      }
       if (match.direction && match.direction !== direction && match.outcome !== 'blocked') {
         return { outcome: 'deferred', reason: isReturn ? 'REMOVAL_REQUIRES_REMOVAL_RESOLVER' : 'RETURN_NOT_IMPLEMENTED' };
       }
@@ -226,10 +339,7 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
         });
         requireCount('pending borrowing creation', copyIds.length, loans.count);
       }
-      const processed = await transaction.weightReading.updateMany({
-        where: { readingId, sectionId, processingStatus: 'queued' }, data: { processingStatus: 'processed' },
-      });
-      requireCount('reading status update', 1, processed.count);
+      await markReadingProcessed(transaction, sectionId, readingId);
       const advanced = await transaction.section.updateMany({
         where: { sectionId, requiresReconciliation: false },
         data: { baselineWeightGrams: reading.weightGrams, baselineReadingId: readingId, baselineVerifiedAt: verifiedAt },
