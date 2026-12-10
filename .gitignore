@@ -9,6 +9,7 @@ node_modules/
 # Build output
 dist/
 build/
+software/backend/src/generated/prisma/
 
 # Testing
 coverage/

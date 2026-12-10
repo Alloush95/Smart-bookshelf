@@ -1,0 +1,182 @@
+# Backend and database development
+
+The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
+
+The current Express application implements only `GET /api/health`. Routes and workflows in [API_CONTRACT.md](../../docs/API_CONTRACT.md) remain proposed; database constraints and integration tests do not mean those application services exist.
+
+## Model responsibilities
+
+The schema defines 14 models:
+
+| Model | Responsibility |
+|---|---|
+| `Book` | Bibliographic title, author, and optional ISBN. |
+| `BookCopy` | One physical copy, its section, registered weight, status, and archive fields. |
+| `Bookcase` | Bookcase identity and location. |
+| `Shelf` | Numbered shelf belonging to a bookcase. |
+| `Section` | Left/right shelf area, latest measured weight, verified baseline, and reconciliation flag. |
+| `Device` | Logical weight-sensor or LED assignment to a section; not a physical Arduino controller mapping. |
+| `WeightReading` | Persisted device measurement and processing state. |
+| `WeightEvent` | Weight difference and its resolution state. |
+| `WeightEventCopy` | Association between a weight event and candidate physical copies. |
+| `Borrowing` | Removal, borrower confirmation, return, and cancellation timestamps/status. |
+| `RegistrationSession` | Administrative measured-weight registration snapshots and state. |
+| `DeviceCommand` | Persisted command target, payload, expiry, and lifecycle status. |
+| `Admin` | Administrative account record; authentication is not implemented. |
+| `AuditLog` | Administrative action history with polymorphic entity reference. |
+
+## Integrity and implementation status
+
+### PostgreSQL-enforced constraints
+
+The initial PostgreSQL migration provides primary keys, foreign keys with restrictive deletion, enum types, generated unique/index structures, **30 custom CHECK constraints**, and **three partial unique indexes**. The checks cover positive shelf numbers and copy weights; section position/side pairing; paired latest-measurement and baseline fields; reconciliation when no baseline exists; finite weights and event delta/direction; archive/status consistency; resolution, borrowing, registration, and device-command lifecycle/timestamp consistency; and nonblank required text.
+
+The partial unique indexes are:
+
+- `borrowings_one_open_per_copy_idx`: one copy row while `returned_at IS NULL` and lifecycle status is `awaiting_borrower_name` or `borrowed`.
+- `devices_one_active_type_per_section_idx`: one non-retired device of each type per section.
+- `registration_sessions_one_active_per_section_idx`: one registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` per section.
+
+The initial [migration](prisma/migrations/20261210172756_init_database/migration.sql) contains those checks and indexes. The forward-only [registration correction](prisma/migrations/20261210190000_registration_reading_dependencies/migration.sql) adds a 31st check. A completion request requires a before-reading, and an after-reading requires both. The original reading/weight pair check still applies. Early failures can retain no readings, the before-reading alone, or the before-reading with a completion request.
+
+Prisma schema validation covers the Prisma definitions. PostgreSQL enforces these SQL checks and partial-index predicates after deployment. Keep applied migrations intact. Before deploying the correction to an existing database, use this read-only check and investigate any returned IDs through the normal data review process.
+
+```sql
+SELECT registration_id
+FROM registration_sessions
+WHERE (completion_requested_at IS NOT NULL AND before_reading_id IS NULL)
+   OR (after_reading_id IS NOT NULL AND completion_requested_at IS NULL);
+```
+
+### Prisma-represented structure
+
+`schema.prisma` describes the models, fields, nullability, scalar types, enums, defaults, relations, primary keys, ordinary unique constraints, and indexes. `prisma validate` validates this schema. The deployed PostgreSQL migration is what enforces the resulting database structure. Changes to Prisma models require a reviewed migration; do not use `prisma db push` for this project workflow.
+
+### Measured weight and verified baseline
+
+`Section.currentWeightGrams` and `weightMeasuredAt` represent the latest measured section weight and its time. `baselineWeightGrams`, `baselineVerifiedAt`, and `baselineReadingId` represent a separately reconciled reference for later matching. Unknown values remain `NULL`; a new reading does not automatically advance a baseline. `requiresReconciliation` defaults to `true`. A verified baseline is not proof of physical-copy identity.
+
+### Backend work still required
+
+Database constraints do **not** implement these workflows or invariants:
+
+- Enforcing exactly two sections per shelf. Unique position/side constraints do not prevent a shelf from having fewer sections.
+- Validate that the selected baseline reading is stable, fresh, from the correct section and sensor, and agrees with the stored baseline weight. Validate reading, event, section, and copy associations in the same transaction that changes inventory or advances the baseline.
+- Section-level transactional locking for matching, registration, and reconciliation.
+- Weight matching, candidate ambiguity resolution, queued-reading processing, and return detection.
+- Borrowing creation, mandatory-name confirmation, return/cancellation processing, and copy-status transitions.
+- Registration lifecycle and baseline initialization/advancement; reconciliation procedures.
+- Confirm device and sensor identity and the scope of sequence numbers across device restarts and replacement. Test freshness, ordering, and replay handling using the agreed rules. The database deduplicates a repeated message ID for one device; equal sequences with distinct message IDs are possible.
+- Device authentication/provisioning, command delivery, acknowledgement, idempotency, and expiry processing.
+- Enforce append-only audit history through runtime permissions or SQL protections. Allowlist snapshot fields and write administrative corrections and their audit records in the same transaction.
+- Before deployment, provision a least-privilege application role separately from database bootstrap and migration authority. The local Compose bootstrap role is a superuser.
+
+Hardware HTTP versus MQTT, frontend SSE versus Socket.IO, authentication/provisioning, and physical hardware identity/sequence decisions remain unresolved. Do not treat the API contract’s proposed routes or business rules as implemented behavior.
+
+## Fresh-clone setup
+
+Requirements used to verify this repository: Node.js 24.24.0 with npm 11.21.3; Docker Engine 29.8.1 with Compose 5.5.1; PostgreSQL 17; Prisma CLI, Prisma Client, and `@prisma/adapter-pg` 7.10.1; `pg` 8.23.1. Node dependencies are locked in `package-lock.json`; no global Prisma installation is needed.
+
+1. Create and edit the local environment files as described in [software/database/README.md](../database/README.md). The backend `.env` must use the same local database/user/password as Compose. Do not commit either `.env`.
+2. Start PostgreSQL and wait for its health check using the database README.
+3. From PowerShell at the repository root, install exact locked dependencies and prepare the database/client:
+
+   ```powershell
+   Set-Location software\backend
+   npm.cmd ci
+   npx.cmd prisma validate
+   npx.cmd prisma migrate deploy
+   npx.cmd prisma generate
+   ```
+
+   `migrate deploy` applies pending checked-in migrations. On an existing development database, review the registration correction before deploying it. The generated client is written to `src/generated/prisma/` and is ignored by Git. Run `prisma generate` after changing the schema.
+
+### Development demonstration seed
+
+Run this block from the repository root in a fresh PowerShell session with the local backend environment configured.
+
+The seed creates a deterministic set of 15 illustrative records. It refuses production and non-local targets, creates missing fixtures transactionally, and stops if existing fixture IDs contain different data. It does not create admins, readings, weight events or event-copy links, borrowings, registration sessions, commands, or audit records; it does not verify baselines.
+
+```powershell
+Set-Location software\backend
+$env:SMART_BOOKSHELF_ALLOW_DEV_SEED = '1'
+npm.cmd run db:seed
+Remove-Item Env:SMART_BOOKSHELF_ALLOW_DEV_SEED
+```
+
+Repeat execution reuses matching fixtures without overwriting their states. To clear the opt-in after an error, run `Remove-Item Env:SMART_BOOKSHELF_ALLOW_DEV_SEED` in the same PowerShell session.
+
+### Database integration tests
+
+Run both suites against the disposable PostgreSQL 17 project below. The host database suite uses `smart_bookshelf_test` and verifies the target name, server version, both migrations, and empty application tables. It rolls back ordinary test writes and removes explicitly owned fixtures after concurrency tests. The seed suite runs inside a Node container sharing the disposable server's network namespace. Its loopback address and database name satisfy the unchanged seed guard. The suite also checks the disposable server marker and emptiness before writing. Neither suite reads the development database or requires development demo data.
+
+From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
+
+```powershell
+$env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')
+$composeTest = @('compose', '-p', 'smart-bookshelf-db-tests', '-f', 'software/database/docker-compose.test.yml')
+
+docker @composeTest up -d --wait postgres
+if ($LASTEXITCODE -ne 0) { throw 'Disposable PostgreSQL did not start.' }
+
+$binding = docker @composeTest port postgres 5432
+if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:([0-9]+)$') {
+    throw 'Could not verify the disposable PostgreSQL port.'
+}
+$testPort = $Matches[1]
+if ($testPort -eq '5432') { throw 'Expected a separate PostgreSQL port.' }
+
+docker @composeTest exec -T postgres createdb -U bookshelf_test smart_bookshelf_test
+if ($LASTEXITCODE -ne 0) { throw 'Could not create the isolated test database.' }
+
+$encodedPassword = [Uri]::EscapeDataString($env:SMART_BOOKSHELF_TEST_PASSWORD)
+$testBaseUrl = "postgresql://bookshelf_test:${encodedPassword}@127.0.0.1:${testPort}"
+$env:SMART_BOOKSHELF_TEST_DATABASE_URL = "$testBaseUrl/smart_bookshelf_test"
+$env:SMART_BOOKSHELF_DB_TEST = '1'
+$previousDatabaseUrl = $env:DATABASE_URL
+Push-Location software\backend
+try {
+    foreach ($testDatabaseName in 'smart_bookshelf_test', 'smart_bookshelf') {
+        $env:DATABASE_URL = "$testBaseUrl/$testDatabaseName"
+        npx.cmd prisma migrate deploy
+        if ($LASTEXITCODE -ne 0) { throw 'Disposable database migration failed.' }
+    }
+    npm.cmd run test:db
+    if ($LASTEXITCODE -ne 0) { throw 'Database integration tests failed.' }
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+    Pop-Location
+}
+
+docker @composeTest run --rm seed-tests
+if ($LASTEXITCODE -ne 0) { throw 'Seed integration tests failed.' }
+```
+
+To repeat the suites while this disposable server is running, rerun `npm.cmd run test:db` from `software/backend` and `docker @composeTest run --rm seed-tests` from the repository root in the same session. Run one copy of each suite per database at a time. The seed tests verify refusal, 15 correctly linked fixtures, idempotency, preservation of a modified fixture, and rollback on a late conflict.
+
+When finished, run `docker @composeTest down` from the repository root. This stops the disposable project and its temporary storage. Keep the development Compose project and its volume separate.
+
+### Start the backend and check health
+
+Open PowerShell at the repository root.
+
+```powershell
+Set-Location software\backend
+npm.cmd start
+```
+
+In another PowerShell window:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:3000/api/health
+```
+
+The health endpoint confirms the Express process responds; it is not a database connectivity check.
+
+## Safe troubleshooting
+
+- For Docker readiness or port 5432 issues, use `docker compose ps` and `docker compose logs postgres` from `software/database`. Do not remove the `postgres_data` volume.
+- If Prisma cannot connect, check that the backend `.env` matches the local Compose database/user/password and that PostgreSQL is healthy. Do not print or paste `DATABASE_URL`.
+- If migration status is not up to date, inspect the reported migration state. Do not run `prisma migrate reset` or `prisma db push`.
+- If the seed refuses to run, verify the local `smart_bookshelf` URL and explicit seed opt-in. If it reports a fixture conflict, stop and inspect the row; do not delete or overwrite it.
+- If tests reject the target, verify the host, PostgreSQL version, migrations, and explicit test opt-in. The database suite accepts only a `smart_bookshelf_test` database name or suffixed variant. The seed suite requires the disposable server marker and uses the separate container's `smart_bookshelf` database.

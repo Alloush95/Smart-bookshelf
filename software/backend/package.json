@@ -6,7 +6,9 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "node --watch src/server.js"
+    "dev": "node --watch src/server.js",
+    "db:seed": "node prisma/seed.js",
+    "test:db": "node --test --test-concurrency=1 tests/integration/database.test.js"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.1",
