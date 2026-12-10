@@ -1,10 +1,13 @@
 import { sendError } from '../middleware/error-handler.js';
 import {
-  bookCopiesCursorScope, decodeCursor, findBook, isBookId, listBookCopies, listBooks,
+  bookCopiesCursorScope, copiesCursorScope, decodeCursor, findBook, findCopy,
+  isInventoryId, listBookCopies, listBooks, listCopies,
 } from '../services/inventory.service.js';
 
 const catalogParameters = new Set(['q', 'limit', 'cursor']);
 const copyParameters = new Set(['limit', 'cursor']);
+const copyListParameters = new Set([...copyParameters, 'bookId', 'sectionId', 'status']);
+const copyStatuses = new Set(['available', 'borrowed', 'awaiting_borrower_name', 'archived']);
 
 function invalidParameter(response, field, issue, message = 'Invalid inventory parameter.') {
   return sendError(response, 400, 'VALIDATION_ERROR', message, [{ field, issue }]);
@@ -51,13 +54,13 @@ export async function getBooks(request, response) {
 
 export async function getBook(request, response) {
   const { bookId } = request.params;
-  if (!isBookId(bookId)) return invalidParameter(response, 'bookId', 'must be a UUID');
+  if (!isInventoryId(bookId)) return invalidParameter(response, 'bookId', 'must be a UUID');
   return sendBookResult(response, await findBook(bookId));
 }
 
 export async function getBookCopies(request, response) {
   const bookId = request.params.bookId.toLowerCase();
-  if (!isBookId(bookId)) return invalidParameter(response, 'bookId', 'must be a UUID');
+  if (!isInventoryId(bookId)) return invalidParameter(response, 'bookId', 'must be a UUID');
 
   const query = request.query;
   const issue = queryIssue(query, copyParameters);
@@ -68,4 +71,41 @@ export async function getBookCopies(request, response) {
     return invalidParameter(response, 'cursor', 'must be a valid copy cursor for this book');
   }
   return sendBookResult(response, await listBookCopies({ bookId, limit: Number(query.limit ?? 20), afterCopyId }));
+}
+
+export async function getCopies(request, response) {
+  const query = request.query;
+  const issue = queryIssue(query, copyListParameters);
+  if (issue) return invalidParameter(response, ...issue);
+
+  for (const field of ['bookId', 'sectionId']) {
+    if (query[field] !== undefined && !isInventoryId(query[field])) {
+      return invalidParameter(response, field, 'must be a UUID');
+    }
+  }
+  if (query.status !== undefined && !copyStatuses.has(query.status)) {
+    return invalidParameter(response, 'status', 'must be a valid book-copy status');
+  }
+
+  const filters = {
+    bookId: query.bookId?.toLowerCase(),
+    sectionId: query.sectionId?.toLowerCase(),
+    status: query.status,
+  };
+  const afterCopyId = query.cursor === undefined ? undefined : decodeCursor(query.cursor, copiesCursorScope(filters));
+  if (afterCopyId === null) {
+    return invalidParameter(response, 'cursor', 'must be a valid copy-list cursor for these filters');
+  }
+
+  const result = await listCopies({ filters, limit: Number(query.limit ?? 20), afterCopyId });
+  return response.status(200).json(result);
+}
+
+export async function getCopy(request, response) {
+  const { copyId } = request.params;
+  if (!isInventoryId(copyId)) return invalidParameter(response, 'copyId', 'must be a UUID');
+
+  const copy = await findCopy(copyId);
+  if (copy === null) return sendError(response, 404, 'COPY_NOT_FOUND', 'Copy not found.');
+  return response.status(200).json(copy);
 }

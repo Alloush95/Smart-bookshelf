@@ -2,14 +2,35 @@ import { createHash } from 'node:crypto';
 
 const searchableFields = ['title', 'author', 'isbn'];
 const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
-const bookIdPattern = new RegExp(`^${uuid}$`, 'i');
+const idPattern = new RegExp(`^${uuid}$`, 'i');
 const cursorPayload = new RegExp(`^1:(${uuid}):([a-f0-9]{64})$`);
 const bookFields = { title: true, author: true, isbn: true };
 const bookMetadata = { bookId: true, ...bookFields };
 const activeCopyStatus = { not: 'archived' };
+const copyFields = {
+  copyId: true,
+  bookId: true,
+  sectionId: true,
+  registeredWeight: true,
+  status: true,
+  section: {
+    select: {
+      side: true,
+      currentWeightGrams: true,
+      weightMeasuredAt: true,
+      shelf: {
+        select: {
+          shelfNumber: true,
+          bookcase: { select: { bookcaseId: true, name: true } },
+        },
+      },
+    },
+  },
+};
+const copyWithBook = { ...copyFields, book: { select: bookFields } };
 
-export function isBookId(value) {
-  return value.length === 36 && bookIdPattern.test(value);
+export function isInventoryId(value) {
+  return value.length === 36 && idPattern.test(value);
 }
 
 function cursorFingerprint(scope) {
@@ -31,6 +52,34 @@ export function decodeCursor(cursor, scope) {
 export function bookCopiesCursorScope(bookId) {
   // The null separator cannot occur in a valid catalog search.
   return `\0book-copies:${bookId}`;
+}
+
+export function copiesCursorScope({ bookId, sectionId, status }) {
+  return `\0copies:${JSON.stringify([bookId, sectionId, status])}`;
+}
+
+function serializeCopy({ section, registeredWeight, ...copy }) {
+  return {
+    ...copy,
+    registeredWeight: Number(registeredWeight),
+    archive: { archivedAt: null, archivedByAdminId: null, reason: null },
+    section: {
+      bookcaseId: section.shelf.bookcase.bookcaseId,
+      bookcaseName: section.shelf.bookcase.name,
+      shelfNumber: section.shelf.shelfNumber,
+      side: section.side,
+      currentWeightGrams: section.currentWeightGrams === null ? null : Number(section.currentWeightGrams),
+      weightMeasuredAt: section.weightMeasuredAt,
+    },
+  };
+}
+
+function copyPage(copies, limit, scope) {
+  const page = copies.slice(0, limit);
+  return {
+    items: page.map(serializeCopy),
+    nextCursor: copies.length > limit ? encodeCursor(page.at(-1).copyId, scope) : null,
+  };
 }
 
 export async function listBooks({ search, limit, afterBookId }) {
@@ -87,48 +136,38 @@ export async function listBookCopies({ bookId, limit, afterCopyId }) {
         },
         orderBy: { copyId: 'asc' },
         take: limit + 1,
-        select: {
-          copyId: true,
-          sectionId: true,
-          registeredWeight: true,
-          status: true,
-          section: {
-            select: {
-              side: true,
-              currentWeightGrams: true,
-              weightMeasuredAt: true,
-              shelf: {
-                select: {
-                  shelfNumber: true,
-                  bookcase: { select: { bookcaseId: true, name: true } },
-                },
-              },
-            },
-          },
-        },
+        select: copyFields,
       },
     },
   });
   if (!book) return null;
 
   const { copies, ...metadata } = book;
-  const page = copies.slice(0, limit);
-  return {
-    items: page.map(({ section, registeredWeight, ...copy }) => ({
-      ...copy,
+  return copyPage(copies.map((copy) => ({ ...copy, book: metadata })), limit, bookCopiesCursorScope(bookId));
+}
+
+export async function listCopies({ filters, limit, afterCopyId }) {
+  const { prisma } = await import('../config/database.js');
+  const { bookId, sectionId, status } = filters;
+  const copies = await prisma.bookCopy.findMany({
+    where: {
       bookId,
-      book: metadata,
-      registeredWeight: Number(registeredWeight),
-      archive: { archivedAt: null, archivedByAdminId: null, reason: null },
-      section: {
-        bookcaseId: section.shelf.bookcase.bookcaseId,
-        bookcaseName: section.shelf.bookcase.name,
-        shelfNumber: section.shelf.shelfNumber,
-        side: section.side,
-        currentWeightGrams: section.currentWeightGrams === null ? null : Number(section.currentWeightGrams),
-        weightMeasuredAt: section.weightMeasuredAt,
-      },
-    })),
-    nextCursor: copies.length > limit ? encodeCursor(page.at(-1).copyId, bookCopiesCursorScope(bookId)) : null,
-  };
+      sectionId,
+      status: { ...activeCopyStatus, equals: status },
+      copyId: afterCopyId ? { gt: afterCopyId } : undefined,
+    },
+    orderBy: { copyId: 'asc' },
+    take: limit + 1,
+    select: copyWithBook,
+  });
+  return copyPage(copies, limit, copiesCursorScope(filters));
+}
+
+export async function findCopy(copyId) {
+  const { prisma } = await import('../config/database.js');
+  const copy = await prisma.bookCopy.findUnique({
+    where: { copyId, status: activeCopyStatus },
+    select: copyWithBook,
+  });
+  return copy === null ? null : serializeCopy(copy);
 }

@@ -2,7 +2,7 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The Express application serves `GET /api/health` and public reads for the book catalog, book details, and a book's copies. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
+The Express application serves `GET /api/health` and public reads for the book catalog, book details, a book's copies, and standalone copy listing and details. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
 
 ## Public book catalog
 
@@ -17,6 +17,12 @@ Malformed catalog queries return `400 VALIDATION_ERROR`. Recognized temporary da
 `GET /api/v1/books/{bookId}` returns `bookId`, `title`, `author`, and `isbn`, including a null ISBN when it is unknown. `GET /api/v1/books/{bookId}/copies` lists the book's non-archived copies and uses the public copy-list representation described in section 9 of the contract. Registered weights are JSON numbers in grams. The section describes the assigned location, with measured weight and timestamp left null when unknown.
 
 The nested copies collection provisionally uses `items` and `nextCursor`, sorts by ascending `copyId`, and shares the catalog's page size of 20 by default and 100 at most. Each cursor belongs to one book's copy list. The last page has a null cursor. An existing book with no active copies returns `200` with an empty collection. A malformed book UUID returns `400 VALIDATION_ERROR`, and a well-formed UUID with no book returns `404 BOOK_NOT_FOUND`. Confirm the nested collection format with the frontend team.
+
+### Standalone copy reads
+
+`GET /api/v1/copies` accepts optional `bookId`, `sectionId`, and `status` filters. A copy must match every supplied filter. Results use the public copy-list shape and sort by ascending `copyId`. The `limit` defaults to 20 and supports 1 through 100. Pass each opaque cursor with the same filters. You can change the page size between requests. The last page has a null cursor.
+
+`GET /api/v1/copies/{copyId}` returns one object in the same shape as a list item. The provisional public policy hides archived copies, so `status=archived` returns an empty list and an archived copy ID returns the same `404 COPY_NOT_FOUND` as a missing ID. Malformed query values and copy IDs return `400 VALIDATION_ERROR`. Use the section as the recorded assignment and the copy status as its inventory status. Section measurements describe the whole section and stay null when unknown.
 
 ## Model responsibilities
 

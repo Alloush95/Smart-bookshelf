@@ -23,6 +23,9 @@ Object.assign(books[2], { title: '100%_Guide\\Index' });
 const catalogPath = '/api/v1/books';
 const bookPath = (bookId) => `${catalogPath}/${bookId}`;
 const copiesPath = (bookId) => `${bookPath(bookId)}/copies`;
+const copyListPath = '/api/v1/copies';
+const copyPath = (copyId) => `${copyListPath}/${copyId}`;
+const inventoryPaths = [catalogPath, bookPath(id(1)), copiesPath(id(1)), copyListPath, copyPath(id(301))];
 const measuredAt = '2026-01-02T03:04:05.000Z';
 let server;
 let origin;
@@ -200,7 +203,7 @@ test('an unexpected Prisma query failure returns a redacted 500', async () => {
     // Hide the relation briefly so a real query fails in the already verified test database.
     await client.query('ALTER TABLE public.books RENAME TO inventory_test_hidden_books');
     try {
-      for (const path of [catalogPath, bookPath(id(1)), copiesPath(id(1))]) {
+      for (const path of inventoryPaths) {
         const error = assertError(await read(path), 500, 'INTERNAL_ERROR');
         assert.deepEqual(Object.keys(error), ['code', 'message', 'requestId']);
         assert.equal(error.message, 'An unexpected error occurred.');
@@ -236,11 +239,11 @@ test('a refused PostgreSQL connection returns a redacted 503', async () => {
       http.close();
       await disconnectDatabase();
     }
-  `, JSON.stringify([catalogPath, bookPath(id(1)), copiesPath(id(1))])], {
+  `, JSON.stringify(inventoryPaths)], {
     env: { ...process.env, DATABASE_URL: url.toString() }, timeout: 15_000,
   });
   const responses = JSON.parse(result.stdout);
-  assert.equal(responses.length, 3);
+  assert.equal(responses.length, inventoryPaths.length);
   for (const response of responses) {
     const error = assertError(response, 503, 'SERVICE_UNAVAILABLE');
     assert.deepEqual(Object.keys(error), ['code', 'message', 'requestId']);
@@ -322,10 +325,96 @@ test('book-copy pagination is stable and cursors are specific to the book and re
   }
 });
 
-test('health still responds and standalone copy routes remain absent', async () => {
+test('public copies support individual and combined filters', async () => {
+  for (const [filters, expected] of [
+    ['', [301, 302, 303, 306]],
+    [`bookId=${id(1)}`, [301, 302, 303]],
+    [`sectionId=${id(204)}`, [302, 306]],
+    ['status=available', [301, 306]],
+    ['status=borrowed', [302]],
+    ['status=awaiting_borrower_name', [303]],
+    [`bookId=${id(1)}&sectionId=${id(203)}&status=awaiting_borrower_name`, [303]],
+    [`bookId=${id(1)}&sectionId=${id(204)}&status=available`, []],
+    [`bookId=${id(999)}`, []],
+    [`sectionId=${id(999)}`, []],
+  ]) {
+    const result = await read(copyListPath + (filters ? '?' + filters : ''));
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.items.map(({ copyId }) => copyId), expected.map(id));
+    assert.equal(result.body.nextCursor, null);
+  }
+});
+
+test('copy details agree with the documented public list item and retain assigned sections', async () => {
+  const nested = await read(copiesPath(id(1)));
+  const list = await read(copyListPath + `?bookId=${id(1)}`);
+  assert.deepEqual(list, nested);
+  for (const copy of list.body.items) {
+    assert.deepEqual(await read(copyPath(copy.copyId)), { status: 200, body: copy });
+  }
+  const borrowed = await read(copyPath(id(302)));
+  assert.equal(borrowed.body.status, 'borrowed');
+  assert.equal(borrowed.body.sectionId, id(204));
+  assert.equal(borrowed.body.section.currentWeightGrams, null);
+  assert.equal(borrowed.body.section.weightMeasuredAt, null);
+});
+
+test('public copy reads hide archived copies', async () => {
+  for (const query of ['status=archived', `bookId=${id(2)}`]) {
+    assert.deepEqual(await read(copyListPath + '?' + query), {
+      status: 200, body: { items: [], nextCursor: null },
+    });
+  }
+  for (const copyId of [id(304), id(305), id(999)]) {
+    const error = assertError(await read(copyPath(copyId)), 404, 'COPY_NOT_FOUND');
+    assert.deepEqual(Object.keys(error), ['code', 'message', 'requestId']);
+  }
+});
+
+test('copy-list cursors keep their normalized filters and cannot cross resources', async () => {
+  const filters = `bookId=${id(1)}&sectionId=${id(203)}`;
+  const first = await read(copyListPath + `?${filters}&limit=1`);
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.items.map(({ copyId }) => copyId), [id(301)]);
+  const cursor = first.body.nextCursor;
+  assert.equal(typeof cursor, 'string');
+  const next = await read(copyListPath + `?sectionId=${id(203)}&bookId=${id(1)}&cursor=${cursor}&limit=100`);
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.body.items.map(({ copyId }) => copyId), [id(303)]);
+  assert.equal(next.body.nextCursor, null);
+  for (const changed of [
+    `bookId=${id(4)}&sectionId=${id(203)}`,
+    `bookId=${id(1)}&sectionId=${id(204)}`,
+    `${filters}&status=available`,
+    `bookId=${id(1)}`,
+  ]) {
+    assertError(await read(copyListPath + `?${changed}&cursor=${cursor}`), 400, 'VALIDATION_ERROR');
+  }
+  for (const path of [catalogPath, copiesPath(id(1))]) {
+    assertError(await read(path + '?cursor=' + cursor), 400, 'VALIDATION_ERROR');
+    const other = await read(path + '?limit=1');
+    assertError(await read(copyListPath + '?cursor=' + other.body.nextCursor), 400, 'VALIDATION_ERROR');
+  }
+});
+
+test('copy reads return safe validation errors for malformed IDs, status, and page parameters', async () => {
+  for (const [query, field] of [
+    ['bookId=not-a-uuid', 'bookId'], ['sectionId=', 'sectionId'], ['status=unknown', 'status'],
+    ['status=available&status=borrowed', 'status'], ['limit=0', 'limit'], ['limit=101', 'limit'],
+    ['cursor=invalid%21', 'cursor'], ['cursor=x&cursor=y', 'cursor'],
+  ]) {
+    const error = assertError(await read(copyListPath + '?' + query), 400, 'VALIDATION_ERROR');
+    assert.equal(error.details[0].field, field);
+  }
+  const invalid = assertError(await read(copyPath('not-a-uuid')), 400, 'VALIDATION_ERROR');
+  assert.equal(invalid.details[0].field, 'copyId');
+  assertError(await read(copyPath('%E0%A4%A')), 400, 'VALIDATION_ERROR');
+});
+
+test('health still responds and later copy routes remain absent', async () => {
   assert.deepEqual(await read('/api/health'), {
     status: 200, body: { status: 'ok', message: 'Backend is running' },
   });
-  assert.equal((await fetch(origin + '/api/v1/copies')).status, 404);
-  assert.equal((await fetch(origin + '/api/v1/copies/' + id(301))).status, 404);
+  assert.equal((await fetch(origin + copyPath(id(301)) + '/location')).status, 404);
+  assert.equal((await fetch(origin + copyPath(id(301)) + '/locate', { method: 'POST' })).status, 404);
 });

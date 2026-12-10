@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public reads `GET /api/v1/books`, `GET /api/v1/books/{bookId}`, and `GET /api/v1/books/{bookId}/copies` are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
+**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The five public book and copy reads in section 2 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
 
 ## 1. API overview and base URL
 
@@ -63,6 +63,8 @@ Each bookcase may contain multiple shelves with unique shelf numbers within that
 Normal registration uses the weight-based workflow in section 7; it does not accept a manually entered `registeredWeight`. Admin inventory corrections remain protected and should be auditable. Archiving sets `status` to `archived`; it does not erase the copy or its borrowing history. An archived copy cannot be borrowed, located, or used as an active weight match.
 
 The current book detail read returns the four metadata fields from section 1. The nested copies read provisionally follows the public copy-list example in section 9, including the `items` and `nextCursor` envelope and section information. It lists non-archived copies by ascending `copyId` and accepts `limit` (default 20, maximum 100) and a cursor issued for that book's copy list. An existing book with no active copies returns `200` with an empty `items` array and a null cursor. Both reads return `400 VALIDATION_ERROR` for malformed UUIDs and `404 BOOK_NOT_FOUND` for valid UUIDs with no matching book. The nested collection format and pagination need frontend agreement.
+
+The standalone public list applies supplied `bookId`, `sectionId`, and `status` filters together. It uses the section 9 envelope, ascending `copyId`, a page size of 20 by default and 100 at most, and cursors bound to the same filters. Copy detail returns a single public copy object in the same shape as a list item. Under the provisional visibility policy, archived copies are excluded from lists, `status=archived` returns an empty page, and requests for archived or missing copy IDs return `404 COPY_NOT_FOUND`. Invalid parameters return `400 VALIDATION_ERROR`. Section fields describe the recorded assignment. Measurements describe the section as a whole.
 
 ## 3. Bookcases, shelves, and sections API
 
