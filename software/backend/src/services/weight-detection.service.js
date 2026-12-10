@@ -1,0 +1,146 @@
+import { Prisma } from '../generated/prisma/client.ts';
+
+// PostgreSQL stores weights as DECIMAL(65,30). Use enough precision for subtraction.
+const ExactDecimal = Prisma.Decimal.clone({ precision: 66 });
+const noiseLiteral = /^(0|[1-9]\d{0,8})(\.\d{1,3})?$/;
+const maxSequence = BigInt(Number.MAX_SAFE_INTEGER);
+const activeRegistrationStates = ['awaiting_baseline', 'awaiting_book', 'awaiting_stable_reading'];
+const registrationReadingFields = ['beforeReadingId', 'afterReadingId'];
+const blocked = (reason) => ({ classification: 'blocked', reason });
+
+function validWeight(weight) {
+  return weight?.isFinite() && weight.gte(0);
+}
+
+function validSequence(sequence) {
+  return typeof sequence === 'bigint' && sequence >= 0n && sequence <= maxSequence;
+}
+
+export function baselineBlockReason(section, baseline, sensor) {
+  const { baselineWeightGrams, baselineVerifiedAt, baselineReadingId } = section;
+  const metadata = [baselineWeightGrams, baselineVerifiedAt, baselineReadingId];
+  if (metadata.every((value) => value == null)) return 'BASELINE_MISSING';
+  if (metadata.some((value) => value == null) || !baseline || baseline.readingId !== baselineReadingId ||
+      !baseline.stable || !['processed', 'review_required'].includes(baseline.processingStatus) ||
+      !validWeight(baselineWeightGrams) || !validWeight(baseline.weightGrams) ||
+      !baseline.weightGrams.eq(baselineWeightGrams) || !validSequence(baseline.sequence) ||
+      baselineVerifiedAt < baseline.measuredAt || baselineVerifiedAt < baseline.receivedAt) {
+    return 'BASELINE_INVALID';
+  }
+  if (baseline.sectionId !== section.sectionId || baseline.deviceId !== sensor.deviceId ||
+      baseline.sensorId !== sensor.sensorId) {
+    return 'BASELINE_PROVENANCE';
+  }
+  return null;
+}
+
+function classifyDelta(baseline, measured, tolerance) {
+  const delta = new ExactDecimal(measured.toString()).minus(baseline.toString());
+  const classification = delta.abs().lte(tolerance) ? 'no_change'
+    : delta.isNegative() ? 'possible_removal' : 'possible_return';
+  return { classification, deltaWeightGrams: delta.toFixed() };
+}
+
+// Call inside a database transaction. Any future writes must use this same transaction.
+export async function classifyQueuedWeightReading(transaction, {
+  sectionId, readingId, noiseToleranceGrams = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5',
+}) {
+  if (typeof noiseToleranceGrams !== 'string' || !noiseLiteral.test(noiseToleranceGrams)) {
+    return blocked('NOISE_TOLERANCE_INVALID');
+  }
+  const [lockedSection] = await transaction.$queryRaw`
+    SELECT section_id FROM sections WHERE section_id = ${sectionId}::uuid FOR UPDATE
+  `;
+  if (!lockedSection) return blocked('SECTION_NOT_FOUND');
+  const section = await transaction.section.findUniqueOrThrow({
+    where: { sectionId }, include: { baselineReading: true },
+  });
+  if (section.baselineReadingId === null && section.baselineWeightGrams === null &&
+      section.baselineVerifiedAt === null) return blocked('BASELINE_MISSING');
+  if (section.requiresReconciliation) return blocked('RECONCILIATION_REQUIRED');
+
+  const [sensor] = await transaction.$queryRaw`
+    SELECT device_id AS "deviceId", sensor_id AS "sensorId"
+    FROM devices WHERE section_id = ${sectionId}::uuid AND retired_at IS NULL
+      AND type = 'weight_sensor' FOR UPDATE
+  `;
+  if (!sensor?.sensorId?.trim()) return blocked('SENSOR_NOT_CONFIGURED');
+
+  const baseline = section.baselineReading;
+  const baselineProblem = baselineBlockReason(section, baseline, sensor);
+  if (baselineProblem) return blocked(baselineProblem);
+
+  const activeRegistration = await transaction.registrationSession.findFirst({
+    where: { sectionId, state: { in: activeRegistrationStates } }, select: { registrationId: true },
+  });
+  if (activeRegistration) return blocked('REGISTRATION_ACTIVE');
+  const unresolvedEvent = await transaction.weightEvent.findFirst({
+    where: { sectionId, resolutionStatus: { notIn: ['resolved', 'dismissed'] } },
+    select: { weightEventId: true },
+  });
+  if (unresolvedEvent) return blocked('WEIGHT_EVENT_UNRESOLVED');
+
+  const baselineRegistrations = await transaction.registrationSession.findMany({
+    where: { OR: registrationReadingFields.map((field) => ({ [field]: baseline.readingId })) },
+    select: { sectionId: true, state: true, afterReadingId: true, afterWeightGrams: true, completedAt: true },
+  });
+  const requiresRegistrationProof = baselineRegistrations.some(
+    ({ afterReadingId }) => afterReadingId === baseline.readingId || baseline.processingStatus === 'review_required',
+  );
+  if (requiresRegistrationProof && !baselineRegistrations.some((registration) =>
+    registration.sectionId === sectionId && registration.state === 'completed' &&
+    registration.afterReadingId === baseline.readingId &&
+    registration.afterWeightGrams?.eq(baseline.weightGrams) &&
+    registration.completedAt <= section.baselineVerifiedAt)) {
+    return blocked('BASELINE_PROVENANCE');
+  }
+
+  const reading = await transaction.weightReading.findUnique({ where: { readingId } });
+  if (!reading) return blocked('READING_NOT_FOUND');
+  if (reading.sectionId !== sectionId || reading.deviceId !== sensor.deviceId || reading.sensorId !== sensor.sensorId) {
+    return blocked('READING_ASSIGNMENT_INVALID');
+  }
+  if (!reading.stable || reading.processingStatus !== 'queued' || !validWeight(reading.weightGrams)) {
+    return blocked('READING_INELIGIBLE');
+  }
+  const registrationReading = await transaction.registrationSession.findFirst({
+    where: { OR: registrationReadingFields.map((field) => ({ [field]: readingId })) },
+    select: { registrationId: true },
+  });
+  if (registrationReading) return blocked('REGISTRATION_READING');
+  if (!validSequence(reading.sequence) || reading.sequence <= baseline.sequence ||
+      reading.measuredAt < baseline.measuredAt || reading.receivedAt < baseline.receivedAt) {
+    return blocked('READING_ORDER_UNSAFE');
+  }
+
+  const earlier = await transaction.weightReading.findFirst({
+    where: {
+      deviceId: sensor.deviceId, sequence: { lt: reading.sequence }, readingId: { not: baseline.readingId },
+      processingStatus: { in: ['queued', 'review_required'] },
+    },
+    orderBy: [{ sequence: 'asc' }, { readingId: 'asc' }], select: { processingStatus: true },
+  });
+  if (earlier) {
+    return blocked(earlier.processingStatus === 'queued' ? 'EARLIER_READING_QUEUED' : 'EARLIER_READING_UNSAFE');
+  }
+
+  const laterWork = await transaction.weightReading.findFirst({
+    where: { deviceId: sensor.deviceId, sequence: { gt: reading.sequence }, processingStatus: 'processed' },
+    select: { readingId: true },
+  });
+  if (laterWork) return blocked('READING_ORDER_UNSAFE');
+
+  const [stream] = await transaction.$queryRaw`
+    SELECT count(*) AS count, count(DISTINCT sequence) AS "uniqueCount",
+           bool_and(section_id = ${sectionId}::uuid AND sensor_id = ${sensor.sensorId}) AS "sameSource",
+           max(measured_at) FILTER (WHERE sequence < ${reading.sequence}) AS "previousMeasuredAt"
+    FROM weight_readings
+    WHERE device_id = ${sensor.deviceId}::uuid AND sequence BETWEEN ${baseline.sequence} AND ${reading.sequence}
+  `;
+  if (stream.count !== stream.uniqueCount || stream.count !== reading.sequence - baseline.sequence + 1n ||
+      !stream.sameSource || reading.measuredAt < stream.previousMeasuredAt) {
+    return blocked('READING_ORDER_UNSAFE');
+  }
+
+  return classifyDelta(baseline.weightGrams, reading.weightGrams, noiseToleranceGrams);
+}

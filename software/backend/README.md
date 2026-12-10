@@ -197,6 +197,10 @@ WHERE (completion_requested_at IS NOT NULL AND before_reading_id IS NULL)
 
 `Section.currentWeightGrams` and `weightMeasuredAt` represent the latest measured section weight and its time. `baselineWeightGrams`, `baselineVerifiedAt`, and `baselineReadingId` represent a separately reconciled reference for later matching. Unknown values remain `NULL`; a new reading does not automatically advance a baseline. `requiresReconciliation` defaults to `true`. A verified baseline is not proof of physical-copy identity.
 
+The internal `classifyQueuedWeightReading` service takes a Prisma transaction, section ID, and persisted reading ID. It locks the section and then its current active sensor, checks baseline provenance and weight, and returns a signed decimal delta or an explicit blocked reason. Gates cover reconciliation, registration, unresolved events, reading eligibility and assignment, earlier queued or unsafe readings, and sequence and timestamp consistency. A previously accepted reading stays eligible by order rather than by a fresh wall-clock age check. Registration-linked inputs remain out of ordinary detection, and a verified completed registration can supply the baseline through its matching after-reading.
+
+Set `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` to a nonnegative plain decimal with up to three fractional digits and nine whole-number digits. The default 5 g is provisional for controlled testing. A delta magnitude at or below that tolerance is `no_change`; larger negative or positive deltas are `possible_removal` or `possible_return`. This tolerance is separate from future copy matching. Classification never moves the baseline or consumes the queue. It is not wired to live ingestion. Future event processing must revalidate in the same transaction that writes event and inventory state.
+
 ### Backend work still required
 
 Database constraints do **not** implement these workflows or invariants:
@@ -262,6 +266,8 @@ Run `node --test tests/integration/polling.test.js` serially in the same disposa
 Run `node --test tests/integration/section-status.test.js` in the same disposable setup to verify the effective-status boundary, reconnection, public response shape, and read-only behavior.
 
 Run `node --test tests/integration/weight-reading.test.js` serially in the same disposable setup to verify ingestion, retries, sequence continuity, review handling, rollback, and baseline protection.
+
+Run `node --test tests/integration/weight-detection.test.js` serially in the same setup to verify baseline and ordering gates, exact noise boundaries, registration compatibility, and unchanged application rows after classification.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 

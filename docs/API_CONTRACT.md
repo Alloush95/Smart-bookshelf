@@ -268,6 +268,16 @@ An identical, still-authorized retry returns `200 OK` with the original UUID and
 
 An accepted `review_required` receipt is durable evidence for review. A rejected request creates no reading.
 
+### Phase 4 internal weight-change classification
+
+The backend has a read-only internal classifier. It is not called by ingestion and does not add an HTTP route. It compares a selected persisted stable `queued` reading against the verified baseline, independently of the section's latest observed weight. The baseline must have complete verification metadata, agree with its stable source reading in weight and time, and come from the same currently assigned sensor and section. A verified, reconciled source is eligible. A reading used as the new baseline after registration requires a completed registration with a matching after-reading and weight.
+
+The classifier returns `no_change`, `possible_removal`, `possible_return`, or `blocked` with an internal reason. It blocks sections with a missing or invalid baseline, reconciliation required, an active registration, or an unresolved weight event. It also checks reading assignment, status, registration linkage, earlier queued or review-required readings, and persisted sequence and timestamp continuity. It does not expire an already-queued reading based on current wall-clock age.
+
+The signed delta is calculated with exact decimal arithmetic. An absolute delta at or below `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` is `no_change`; larger negative and positive deltas are `possible_removal` and `possible_return` respectively. The default `5` grams is provisional and separate from any future copy matching tolerance. The classifier preserves the baseline across small changes and does not consume any reading. It identifies no copy and makes no lifecycle updates.
+
+Future processing must evaluate these gates again in the section-first transaction that creates events and applies any changes. The classifier's result is relative to that transaction's view. Registration remains separate and uses `afterWeightGrams - beforeWeightGrams` to determine a new copy's registered weight.
+
 ```json
 {
   "deviceId": "22222222-2222-4222-8222-222222222222",
