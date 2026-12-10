@@ -6,13 +6,18 @@ const unavailableAdapterErrors = new Set([
 ]);
 
 export function sendError(response, status, code, message, details) {
+  const requestId = randomUUID();
+  if (status >= 500) console.error(JSON.stringify({ code, requestId }));
   return response.status(status).json({
-    error: { code, message, requestId: randomUUID(), ...(details && { details }) },
+    error: { code, message, requestId, ...(details && { details }) },
   });
 }
 
 export function errorHandler(error, request, response, next) {
   if (response.headersSent) return next(error);
+  if (error.type === 'entity.too.large') {
+    return sendError(response, 413, 'PAYLOAD_TOO_LARGE', 'JSON body is too large.');
+  }
   if (error.type === 'entity.parse.failed') {
     return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid JSON body.');
   }

@@ -5,10 +5,10 @@ import { createServer } from 'node:net';
 import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
 import {
-  connectClient, countApplicationRows, testUrlString, verifyTestDatabase,
+  connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
 
-await verifyTestDatabase();
+const guard = await verifyTestDatabase();
 process.env.DATABASE_URL = testUrlString;
 const { app } = await import('../../src/app.js');
 const { prisma, disconnectDatabase } = await import('../../src/config/database.js');
@@ -71,6 +71,7 @@ const devices = [
 let server;
 let origin;
 let fixturesCreated = false;
+let originalRows;
 
 async function closeServer(listener) {
   await new Promise((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
@@ -93,6 +94,7 @@ before(async () => {
     ] });
   });
   fixturesCreated = true;
+  originalRows = await snapshotApplicationRows(guard);
   server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
@@ -100,25 +102,28 @@ before(async () => {
 
 after(async () => {
   try {
-    if (server?.listening) await closeServer(server);
-    if (fixturesCreated) {
-      await prisma.$transaction([
-        prisma.bookCopy.deleteMany({ where: { copyId: { in: [301, 302, 303, 304, 305, 306].map(id) } } }),
-        prisma.book.deleteMany({ where: { bookId: { in: books.map(({ bookId }) => bookId) } } }),
-        prisma.device.deleteMany({ where: { deviceId: { in: devices.map(({ deviceId }) => deviceId) } } }),
-        prisma.section.deleteMany({ where: { sectionId: { in: sections.map(({ sectionId }) => sectionId) } } }),
-        prisma.shelf.deleteMany({ where: { shelfId: { in: shelves.map(({ shelfId }) => shelfId) } } }),
-        prisma.bookcase.deleteMany({ where: { bookcaseId: { in: bookcases.map(({ bookcaseId }) => bookcaseId) } } }),
-      ]);
+    try {
+      if (server?.listening) await closeServer(server);
+      if (originalRows) assert.deepEqual(await snapshotApplicationRows(guard), originalRows);
+    } finally {
+      if (fixturesCreated) {
+        await prisma.$transaction([
+          prisma.bookCopy.deleteMany({ where: { copyId: { in: [301, 302, 303, 304, 305, 306].map(id) } } }),
+          prisma.book.deleteMany({ where: { bookId: { in: books.map(({ bookId }) => bookId) } } }),
+          prisma.device.deleteMany({ where: { deviceId: { in: devices.map(({ deviceId }) => deviceId) } } }),
+          prisma.section.deleteMany({ where: { sectionId: { in: sections.map(({ sectionId }) => sectionId) } } }),
+          prisma.shelf.deleteMany({ where: { shelfId: { in: shelves.map(({ shelfId }) => shelfId) } } }),
+          prisma.bookcase.deleteMany({ where: { bookcaseId: { in: bookcases.map(({ bookcaseId }) => bookcaseId) } } }),
+        ]);
+      }
     }
+    assert.ok(Object.values(await countApplicationRows(guard)).every((count) => count === 0));
   } finally {
-    await disconnectDatabase();
-  }
-  const client = await connectClient(testUrlString);
-  try {
-    assert.ok(Object.values(await countApplicationRows(client)).every((count) => count === 0));
-  } finally {
-    await client.end();
+    try {
+      await disconnectDatabase();
+    } finally {
+      await guard.end();
+    }
   }
 });
 
@@ -236,16 +241,20 @@ test('malformed, repeated, and non-scalar query parameters receive safe validati
   }
 });
 
-test('an unexpected Prisma query failure returns a redacted 500', async () => {
+test('an unexpected Prisma query failure returns a redacted 500 and a matching diagnostic', async (t) => {
+  const diagnostic = t.mock.method(console, 'error', () => {});
   const client = await connectClient(testUrlString);
   try {
     // Hide the relation briefly so a real query fails in the already verified test database.
     await client.query('ALTER TABLE public.books RENAME TO inventory_test_hidden_books');
     try {
-      for (const path of inventoryPaths) {
+      for (const [index, path] of inventoryPaths.entries()) {
         const error = assertError(await read(path), 500, 'INTERNAL_ERROR');
         assert.deepEqual(Object.keys(error), ['code', 'message', 'requestId']);
         assert.equal(error.message, 'An unexpected error occurred.');
+        assert.deepEqual(diagnostic.mock.calls[index]?.arguments, [
+          JSON.stringify({ code: error.code, requestId: error.requestId }),
+        ]);
       }
     } finally {
       await client.query('ALTER TABLE public.inventory_test_hidden_books RENAME TO books');
@@ -282,12 +291,31 @@ test('a refused PostgreSQL connection returns a redacted 503', async () => {
     env: { ...process.env, DATABASE_URL: url.toString() }, timeout: 15_000,
   });
   const responses = JSON.parse(result.stdout);
+  const diagnostics = result.stderr.trim().split('\n').map((line) => JSON.parse(line));
   assert.equal(responses.length, inventoryPaths.length);
   for (const response of responses) {
     const error = assertError(response, 503, 'SERVICE_UNAVAILABLE');
     assert.deepEqual(Object.keys(error), ['code', 'message', 'requestId']);
     assert.equal(error.message, 'The database is temporarily unavailable.');
   }
+  assert.deepEqual(diagnostics, responses.map(({ body: { error: { code, requestId } } }) => ({ code, requestId })));
+});
+
+test('detail query handling preserves current compatibility', async () => {
+  for (const path of [bookPath(id(1)), copyPath(id(301)), bookcasePath(id(201)), copyLocationPath(id(301))]) {
+    assert.deepEqual(await read(path + '?unexpected=1&unexpected=2'), await read(path));
+  }
+  assertError(await read(sectionPath(id(203)) + '?unexpected=1'), 400, 'VALIDATION_ERROR');
+});
+
+test('all inventory reads preserve fixture values and row counts', async () => {
+  const before = await snapshotApplicationRows(guard);
+  for (const path of inventoryPaths) assert.equal((await read(path)).status, 200);
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('a concurrent suite cannot acquire the database guard', async () => {
+  await assert.rejects(verifyTestDatabase(), /Another integration suite is using this test database/);
 });
 
 test('public book details return only metadata, including a null ISBN without active copies', async () => {

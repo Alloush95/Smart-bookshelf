@@ -2,6 +2,10 @@
 
 **Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public inventory reads in sections 2 through 4 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
 
+The PoC starts with one section and the MVP exercises at least one full shelf. The inventory reads currently include complete nested summaries. A collection page limits the number of parent resources, while response size also depends on the number of nested records. Keep complete summaries for the current scope and measure larger fixtures before proposing a different response shape or an index. A provisional search limit of 256 characters after trimming would cover typical title, author, and ISBN fragments. Enforcing the limit with a JSON `400 VALIDATION_ERROR` requires team confirmation.
+
+The current section detail rejects query parameters. Book, copy, bookcase, and copy-location details ignore them. Proposed policy for team approval is to reject unsupported and repeated parameters consistently across detail reads. Existing clients retain the current behavior until agreement.
+
 ## 1. API overview and base URL
 
 The React frontend and Arduino Nano RP2040 Connect use one Node.js/Express backend and one shared database. Hardware does not access the database directly. The backend is the source of truth for book metadata, physical copies, sections, weight events, and borrowings.
@@ -631,8 +635,9 @@ The credential field names are proposed; agree with the backend team before impl
 | `400 Bad Request` | Invalid JSON, missing borrower name, or malformed parameters. |
 | `401 Unauthorized` | Missing/invalid admin or device credentials. |
 | `403 Forbidden` | Caller lacks admin/device permissions. |
-| `404 Not Found` | Resource does not exist. |
+| `404 Not Found` | Resource does not exist, or the method and path do not match an implemented `/api/v1` route (`ROUTE_NOT_FOUND`). |
 | `409 Conflict` | Duplicate/incompatible operation, invalid transition, non-candidate copy selection, or registration/return mode conflict. |
+| `413 Content Too Large` | The JSON request body exceeded the parser limit (`PAYLOAD_TOO_LARGE`). |
 | `422 Unprocessable Entity` | Well-formed request violates a domain rule, such as an invalid shelf hierarchy. |
 | `429 Too Many Requests` | Rate limit exceeded. |
 | `500 Internal Server Error` | Unexpected backend failure. |

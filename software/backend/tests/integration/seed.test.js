@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { lockDisposableDatabase } from './disposable-database.js';
 
 const seedScript = fileURLToPath(new URL('../../prisma/seed.js', import.meta.url));
 const fixtureId = (value) => `00000000-0000-4000-8000-${String(value).padStart(12, '0')}`;
@@ -103,15 +104,14 @@ test('Seed entry point protects and initializes its disposable PostgreSQL databa
   const password = process.env.SMART_BOOKSHELF_TEST_PASSWORD;
   assert.ok(password, 'Set the disposable test cluster password.');
   const url = `postgresql://bookshelf_test:${encodeURIComponent(password)}@127.0.0.1:5432/smart_bookshelf`;
-  const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 4000 });
+  const client = new pg.Client({
+    connectionString: url,
+    options: '-c default_transaction_read_only=off',
+    connectionTimeoutMillis: 4000,
+  });
   try {
     await client.connect();
-    const { rows: [identity] } = await client.query(`
-      SELECT current_database() AS database, current_setting('server_version_num')::int AS version,
-             current_setting('smart_bookshelf.disposable_seed_test', true) AS disposable`);
-    assert.equal(identity.database, 'smart_bookshelf');
-    assert.equal(Math.floor(identity.version / 10000), 17);
-    assert.equal(identity.disposable, 'on', 'The server must be the disposable seed-test instance.');
+    await lockDisposableDatabase(client, 'smart_bookshelf', 'bookshelf_test');
     const empty = await snapshot(client);
     assert.ok(Object.values(empty).every((rows) => rows.length === 0), 'Seed test database must start empty.');
     try {

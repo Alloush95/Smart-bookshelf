@@ -11,18 +11,17 @@ const confirmedAt = '2026-01-01T10:01:00.000Z';
 const returnedAt = '2026-01-01T10:02:00.000Z';
 const rollbackSignal = new Error('test transaction rollback');
 
-await verifyTestDatabase();
+const guard = await verifyTestDatabase();
 process.env.DATABASE_URL = testUrlString;
 const { prisma, disconnectDatabase } = await import('../../src/config/database.js');
 
 after(async () => {
-  await disconnectDatabase();
-  const client = await connectClient(testUrlString);
   try {
-    const counts = await countApplicationRows(client);
+    await disconnectDatabase();
+    const counts = await countApplicationRows(guard);
     assert.ok(Object.values(counts).every((count) => count === 0), 'Integration test records must be rolled back.');
   } finally {
-    await client.end();
+    await guard.end();
   }
 });
 
@@ -613,6 +612,6 @@ test('Concurrent writes contend on all three partial unique indexes', async (t) 
   }
 });
 
-test('Prisma Client disconnects cleanly', async () => {
+test('Prisma Client disconnect resolves without throwing', async () => {
   await assert.doesNotReject(disconnectDatabase());
 });

@@ -4,6 +4,8 @@ The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL
 
 The Express application serves `GET /api/health` and public inventory reads for books, copies, assigned copy locations, bookcases, and sections. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
 
+`GET /api/health` reports process liveness. It does not check database readiness. On SIGINT or SIGTERM, the server stops accepting connections, allows up to five seconds for HTTP requests to finish, then closes any remaining HTTP connections and disconnects Prisma. Shutdown has a ten-second overall deadline. Server-side HTTP errors emit a diagnostic with the error code and the same request ID returned to the caller.
+
 ## Public book catalog
 
 `GET /api/v1/books` is public. Omit `q` or send a blank search to list all metadata. Search trims surrounding whitespace and matches literal substrings of title, author, or ISBN case-insensitively. The page size defaults to 20 and accepts integers from 1 to 100. Query parameters must be supplied at most once.
@@ -144,7 +146,9 @@ Repeat execution reuses matching fixtures without overwriting their states. To c
 
 ### Database integration tests
 
-Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. The API and database suites use `smart_bookshelf_test` and verify the target name, server version, both migrations, and empty application tables. The API suite starts Express on a temporary port, creates its own catalog records, and deletes them after the run. The database suite rolls back ordinary test writes and removes explicitly owned fixtures after concurrency tests. The seed suite runs inside a Node container sharing the disposable server's network namespace. Its loopback address and database name satisfy the unchanged seed guard. The suite also checks the disposable server marker and emptiness before writing. All three suites run independently of development records.
+Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify both migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
+
+Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
@@ -217,4 +221,4 @@ The health endpoint confirms the Express process responds; it is not a database 
 - If Prisma cannot connect, check that the backend `.env` matches the local Compose database/user/password and that PostgreSQL is healthy. Do not print or paste `DATABASE_URL`.
 - If migration status is not up to date, inspect the reported migration state. Do not run `prisma migrate reset` or `prisma db push`.
 - If the seed refuses to run, verify the local `smart_bookshelf` URL and explicit seed opt-in. If it reports a fixture conflict, stop and inspect the row; do not delete or overwrite it.
-- If tests reject the target, verify the host, PostgreSQL version, migrations, and explicit test opt-in. The database suite accepts only a `smart_bookshelf_test` database name or suffixed variant. The seed suite requires the disposable server marker and uses the separate container's `smart_bookshelf` database.
+- If tests reject the target, verify the loopback port, PostgreSQL version, test role, disposable server marker, migrations, and explicit test opt-in. The API and database suites accept a `smart_bookshelf_test` database name or suffixed variant. The seed suite uses the separate container's `smart_bookshelf` database.

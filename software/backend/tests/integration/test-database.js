@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import pg from 'pg';
+import { lockDisposableDatabase } from './disposable-database.js';
 
 const { Client } = pg;
 const migrationNames = [
@@ -13,11 +14,18 @@ assert.equal(process.env[testOptIn], '1', `Set ${testOptIn}=1 to run database in
 assert.notEqual(process.env.NODE_ENV?.toLowerCase(), 'production', 'Database integration tests are disabled in production.');
 assert.ok(testUrlString, 'SMART_BOOKSHELF_TEST_DATABASE_URL must point to an isolated local test database.');
 
-const testUrl = new URL(testUrlString);
+let testUrl;
+try {
+  testUrl = new URL(testUrlString);
+} catch {
+  assert.fail('SMART_BOOKSHELF_TEST_DATABASE_URL must be a valid PostgreSQL URL.');
+}
 export const testDatabase = decodeURIComponent(testUrl.pathname.replace(/^\//, ''));
 assert.equal(testUrl.protocol, 'postgresql:');
 assert.equal(testUrl.hostname, '127.0.0.1');
-assert.equal(testUrl.search, '', 'The isolated test URL must not override its connection parameters.');
+assert.ok(testUrl.port && testUrl.port !== '5432', 'Use the disposable server on a separate port.');
+assert.ok(testUrl.username === 'bookshelf_test', 'Use the dedicated bookshelf_test account.');
+assert.ok(!testUrl.search, 'The isolated test URL must not override its connection parameters.');
 assert.match(testDatabase, /^smart_bookshelf_test(?:_[a-z0-9_]+)?$/i);
 assert.notEqual(testDatabase, 'smart_bookshelf');
 
@@ -53,14 +61,27 @@ export async function countApplicationRows(client) {
   return counts;
 }
 
+export async function snapshotApplicationRows(client) {
+  const snapshot = {};
+  for (const table of applicationTables) {
+    const result = await client.query(`
+      SELECT to_jsonb(row)::text AS record FROM public."${table}" AS row ORDER BY record
+    `);
+    snapshot[table] = result.rows.map(({ record }) => record);
+  }
+  return snapshot;
+}
+
 export async function verifyTestDatabase() {
-  const client = await connectClient(testUrlString);
+  // A fixed startup option prevents inherited PGOPTIONS from supplying a fake marker.
+  const client = new Client({
+    connectionString: testUrlString,
+    options: '-c default_transaction_read_only=on',
+    connectionTimeoutMillis: 4000,
+  });
   try {
-    const identity = await client.query(
-      "SELECT current_database() AS database, current_setting('server_version_num')::int AS version_num",
-    );
-    assert.equal(identity.rows[0].database, testDatabase);
-    assert.equal(Math.floor(identity.rows[0].version_num / 10000), 17);
+    await client.connect();
+    await lockDisposableDatabase(client, testDatabase, 'bookshelf_test');
 
     const tables = await client.query(
       "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname='public' AND tablename <> '_prisma_migrations' ORDER BY tablename",
@@ -83,7 +104,9 @@ export async function verifyTestDatabase() {
 
     const counts = await countApplicationRows(client);
     assert.ok(Object.values(counts).every((count) => count === 0), 'Isolated test database must be empty before testing.');
-  } finally {
+    return client;
+  } catch (error) {
     await client.end();
+    throw error;
   }
 }
