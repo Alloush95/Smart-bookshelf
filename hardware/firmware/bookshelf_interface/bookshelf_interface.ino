@@ -20,6 +20,20 @@ unsigned long lastChange;
 // Thresholds: measure your own joystick (Lab 4)
 const int LOW_T = 400, HIGH_T = 600, CLICK_T = 900;
 
+enum WeightEvent {NOCHANGE, WEIGHTINCREASE, WEIGHTDECREASE};
+
+WeightEvent currentWeightEvent;
+
+int currentWeight;
+int weightReading;
+int lastWeightReading;
+int weightDifference;
+
+int weightMarginOfError = 20;
+
+int timeSinceWeightChange;
+int CHECK_WEIGHT_TIME = 2000;
+
 int currentIndex;
 int maxIndex = 6;
 int minIndex = 0;
@@ -79,15 +93,25 @@ void setup() {
   Serial.begin(115200);
   u8g2.setBusClock(400000);
   u8g2.begin();
+  currentWeight = 200;
+  weightReading = 0;
 }
 
 void loop() {
   currentAction = ReadJoystickAction();
+  currentWeightEvent = CheckWeightChange();
+
   ControlInterfaceIndex(currentAction);
   showMenu(books, currentMenuSize, currentIndex, "Books");
   if(currentAction == Action::RIGHT || currentAction == Action::CLICK)
   {
     InteractCurrentButton();
+  }
+  if(currentWeightEvent != WeightEvent::NOCHANGE)
+  {
+    ChangeWeight();
+    Serial.println(currentWeightEvent);
+    Serial.println(weightDifference);
   }
 }
 

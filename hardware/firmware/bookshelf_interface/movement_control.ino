@@ -58,5 +58,8 @@ void ControlInterfaceIndex(Action action)
 void InteractCurrentButton()
 {
   Book currentBook = books[currentIndex];
-  Serial.println(slotsShelves[currentBook.shelfNumber][currentBook.slotNumber]);
+  Serial.print("Shelf number: ");
+  Serial.println(currentBook.shelfNumber);
+  Serial.print("Current slot: ");
+  Serial.println(currentBook.slotNumber);
 }
