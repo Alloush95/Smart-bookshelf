@@ -123,6 +123,37 @@ For the provisional location read, `sectionId` is the recorded assigned section 
 
 `POST /copies/{copyId}/locate` returns `202 Accepted` with `{ "commandId": "command-uuid", "status": "queued" }`.
 
+### Phase 3 Locate implementation
+
+The public endpoint takes a physical copy UUID and no request body. Only an `available` copy assigned to a section with a non-retired, effectively `online` LED can queue a command. An LED with missing or stale contact, recorded offline status, or a reported fault cannot queue a Locate request. Freshness follows the heartbeat policy in section 6.
+
+```http
+POST /api/v1/copies/11111111-1111-4111-8111-111111111111/locate
+```
+
+```json
+{
+  "commandId": "33333333-3333-4333-8333-333333333333",
+  "status": "queued"
+}
+```
+
+The backend persists a `set_led` command for the section's LED with `{"state":"on","durationMs":10000}` and server-issued timestamps. A command expires 30 seconds after issuance. Those timing values and the eligibility policy are provisional pending team confirmation. The backend serializes Locate decisions for the same LED. If its sole outstanding command is an equivalent unexpired queued command, the response reuses that ID and leaves expiry unchanged, including when a different copy in the same section triggered the request. An accepted or incompatible unexpired command yields a conflict. Commands past their deadline and completed commands stay in history and do not block a new request.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Malformed UUID, invalid JSON, or a request body was supplied. |
+| 404 | `COPY_NOT_FOUND` | The copy is missing or archived. |
+| 409 | `COPY_UNAVAILABLE` | The copy is borrowed or awaiting borrower confirmation. |
+| 409 | `LED_NOT_ASSIGNED` | The section has no non-retired LED. |
+| 409 | `LED_UNAVAILABLE` | The assigned LED is effectively offline or reporting an error. |
+| 409 | `LED_COMMAND_IN_PROGRESS` | An accepted or incompatible unexpired command already targets the LED. |
+| 413 | `PAYLOAD_TOO_LARGE` | The JSON request body exceeded the parser limit. |
+| 500 | `INTERNAL_ERROR` | Unexpected backend failure. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability. |
+
+`202` confirms a stored command and the assignment used to target it. It provides no evidence of LED execution or copy presence. Locate targets only the assigned section. Public section toggles, cross-section lights-off behavior, and maintenance controls still require team decisions.
+
 ## 5. Weight events, borrowing confirmation, and public history
 
 | Method and path | Access | Purpose |

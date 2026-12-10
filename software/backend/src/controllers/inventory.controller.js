@@ -1,4 +1,5 @@
 import { sendError } from '../middleware/error-handler.js';
+import { queueLocate } from '../services/device-command.service.js';
 import {
   bookcasesCursorScope, bookCopiesCursorScope, copiesCursorScope, decodeCursor, findBook,
   findBookcase, findCopy, findCopyLocation, findSection, isInventoryId, listBookcases, listBookCopies,
@@ -10,6 +11,13 @@ const paginationParameters = new Set(['limit', 'cursor']);
 const copyListParameters = new Set([...paginationParameters, 'bookId', 'sectionId', 'status']);
 const copyStatuses = new Set(['available', 'borrowed', 'awaiting_borrower_name', 'archived']);
 const sectionDetailParameters = new Set();
+const locateErrors = {
+  COPY_NOT_FOUND: [404, 'Copy not found.'],
+  COPY_UNAVAILABLE: [409, 'This copy is not available to locate.'],
+  LED_NOT_ASSIGNED: [409, 'The assigned section has no active LED.'],
+  LED_UNAVAILABLE: [409, 'The assigned LED is not online.'],
+  LED_COMMAND_IN_PROGRESS: [409, 'The assigned LED already has an outstanding command.'],
+};
 
 function invalidParameter(response, field, issue, message = 'Invalid inventory parameter.') {
   return sendError(response, 400, 'VALIDATION_ERROR', message, [{ field, issue }]);
@@ -120,6 +128,22 @@ export async function getCopyLocation(request, response) {
   if (!isInventoryId(copyId)) return invalidParameter(response, 'copyId', 'must be a UUID');
 
   return sendCopyResult(response, await findCopyLocation(copyId));
+}
+
+export async function postCopyLocate(request, response) {
+  const { copyId } = request.params;
+  if (!isInventoryId(copyId)) return invalidParameter(response, 'copyId', 'must be a UUID');
+  if (request.body !== undefined || Number(request.get('content-length')) > 0 ||
+      request.get('transfer-encoding')) {
+    return invalidParameter(response, 'body', 'must be omitted');
+  }
+
+  const result = await queueLocate(copyId);
+  if (result.error) {
+    const [status, message] = locateErrors[result.error];
+    return sendError(response, status, result.error, message);
+  }
+  return response.status(202).json({ commandId: result.commandId, status: 'queued' });
 }
 
 export async function getBookcases(request, response) {

@@ -37,6 +37,18 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$devic
 
 A successful `200` returns the logical `deviceId` and UTC `receivedAt`. Synchronize the controller's clock, send a fresh report for each logical device, and use `error` for a detected device fault. Keep one heartbeat in flight per device and send a fresh report on reconnect. Reports more than 30 seconds old or more than 5 seconds in the future return `409 HEARTBEAT_STALE`; correct the clock or generate a fresh report. Check provisioning on `401`, `403`, or `404`. Back off on `503`. Firmware version is validated without persistence. See the [API contract](../../docs/API_CONTRACT.md) for all error codes and the difference between recorded health and effective connectivity.
 
+## Public Locate
+
+Send a bodyless `POST /api/v1/copies/{copyId}/locate` with an available physical copy UUID. The assigned section must have an active LED with a recent online heartbeat. To exercise the route against a disposable lab database, report a fresh online heartbeat for the assigned LED first, then use an available copy in that section:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/copies/$copyId/locate"
+```
+
+`202 Accepted` returns `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. The provisional command requests a 10-second LED duration and expires 30 seconds after issuance. Sequential and concurrent requests for the same LED reuse its equivalent live queued command without extending expiry. An accepted or incompatible live command yields `409 LED_COMMAND_IN_PROGRESS`. Expired and completed commands remain in history.
+
+Malformed input yields `400 VALIDATION_ERROR`, missing or archived copies yield `404 COPY_NOT_FOUND`, and unavailable copies or LEDs yield the documented `409` errors. A queued command provides no evidence of physical illumination. See the [Locate contract](../../docs/API_CONTRACT.md#phase-3-locate-implementation) for the full error list and provisional policies.
+
 ## Public book catalog
 
 `GET /api/v1/books` is public. Omit `q` or send a blank search to list all metadata. Search trims surrounding whitespace and matches literal substrings of title, author, or ISBN case-insensitively. The page size defaults to 20 and accepts integers from 1 to 100. Query parameters must be supplied at most once.
@@ -182,6 +194,8 @@ Run the API, database, and seed suites against the disposable PostgreSQL 17 proj
 Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
 
 Run the heartbeat integration suite in the same disposable setup with `node --test tests/integration/device.test.js`, serially with the inventory and database suites. It creates its own logical devices and credentials and protects the target with the same database guard.
+
+Run `node --test tests/integration/locate.test.js` in the same disposable setup, serially with the other write suites. It verifies the persisted command, concurrent deduplication, redacted errors, and unchanged inventory and device records.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
