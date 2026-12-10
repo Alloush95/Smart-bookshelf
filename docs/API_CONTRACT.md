@@ -1,6 +1,10 @@
 # Smart Bookshelf API Contract
 
-**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. These routes describe the interface for parallel development; they are not implemented endpoints.
+**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public inventory reads in sections 2 through 4 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
+
+The PoC starts with one section and the MVP exercises at least one full shelf. The inventory reads currently include complete nested summaries. A collection page limits the number of parent resources, while response size also depends on the number of nested records. Keep complete summaries for the current scope and measure larger fixtures before proposing a different response shape or an index. A provisional search limit of 256 characters after trimming would cover typical title, author, and ISBN fragments. Enforcing the limit with a JSON `400 VALIDATION_ERROR` requires team confirmation.
+
+The current section detail rejects query parameters. Book, copy, bookcase, and copy-location details ignore them. Proposed policy for team approval is to reject unsupported and repeated parameters consistently across detail reads. Existing clients retain the current behavior until agreement.
 
 ## 1. API overview and base URL
 
@@ -62,6 +66,10 @@ Each bookcase may contain multiple shelves with unique shelf numbers within that
 
 Normal registration uses the weight-based workflow in section 7; it does not accept a manually entered `registeredWeight`. Admin inventory corrections remain protected and should be auditable. Archiving sets `status` to `archived`; it does not erase the copy or its borrowing history. An archived copy cannot be borrowed, located, or used as an active weight match.
 
+The current book detail read returns the four metadata fields from section 1. The nested copies read provisionally follows the public copy-list example in section 9, including the `items` and `nextCursor` envelope and section information. It lists non-archived copies by ascending `copyId` and accepts `limit` (default 20, maximum 100) and a cursor issued for that book's copy list. An existing book with no active copies returns `200` with an empty `items` array and a null cursor. Both reads return `400 VALIDATION_ERROR` for malformed UUIDs and `404 BOOK_NOT_FOUND` for valid UUIDs with no matching book. The nested collection format and pagination need frontend agreement.
+
+The standalone public list applies supplied `bookId`, `sectionId`, and `status` filters together. It uses the section 9 envelope, ascending `copyId`, a page size of 20 by default and 100 at most, and cursors bound to the same filters. Copy detail returns a single public copy object in the same shape as a list item. Under the provisional visibility policy, archived copies are excluded from lists, `status=archived` returns an empty page, and requests for archived or missing copy IDs return `404 COPY_NOT_FOUND`. Invalid parameters return `400 VALIDATION_ERROR`. Section fields describe the recorded assignment. Measurements describe the section as a whole.
+
 ## 3. Bookcases, shelves, and sections API
 
 | Method and path | Access | Purpose |
@@ -80,15 +88,23 @@ Normal registration uses the weight-based workflow in section 7; it does not acc
 
 The backend rejects shelf changes that would leave other than exactly two sections. A section cannot have a second weight sensor or overhead LED. A missing or stale weight reading is not proof that a section is empty.
 
+The public bookcase list uses the hierarchy in section 9 with `items` and `nextCursor`. It provisionally accepts `limit` (default 20, maximum 100) and a cursor issued for the bookcase list. Bookcases sort by ascending `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and non-archived copy summaries by `copyId`. Bookcase detail provisionally returns a single item in the same shape. An existing empty bookcase returns `200` with `shelves: []`. Malformed identifiers return `400 VALIDATION_ERROR`, and a well-formed UUID with no bookcase returns `404 BOOKCASE_NOT_FOUND`. Confirm the list pagination and detail shape with the frontend team.
+
+Section detail provisionally returns the section fields from the bookcase hierarchy, plus `bookcase: { bookcaseId, name }`, `shelf: { shelfId, shelfNumber }`, and `devices: { weightSensor, led }`. Each device entry contains its recorded `status` and nullable `lastSeenAt`, or is null when there is no non-retired assignment of that type. These fields describe recorded device information. Unknown measurements stay null, and copy summaries describe recorded assignments.
+
+Section copies provisionally uses the public copy-list item shape in section 9 with `items` and `nextCursor`. It lists non-archived copies assigned to the section in ascending `copyId` order and accepts `limit` (default 20, maximum 100) and a cursor issued for that section's copy list. An existing section with no active copies returns `200` with `items: []` and `nextCursor: null`. Malformed identifiers or query parameters return `400 VALIDATION_ERROR`. A well-formed UUID with no section returns `404 SECTION_NOT_FOUND`. Confirm the detail shape and copy-list pagination with the frontend team.
+
 ## 4. Book-copy location and LED control API
 
 | Method and path | Access | Purpose |
 |---|---|---|
-| `GET /copies/{copyId}/location` | Public | Return the physical copy's known location and verification time. |
+| `GET /copies/{copyId}/location` | Public | Return the physical copy's recorded assignment, status, and verification time when known. |
 | `POST /copies/{copyId}/locate` | Public | Request the overhead LED for that copy's section. |
 | `POST /sections/{sectionId}/led` | Admin | Set/cancel the section LED for maintenance. |
 
 Location and LED requests use `copyId`, not `bookId`, because a title may have multiple physical copies in different sections. Locate enqueues a command; acceptance does not mean the LED has already illuminated. A copy with no known current section cannot be located.
+
+For the provisional location read, `sectionId` is the recorded assigned section for every visible copy status, including `borrowed` and `awaiting_borrower_name`. A returned assignment does not establish physical presence. `lastVerifiedAt` requires trustworthy copy-specific verification. The current implementation has no such record, so this field is null. Section measurements and device heartbeats do not verify individual copies. Malformed copy IDs return `400 VALIDATION_ERROR`, and missing or archived copies return `404 COPY_NOT_FOUND`.
 
 ```json
 {
@@ -101,7 +117,7 @@ Location and LED requests use `copyId`, not `bookId`, because a title may have m
   },
   "sectionId": "section-a-uuid",
   "status": "available",
-  "lastVerifiedAt": "2026-12-10T12:00:00Z"
+  "lastVerifiedAt": null
 }
 ```
 
@@ -362,7 +378,7 @@ data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","removedAt":"2026-12-
 }
 ```
 
-The bookcase response has both distinct section sides for each shelf and includes the latest measured section weight and copy IDs to let the frontend render a useful inventory view without additional searches.
+The example shows the two designed section sides. The read returns the sections and assigned copies recorded in the database, along with the latest measured section weight and timestamp when available. Unknown measurements stay null.
 
 ### Register a physical copy by measured weight (admin)
 
@@ -619,8 +635,9 @@ The credential field names are proposed; agree with the backend team before impl
 | `400 Bad Request` | Invalid JSON, missing borrower name, or malformed parameters. |
 | `401 Unauthorized` | Missing/invalid admin or device credentials. |
 | `403 Forbidden` | Caller lacks admin/device permissions. |
-| `404 Not Found` | Resource does not exist. |
+| `404 Not Found` | Resource does not exist, or the method and path do not match an implemented `/api/v1` route (`ROUTE_NOT_FOUND`). |
 | `409 Conflict` | Duplicate/incompatible operation, invalid transition, non-candidate copy selection, or registration/return mode conflict. |
+| `413 Content Too Large` | The JSON request body exceeded the parser limit (`PAYLOAD_TOO_LARGE`). |
 | `422 Unprocessable Entity` | Well-formed request violates a domain rule, such as an invalid shelf hierarchy. |
 | `429 Too Many Requests` | Rate limit exceeded. |
 | `500 Internal Server Error` | Unexpected backend failure. |

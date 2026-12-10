@@ -2,7 +2,45 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The current Express application implements only `GET /api/health`. Routes and workflows in [API_CONTRACT.md](../../docs/API_CONTRACT.md) remain proposed; database constraints and integration tests do not mean those application services exist.
+The Express application serves `GET /api/health` and public inventory reads for books, copies, assigned copy locations, bookcases, and sections. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
+
+`GET /api/health` reports process liveness. It does not check database readiness. On SIGINT or SIGTERM, the server stops accepting connections, allows up to five seconds for HTTP requests to finish, then closes any remaining HTTP connections and disconnects Prisma. Shutdown has a ten-second overall deadline. Server-side HTTP errors emit a diagnostic with the error code and the same request ID returned to the caller.
+
+## Public book catalog
+
+`GET /api/v1/books` is public. Omit `q` or send a blank search to list all metadata. Search trims surrounding whitespace and matches literal substrings of title, author, or ISBN case-insensitively. The page size defaults to 20 and accepts integers from 1 to 100. Query parameters must be supplied at most once.
+
+Books are ordered by ascending `bookId` and the response contains `items` and `nextCursor`. To advance, pass the returned opaque cursor with the same trimmed `q` value. You can change `limit` between pages. The cursor identifies the last book position for that search. Concurrent changes to the catalog may affect later pages. `nextCursor` is `null` on the last page. A search with no matches returns HTTP 200 with an empty `items` array and a null cursor.
+
+Copy summaries contain `copyId`, `sectionId`, and `status`. Only available copies count toward `availableCopies`. All non-archived copies count toward `activeCopies`, including borrowed copies and those awaiting a borrower name. Catalog metadata remains visible with zero counts when no active copies exist.
+
+Malformed catalog queries return `400 VALIDATION_ERROR`. Recognized temporary database connectivity failures return `503 SERVICE_UNAVAILABLE`. Unexpected failures return `500 INTERNAL_ERROR`. Errors contain a server-generated request ID.
+
+`GET /api/v1/books/{bookId}` returns `bookId`, `title`, `author`, and `isbn`, including a null ISBN when it is unknown. `GET /api/v1/books/{bookId}/copies` lists the book's non-archived copies and uses the public copy-list representation described in section 9 of the contract. Registered weights are JSON numbers in grams. The section describes the assigned location, with measured weight and timestamp left null when unknown.
+
+The nested copies collection provisionally uses `items` and `nextCursor`, sorts by ascending `copyId`, and shares the catalog's page size of 20 by default and 100 at most. Each cursor belongs to one book's copy list. The last page has a null cursor. An existing book with no active copies returns `200` with an empty collection. A malformed book UUID returns `400 VALIDATION_ERROR`, and a well-formed UUID with no book returns `404 BOOK_NOT_FOUND`. Confirm the nested collection format with the frontend team.
+
+### Standalone copy reads
+
+`GET /api/v1/copies` accepts optional `bookId`, `sectionId`, and `status` filters. A copy must match every supplied filter. Results use the public copy-list shape and sort by ascending `copyId`. The `limit` defaults to 20 and supports 1 through 100. Pass each opaque cursor with the same filters. You can change the page size between requests. The last page has a null cursor.
+
+`GET /api/v1/copies/{copyId}` returns one object in the same shape as a list item. The provisional public policy hides archived copies, so `status=archived` returns an empty list and an archived copy ID returns the same `404 COPY_NOT_FOUND` as a missing ID. Malformed query values and copy IDs return `400 VALIDATION_ERROR`. Use the section as the recorded assignment and the copy status as its inventory status. Section measurements describe the whole section and stay null when unknown.
+
+`GET /api/v1/copies/{copyId}/location` returns the copy's assigned section, recorded status, and book metadata. A borrowed or pending copy retains its assignment. The current implementation returns `lastVerifiedAt: null` because copy-specific physical verification is unavailable. Malformed copy IDs return `400 VALIDATION_ERROR`, and missing or archived IDs return `404 COPY_NOT_FOUND`.
+
+### Bookcase reads
+
+`GET /api/v1/bookcases` returns the section 9 hierarchy inside `items` and `nextCursor`. Use `limit` from 1 through 100 (default 20) and a bookcase-list cursor to advance. Bookcases sort by `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and copy summaries by `copyId`, all ascending.
+
+`GET /api/v1/bookcases/{bookcaseId}` returns one hierarchy in the same shape. An existing bookcase with no shelves has `shelves: []`. An invalid UUID returns `400 VALIDATION_ERROR`, and a missing bookcase returns `404 BOOKCASE_NOT_FOUND`. The detail shape and list pagination are provisional pending frontend agreement.
+
+Both reads return recorded relationships, including empty collections and any incomplete shelf. Archived copies stay hidden. Section weights describe the section as a whole, with unknown weight and time represented by null. Copy summaries show recorded assignments and inventory statuses.
+
+### Section reads
+
+`GET /api/v1/sections/{sectionId}` returns the section hierarchy fields plus its parent `bookcase` and `shelf`, and `devices.weightSensor` and `devices.led`. Each device summary contains recorded `status` and nullable `lastSeenAt`. An unassigned or retired-only device type returns null. Device status is stored inventory data. LED on/off state and live connectivity are outside this response.
+
+`GET /api/v1/sections/{sectionId}/copies` lists non-archived copies assigned to that section in the shared public-copy format. It returns `items` and `nextCursor`, sorts by ascending `copyId`, and takes `limit` from 1 to 100 (default 20) and a cursor specific to the section. An existing section with no active copies returns an empty page. Invalid input returns `400 VALIDATION_ERROR`, and a missing section returns `404 SECTION_NOT_FOUND`. Unknown measurements stay null regardless of assigned copies. The section detail shape and copy pagination are provisional pending frontend agreement.
 
 ## Model responsibilities
 
@@ -108,7 +146,9 @@ Repeat execution reuses matching fixtures without overwriting their states. To c
 
 ### Database integration tests
 
-Run both suites against the disposable PostgreSQL 17 project below. The host database suite uses `smart_bookshelf_test` and verifies the target name, server version, both migrations, and empty application tables. It rolls back ordinary test writes and removes explicitly owned fixtures after concurrency tests. The seed suite runs inside a Node container sharing the disposable server's network namespace. Its loopback address and database name satisfy the unchanged seed guard. The suite also checks the disposable server marker and emptiness before writing. Neither suite reads the development database or requires development demo data.
+Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify both migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
+
+Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
@@ -141,6 +181,8 @@ try {
         npx.cmd prisma migrate deploy
         if ($LASTEXITCODE -ne 0) { throw 'Disposable database migration failed.' }
     }
+    npm.cmd run test:api
+    if ($LASTEXITCODE -ne 0) { throw 'API integration tests failed.' }
     npm.cmd run test:db
     if ($LASTEXITCODE -ne 0) { throw 'Database integration tests failed.' }
 } finally {
@@ -152,7 +194,7 @@ docker @composeTest run --rm seed-tests
 if ($LASTEXITCODE -ne 0) { throw 'Seed integration tests failed.' }
 ```
 
-To repeat the suites while this disposable server is running, rerun `npm.cmd run test:db` from `software/backend` and `docker @composeTest run --rm seed-tests` from the repository root in the same session. Run one copy of each suite per database at a time. The seed tests verify refusal, 15 correctly linked fixtures, idempotency, preservation of a modified fixture, and rollback on a late conflict.
+To repeat the suites while this disposable server is running, run `npm.cmd run test:api` and `npm.cmd run test:db` sequentially from `software/backend`, followed by `docker @composeTest run --rm seed-tests` from the repository root in the same session. Run only one suite at a time per database. The seed tests verify refusal, 15 correctly linked fixtures, idempotency, preservation of a modified fixture, and rollback on a late conflict.
 
 When finished, run `docker @composeTest down` from the repository root. This stops the disposable project and its temporary storage. Keep the development Compose project and its volume separate.
 
@@ -179,4 +221,4 @@ The health endpoint confirms the Express process responds; it is not a database 
 - If Prisma cannot connect, check that the backend `.env` matches the local Compose database/user/password and that PostgreSQL is healthy. Do not print or paste `DATABASE_URL`.
 - If migration status is not up to date, inspect the reported migration state. Do not run `prisma migrate reset` or `prisma db push`.
 - If the seed refuses to run, verify the local `smart_bookshelf` URL and explicit seed opt-in. If it reports a fixture conflict, stop and inspect the row; do not delete or overwrite it.
-- If tests reject the target, verify the host, PostgreSQL version, migrations, and explicit test opt-in. The database suite accepts only a `smart_bookshelf_test` database name or suffixed variant. The seed suite requires the disposable server marker and uses the separate container's `smart_bookshelf` database.
+- If tests reject the target, verify the loopback port, PostgreSQL version, test role, disposable server marker, migrations, and explicit test opt-in. The API and database suites accept a `smart_bookshelf_test` database name or suffixed variant. The seed suite uses the separate container's `smart_bookshelf` database.
