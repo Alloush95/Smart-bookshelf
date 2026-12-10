@@ -49,6 +49,19 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/copies/$copyId
 
 Malformed input yields `400 VALIDATION_ERROR`, missing or archived copies yield `404 COPY_NOT_FOUND`, and unavailable copies or LEDs yield the documented `409` errors. A queued command provides no evidence of physical illumination. See the [Locate contract](../../docs/API_CONTRACT.md#phase-3-locate-implementation) for the full error list and provisional policies.
 
+## Device command polling
+
+After reporting a fresh online heartbeat for the authorized LED and queuing Locate for a copy in its section, poll the LED using its provisioned controller credential:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:3000/api/v1/devices/$deviceId/commands" `
+    -Headers @{ Authorization = "Bearer $controllerToken" }
+```
+
+The proposed response has an `items` array with up to 20 queued, unexpired Locate commands ordered by issuance time and command UUID. Each item includes `commandId`, `deviceId`, `sectionId`, `type`, `payload`, `issuedAt`, and `expiresAt`. An empty queue returns `{"items":[]}`. Responses carry `Cache-Control: no-store`. The proposed 1–2 second poll interval, payload profile, limit, and delivery policy await hardware-team confirmation.
+
+Keep heartbeat reporting separate from polling. An offline or faulted LED receives `409 LED_UNAVAILABLE`. Retry transport and temporary service failures with backoff and jitter. Check provisioning on authentication or authorization failures. Duplicate polls can return the same command ID. Firmware must deduplicate and honor expiry. A GET changes neither command lifecycle nor LED state. See the [command polling contract](../../docs/API_CONTRACT.md#phase-3-command-polling-implementation) for full HTTP and JSON examples and error codes.
+
 ## Public book catalog
 
 `GET /api/v1/books` is public. Omit `q` or send a blank search to list all metadata. Search trims surrounding whitespace and matches literal substrings of title, author, or ISBN case-insensitively. The page size defaults to 20 and accepts integers from 1 to 100. Query parameters must be supplied at most once.
@@ -196,6 +209,8 @@ Run the standalone audit regressions from `software/backend` with `node --test t
 Run the heartbeat integration suite in the same disposable setup with `node --test tests/integration/device.test.js`, serially with the inventory and database suites. It creates its own logical devices and credentials and protects the target with the same database guard.
 
 Run `node --test tests/integration/locate.test.js` in the same disposable setup, serially with the other write suites. It verifies the persisted command, concurrent deduplication, redacted errors, and unchanged inventory and device records.
+
+Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies retrieval of a command created by Locate, authorization, filtering, bounded ordering, concurrent polling, and unchanged records.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 

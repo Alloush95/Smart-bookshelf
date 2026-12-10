@@ -2,6 +2,40 @@ import { effectiveDeviceStatus } from './device.service.js';
 
 const locatePayload = { state: 'on', durationMs: 10_000 };
 const locateLifetimeMs = 30_000;
+const pollLimit = 20;
+
+export async function listQueuedLedCommands(deviceId) {
+  const { prisma } = await import('../config/database.js');
+  // Read health, assignment, and eligible commands from the same database snapshot.
+  const rows = await prisma.$queryRaw`
+    SELECT device.type::text AS "deviceType", device.status::text AS status, device.last_seen_at AS "lastSeenAt",
+           statement_timestamp() AS "checkedAt",
+           command.command_id AS "commandId", command.device_id AS "deviceId",
+           command.section_id AS "sectionId", command.type::text AS type,
+           command.payload, command.issued_at AS "issuedAt", command.expires_at AS "expiresAt"
+    FROM devices AS device
+    LEFT JOIN LATERAL (
+      SELECT command_id, device_id, section_id, type, payload, issued_at, expires_at
+      FROM device_commands
+      WHERE device_id = device.device_id AND section_id = device.section_id
+        AND device.type = 'led' AND type = 'set_led' AND status = 'queued'
+        AND expires_at > statement_timestamp() AND payload = ${locatePayload}::jsonb
+      ORDER BY issued_at, command_id
+      LIMIT ${pollLimit}
+    ) AS command ON true
+    WHERE device.device_id = ${deviceId}::uuid AND device.retired_at IS NULL
+    ORDER BY command.issued_at, command.command_id
+  `;
+  const device = rows[0];
+  if (!device) return { error: 'DEVICE_NOT_FOUND' };
+  if (device.deviceType !== 'led') return { error: 'DEVICE_TYPE_UNSUPPORTED' };
+  if (effectiveDeviceStatus(device, device.checkedAt) !== 'online') return { error: 'LED_UNAVAILABLE' };
+  const items = rows.filter(({ commandId }) => commandId !== null).map(
+    ({ commandId, deviceId, sectionId, type, payload, issuedAt, expiresAt }) =>
+      ({ commandId, deviceId, sectionId, type, payload, issuedAt, expiresAt }),
+  );
+  return { items };
+}
 
 export async function queueLocate(copyId) {
   const { prisma } = await import('../config/database.js');

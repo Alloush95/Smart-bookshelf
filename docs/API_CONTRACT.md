@@ -235,6 +235,48 @@ Weight-reading delivery over HTTP or MQTT is unresolved; both are proposed alter
 
 Commands should be idempotent and expire. Device command acknowledgement states (`accepted`, `completed`, `failed`, `expired`) are command states, not copy statuses. The final LED command capabilities and sensor tolerance require hardware-team approval.
 
+### Phase 3 command polling implementation
+
+The HTTP polling envelope and delivery policy are provisional pending hardware-team confirmation. Send the logical LED UUID and the bearer credential of its provisioned controller. The endpoint accepts no query parameters.
+
+```http
+GET /api/v1/devices/22222222-2222-4222-8222-222222222222/commands
+Authorization: Bearer <provisioned-controller-token>
+```
+
+`200 OK`, with `Cache-Control: no-store`:
+
+```json
+{
+  "items": [
+    {
+      "commandId": "33333333-3333-4333-8333-333333333333",
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "sectionId": "44444444-4444-4444-8444-444444444444",
+      "type": "set_led",
+      "payload": { "state": "on", "durationMs": 10000 },
+      "issuedAt": "2026-12-10T12:00:00Z",
+      "expiresAt": "2026-12-10T12:00:30Z"
+    }
+  ]
+}
+```
+
+An eligible empty queue returns `200 OK` with `{"items":[]}`. The server returns at most 20 eligible commands, ordered by `issuedAt`, then `commandId`, both ascending. A command must target the authorized non-retired LED and its current section, be queued, and have an expiry strictly after server time. This step supports only the current Locate payload shown above. Other payloads and non-queued lifecycle states are excluded. As with Locate, missing or stale heartbeat contact, a recorded offline state, or an error report blocks delivery until a fresh online heartbeat. Polling does not refresh health.
+
+The proposed interval is 1–2 seconds. On network failure or `503`, retry with backoff and jitter. A repeated or concurrent poll can return the same queued `commandId` until acknowledgement or expiry. Firmware must deduplicate by command ID, honor the expiry, and avoid restarting the LED timer on duplicate delivery. This GET neither acknowledges a command nor extends its deadline. Retrieval confirms neither receipt nor execution. The future acknowledgement endpoint will handle command lifecycle transitions.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid UUID or query parameters supplied. |
+| 401 | `DEVICE_UNAUTHENTICATED` | Missing or invalid bearer credential. |
+| 403 | `DEVICE_FORBIDDEN` | The controller lacks access to the logical device. |
+| 403 | `DEVICE_TYPE_UNSUPPORTED` | The logical device is not an LED. |
+| 404 | `DEVICE_NOT_FOUND` | An authorized device is missing or retired. |
+| 409 | `LED_UNAVAILABLE` | The assigned LED is effectively offline or reporting an error. |
+| 500 | `INTERNAL_ERROR` | Unexpected backend failure. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability or invalid/missing provisioning. |
+
 ## 7. Admin authentication, management, and registration
 
 Only the administrator signs in. Readers do not need accounts.

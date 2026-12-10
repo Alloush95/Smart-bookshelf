@@ -1,9 +1,14 @@
 import { Router } from 'express';
-import { postHeartbeat } from '../controllers/device.controller.js';
+import { getDeviceCommands, postHeartbeat } from '../controllers/device.controller.js';
 import { createDeviceAuth } from '../middleware/device-auth.js';
 
 export function createDeviceRouter(configuration) {
   const router = Router();
-  router.post('/:deviceId/heartbeat', createDeviceAuth(configuration), postHeartbeat);
+  const authenticateDevice = createDeviceAuth(configuration);
+  router.post('/:deviceId/heartbeat', authenticateDevice, postHeartbeat);
+  router.get('/:deviceId/commands', (request, response, next) => {
+    response.set('Cache-Control', 'no-store');
+    next();
+  }, authenticateDevice, getDeviceCommands);
   return router;
 }
