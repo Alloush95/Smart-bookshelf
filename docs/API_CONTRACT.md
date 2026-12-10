@@ -173,14 +173,20 @@ Every section reading comes from its one assigned weight sensor. The backend com
 
 ```json
 {
-  "deviceId": "device-01",
+  "deviceId": "22222222-2222-4222-8222-222222222222",
   "firmwareVersion": "1.0.0",
   "status": "online",
   "reportedAt": "2026-12-10T12:00:00Z"
 }
 ```
 
-`POST /devices/{deviceId}/heartbeat` responds with `200 OK`, for example `{ "deviceId": "device-01", "receivedAt": "2026-12-10T12:00:00Z" }`.
+`POST /devices/{deviceId}/heartbeat` responds with `200 OK`, for example `{ "deviceId": "22222222-2222-4222-8222-222222222222", "receivedAt": "2026-12-10T12:00:01Z" }`.
+
+**Phase 3 heartbeat implementation, provisional pending hardware-team confirmation.** Send `Authorization: Bearer <controller-token>` and `Content-Type: application/json`. The path and body use the same logical device UUID. A private credential belongs to one physical controller and authorizes only its provisioned logical device IDs. A controller reports each logical sensor or LED independently. Only `online` and `error` are accepted reports. Unknown fields are rejected. Optional `firmwareVersion` accepts 1–64 ASCII letters, digits, or `.+_-` characters, starting with a letter or digit. It is validated without persistence.
+
+`reportedAt` uses UTC with a trailing `Z` and up to three fractional-second digits. Reports more than 30 seconds old or more than 5 seconds ahead of server receipt return `409 HEARTBEAT_STALE`. PostgreSQL stores the reported status and server-generated `lastSeenAt`. An earlier server receipt cannot overwrite a later one. Reports arriving out of client order within the accepted window can still change recorded status. The suggested interval is 10 seconds. Effective status is offline with no contact or contact older than 30 seconds. At exactly 30 seconds the report is still fresh. Existing inventory responses continue to expose recorded status. A disconnected device need not send an offline message, and connectivity provides no LED output evidence.
+
+Heartbeat errors use the section 10 envelope. Invalid IDs or bodies return `400 VALIDATION_ERROR`, invalid or absent credentials return `401 DEVICE_UNAUTHENTICATED`, out-of-scope device IDs return `403 DEVICE_FORBIDDEN`, and an authorized missing or retired device returns `404 DEVICE_NOT_FOUND`. Oversized JSON returns `413 PAYLOAD_TOO_LARGE`. Temporary database failure or missing/invalid hardware provisioning returns `503 SERVICE_UNAVAILABLE`. Unexpected failures return `500 INTERNAL_ERROR`.
 
 Weight-reading delivery over HTTP or MQTT is unresolved; both are proposed alternatives pending team approval. Hardware messages must be deduplicated by device and reading identity/sequence so retries cannot apply the same weight change twice. Process each reading and its weight event, copy inventory transitions, and related borrowing record changes in one database transaction. Enforce at most one open borrowing per `copyId`. If a section has an unresolved weight event, queue subsequent weight changes in sequence for review; do not match them against a potentially stale baseline or silently discard them. After resolution, process queued changes in order only when the baseline is still valid, otherwise flag them for review.
 

@@ -6,6 +6,37 @@ The Express application serves `GET /api/health` and public inventory reads for 
 
 `GET /api/health` reports process liveness. It does not check database readiness. On SIGINT or SIGTERM, the server stops accepting connections, allows up to five seconds for HTTP requests to finish, then closes any remaining HTTP connections and disconnects Prisma. Shutdown has a ten-second overall deadline. Server-side HTTP errors emit a diagnostic with the error code and the same request ID returned to the caller.
 
+## Device heartbeat
+
+Phase 3 implements `POST /api/v1/devices/{deviceId}/heartbeat`. HTTP REST, bearer credentials, a 10-second heartbeat interval, and a 30-second offline threshold are provisional pending hardware-team confirmation. Use HTTPS with certificate validation on deployed networks. A physical Arduino must use the backend's reachable LAN or deployment hostname. Its localhost points to the Arduino itself.
+
+1. Identify the existing non-retired logical device UUIDs assigned to each Arduino. Include each sensor and LED that controller may report. Provision one credential per physical controller.
+2. Generate a 32-byte random token encoded as 64 hex characters. Give the token to the controller using the team's private provisioning channel. The server stores only the SHA-256 digest of the **token text**, including its original casing. For local PowerShell testing, these commands hold the token in memory and print only the digest:
+
+   ```powershell
+   $controllerToken = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+   $tokenDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($controllerToken))).ToLowerInvariant()
+   $tokenDigest
+   ```
+
+3. Configure the private server environment variable `SMART_BOOKSHELF_DEVICE_CONTROLLERS` with a JSON array, for example `[{"tokenDigest":"<64-character SHA-256 hex digest>","deviceIds":["22222222-2222-4222-8222-222222222222"]}]`. Replace all placeholders and use the exact logical UUIDs. Add more UUIDs to the same entry for a controller with multiple devices. Add entries for other controllers. Keep the token and digest configuration out of Git and logs. Restart the backend after provisioning, rotation, or revocation. Missing or invalid configuration disables hardware authentication while inventory and health still work.
+
+From the local lab host, with the server running and the token still in `$controllerToken`, send a fresh report using a provisioned test device:
+
+```powershell
+$deviceId = '22222222-2222-4222-8222-222222222222'
+$heartbeat = @{
+    deviceId = $deviceId
+    status = 'online'
+    firmwareVersion = '1.0.0'
+    reportedAt = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+} | ConvertTo-Json -Compress
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$deviceId/heartbeat" `
+    -Headers @{ Authorization = "Bearer $controllerToken" } -ContentType 'application/json' -Body $heartbeat
+```
+
+A successful `200` returns the logical `deviceId` and UTC `receivedAt`. Synchronize the controller's clock, send a fresh report for each logical device, and use `error` for a detected device fault. Keep one heartbeat in flight per device and send a fresh report on reconnect. Reports more than 30 seconds old or more than 5 seconds in the future return `409 HEARTBEAT_STALE`; correct the clock or generate a fresh report. Check provisioning on `401`, `403`, or `404`. Back off on `503`. Firmware version is validated without persistence. See the [API contract](../../docs/API_CONTRACT.md) for all error codes and the difference between recorded health and effective connectivity.
+
 ## Public book catalog
 
 `GET /api/v1/books` is public. Omit `q` or send a blank search to list all metadata. Search trims surrounding whitespace and matches literal substrings of title, author, or ISBN case-insensitively. The page size defaults to 20 and accepts integers from 1 to 100. Query parameters must be supplied at most once.
@@ -149,6 +180,8 @@ Repeat execution reuses matching fixtures without overwriting their states. To c
 Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify both migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
 
 Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
+
+Run the heartbeat integration suite in the same disposable setup with `node --test tests/integration/device.test.js`, serially with the inventory and database suites. It creates its own logical devices and credentials and protects the target with the same database guard.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
