@@ -291,6 +291,16 @@ For an 800 g removal with registered weights of 350, 450, and 600 g, the 350 + 4
 
 The internal result includes candidate copy UUIDs, total registered grams, and absolute difference from the target. For return matches it indicates local, foreign, or mixed-section membership. These are candidate combinations, not confirmed `WeightEventCopy` associations. Future atomic processing can resolve a unique removal or sole local return only after validating inventory and loans again, and committing all related changes together. A complete ambiguous removal can map to `awaiting_candidate_selection`. Ambiguous returns, suspected wrong-section returns, and incomplete searches require `awaiting_admin_resolution`. A complete unmatched significant change can map to `unmatched`. A blocked gate alone does not establish a weight event.
 
+### Phase 4 internal unique-removal resolution
+
+The internal resolver accepts a section and persisted reading ID. It runs the existing matcher inside one Prisma transaction. A complete, unique removal creates one resolved event, its confirmed copy associations, and one pending borrowing per matched physical copy. Each matched copy moves from `available` to `awaiting_borrower_name`. Borrower names, confirmation timestamps, and return fields start null. The event stores the sole candidate combination as a list of physical copy summaries with `copyId`, `bookId`, and `title`. Confirmed associations are separate rows.
+
+The event records the verified baseline as the previous weight and the selected reading as its current weight. `removedAt` uses that reading's measurement time. The server uses one resolution timestamp for `detectedAt`, `resolvedAt`, and `baselineVerifiedAt`. It defers a future-skewed reading until that timestamp can be at or after both measurement and receipt. The selected reading becomes `processed`, and the verified baseline uses its actual weight and reading ID. A newer stable observation remains intact.
+
+The transaction locks the section, active sensor, selected reading, all copies in the section by UUID, then their borrowing rows by UUID. It runs matching after obtaining those locks and rechecks the winning copies before writing. Busy inventory locks defer resolution without waiting, including when a concurrent Locate request holds a copy lock. Future registration, borrowing, and inventory writers must use the same section-first protocol. Future moves must lock both sections in consistent UUID order before inventory. Required mutation failures roll back the entire transaction.
+
+The reading's unique event relationship and the existing copy and borrowing uniqueness rules prevent duplicate writes. A retry of a consistent resolved removal returns `already_resolved` with its original event and copy IDs. Inconsistent history is blocked. Ambiguous, unmatched, incomplete, blocked, and return results leave records unchanged. The service is internal and live ingestion does not call it. Return resolution, unresolved-event persistence, and safe queue processing remain future work.
+
 ```json
 {
   "deviceId": "22222222-2222-4222-8222-222222222222",

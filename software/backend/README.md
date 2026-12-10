@@ -211,6 +211,14 @@ The provisional limits are 24 candidates, 100,000 explored states, and 64 retain
 
 Matching holds the detecting section and sensor locks via classification. Candidate lookup is a single PostgreSQL read across sections with no foreign-section locks. A later write path must revalidate the candidate universe, affected copies and loans inside the atomic transaction. Use a consistent snapshot with bounded serialization retries for cross-section comparisons. If a future operation needs multiple section locks, acquire them in UUID order before the sensor, copies, and borrowings. Scope any write to the verified original section. No live event or borrowing workflows use this matcher yet.
 
+### Internal atomic removal resolution
+
+`resolveUniqueRemoval` takes a section ID and a persisted reading ID. It locks that section, its active sensor, the reading, and the section's full copy and borrowing set in deterministic UUID order. It runs matching under those locks and rechecks the winning copies. If inventory is busy it defers without writes, which avoids waiting on a copy lock held by Locate while retaining the section lock. Future inventory, borrowing, and registration writers must use the section-first protocol.
+
+A complete unique removal commits the resolved event, one confirmed association and one pending borrowing per copy, copy status updates, the processed reading, and its measured weight as the new verified baseline together. Borrowing removal time is the measurement time. Event and baseline verification timestamps are the server resolution time. A future-skewed measurement defers until the server can verify it without assigning a future timestamp. The latest observed weight and timestamp are preserved, including a newer queued observation.
+
+A successful retry returns the original event and copy IDs as `already_resolved` after checking the persisted history. Ambiguity, incomplete searches, returns and blocked readings are left alone. There is no public resolver endpoint, and ingestion does not invoke it. See the [atomic removal contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-removal-resolution) for the remaining work.
+
 ### Backend work still required
 
 Database constraints do **not** implement these workflows or invariants:
@@ -280,6 +288,8 @@ Run `node --test tests/integration/weight-reading.test.js` serially in the same 
 Run `node --test tests/integration/weight-detection.test.js` serially in the same setup to verify baseline and ordering gates, exact noise boundaries, registration compatibility, and unchanged application rows after classification.
 
 Run `node --test tests/unit/weight-matching.test.js` for direct search tests and exhaustive reference comparisons. Run `node --test tests/integration/weight-matching.test.js` serially in the disposable PostgreSQL setup for actual copy and loan eligibility, cross-section candidates, and unchanged records.
+
+Run `node --test tests/integration/weight-resolution.test.js` in the same disposable setup for atomic removal, consistent inventory reads, concurrent retries, and forced late-stage rollback.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
