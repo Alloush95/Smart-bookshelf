@@ -278,6 +278,19 @@ The signed delta is calculated with exact decimal arithmetic. An absolute delta 
 
 Future processing must evaluate these gates again in the section-first transaction that creates events and applies any changes. The classifier's result is relative to that transaction's view. Registration remains separate and uses `afterWeightGrams - beforeWeightGrams` to determine a new copy's registered weight.
 
+### Phase 4 internal candidate matching
+
+The read-only matcher calls the verified-baseline classifier in the same Prisma transaction. Only `possible_removal` and `possible_return` enter candidate search. No new HTTP route invokes this service. The target is the absolute signed delta from the selected persisted reading.
+
+- Removal candidates are available physical copies assigned to the detecting section, with positive finite registered weights and no open borrowing. Inconsistent copy and loan state blocks the request.
+- Return candidates are all physical copies with consistent open pending or confirmed borrowings across the installation. A candidate's copy assignment must agree with the section of its resolved removal event. Section-local, foreign, and mixed-section combinations compete in the same search. A single foreign or mixed combination is a suspected wrong-section return and requires review. A local candidate qualifies for future resolution only if it is the sole match in the complete search.
+- `SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS` uses nonnegative plain decimal grams with up to three fractional digits and nine whole-number digits, with a provisional default of 5 g. It is separate from the noise threshold. A combination matches when the absolute difference from the target is at most this tolerance. The search uses exact stored weights without rounding them to the tolerance's precision.
+- Copy UUIDs determine search order. Each nonempty subset uses each physical ID at most once. Limits are provisionally 24 eligible copies, 100,000 explored states, and 64 retained combinations. Exceeding any limit yields `search_limit_exceeded` with `searchComplete: false`. Any retained combinations are partial evidence and must not be used for automatic resolution or presented as a complete candidate list.
+
+For an 800 g removal with registered weights of 350, 450, and 600 g, the 350 + 450 g pair is unique. If the third copy weighs 800 g, it competes with the pair and the result is ambiguous. Equal-weight copies remain separate candidates even for the same title. A complete search with no matching combination returns `unmatched`. Weight evidence by itself does not verify physical identity.
+
+The internal result includes candidate copy UUIDs, total registered grams, and absolute difference from the target. For return matches it indicates local, foreign, or mixed-section membership. These are candidate combinations, not confirmed `WeightEventCopy` associations. Future atomic processing can resolve a unique removal or sole local return only after validating inventory and loans again, and committing all related changes together. A complete ambiguous removal can map to `awaiting_candidate_selection`. Ambiguous returns, suspected wrong-section returns, and incomplete searches require `awaiting_admin_resolution`. A complete unmatched significant change can map to `unmatched`. A blocked gate alone does not establish a weight event.
+
 ```json
 {
   "deviceId": "22222222-2222-4222-8222-222222222222",

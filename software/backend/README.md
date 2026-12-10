@@ -201,6 +201,16 @@ The internal `classifyQueuedWeightReading` service takes a Prisma transaction, s
 
 Set `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` to a nonnegative plain decimal with up to three fractional digits and nine whole-number digits. The default 5 g is provisional for controlled testing. A delta magnitude at or below that tolerance is `no_change`; larger negative or positive deltas are `possible_removal` or `possible_return`. This tolerance is separate from future copy matching. Classification never moves the baseline or consumes the queue. It is not wired to live ingestion. Future event processing must revalidate in the same transaction that writes event and inventory state.
 
+### Internal individual and combination matching
+
+`matchQueuedWeightReading` validates the reading and baseline through the internal classifier, then reads eligible physical copies in the caller's Prisma transaction. It performs no writes. Removal uses available local copies without open loans. Return searches eligible pending and confirmed open loans across all sections, and flags a sole foreign or mixed-section candidate for review. Inconsistent loan and copy state blocks matching. Active registration remains a classification gate.
+
+The matching tolerance is controlled separately by `SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS`, with a provisional 5 g default. The matcher compares exact registered decimals against the absolute classified delta. It enumerates distinct subsets in UUID order and prunes totals above the tolerance band and branches that cannot reach the lower bound. For 350, 450, and 600 g copies, an 800 g decrease matches the first two copies. Adding an 800 g copy makes that decrease ambiguous.
+
+The provisional limits are 24 candidates, 100,000 explored states, and 64 retained matches. A search exceeding a limit reports `search_limit_exceeded`; retained matches are partial. Complete unmatched and ambiguous results are distinct. These settings, the calibrated matching tolerance, and the installation-wide return comparison policy require team confirmation. See the [matching contract](../../docs/API_CONTRACT.md#phase-4-internal-candidate-matching).
+
+Matching holds the detecting section and sensor locks via classification. Candidate lookup is a single PostgreSQL read across sections with no foreign-section locks. A later write path must revalidate the candidate universe, affected copies and loans inside the atomic transaction. Use a consistent snapshot with bounded serialization retries for cross-section comparisons. If a future operation needs multiple section locks, acquire them in UUID order before the sensor, copies, and borrowings. Scope any write to the verified original section. No live event or borrowing workflows use this matcher yet.
+
 ### Backend work still required
 
 Database constraints do **not** implement these workflows or invariants:
@@ -268,6 +278,8 @@ Run `node --test tests/integration/section-status.test.js` in the same disposabl
 Run `node --test tests/integration/weight-reading.test.js` serially in the same disposable setup to verify ingestion, retries, sequence continuity, review handling, rollback, and baseline protection.
 
 Run `node --test tests/integration/weight-detection.test.js` serially in the same setup to verify baseline and ordering gates, exact noise boundaries, registration compatibility, and unchanged application rows after classification.
+
+Run `node --test tests/unit/weight-matching.test.js` for direct search tests and exhaustive reference comparisons. Run `node --test tests/integration/weight-matching.test.js` serially in the disposable PostgreSQL setup for actual copy and loan eligibility, cross-section candidates, and unchanged records.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
