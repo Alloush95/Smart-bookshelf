@@ -28,6 +28,34 @@ const copyFields = {
   },
 };
 const copyWithBook = { ...copyFields, book: { select: bookFields } };
+const bookcaseHierarchy = {
+  bookcaseId: true,
+  name: true,
+  shelves: {
+    orderBy: { shelfNumber: 'asc' },
+    select: {
+      shelfId: true,
+      shelfNumber: true,
+      sections: {
+        orderBy: { position: 'asc' },
+        select: {
+          sectionId: true,
+          position: true,
+          side: true,
+          currentWeightGrams: true,
+          weightMeasuredAt: true,
+          copies: {
+            where: { status: activeCopyStatus },
+            orderBy: { copyId: 'asc' },
+            select: { copyId: true, bookId: true, status: true, book: { select: { title: true } } },
+          },
+        },
+      },
+    },
+  },
+};
+
+export const bookcasesCursorScope = '\0bookcases';
 
 export function isInventoryId(value) {
   return value.length === 36 && idPattern.test(value);
@@ -58,6 +86,10 @@ export function copiesCursorScope({ bookId, sectionId, status }) {
   return `\0copies:${JSON.stringify([bookId, sectionId, status])}`;
 }
 
+function weightInGrams(weight) {
+  return weight === null ? null : Number(weight);
+}
+
 function serializeCopy({ section, registeredWeight, ...copy }) {
   return {
     ...copy,
@@ -68,7 +100,7 @@ function serializeCopy({ section, registeredWeight, ...copy }) {
       bookcaseName: section.shelf.bookcase.name,
       shelfNumber: section.shelf.shelfNumber,
       side: section.side,
-      currentWeightGrams: section.currentWeightGrams === null ? null : Number(section.currentWeightGrams),
+      currentWeightGrams: weightInGrams(section.currentWeightGrams),
       weightMeasuredAt: section.weightMeasuredAt,
     },
   };
@@ -170,4 +202,42 @@ export async function findCopy(copyId) {
     select: copyWithBook,
   });
   return copy === null ? null : serializeCopy(copy);
+}
+
+function serializeBookcase({ shelves, ...bookcase }) {
+  return {
+    ...bookcase,
+    shelves: shelves.map(({ sections, ...shelf }) => ({
+      ...shelf,
+      sections: sections.map(({ copies, currentWeightGrams, ...section }) => ({
+        ...section,
+        currentWeightGrams: weightInGrams(currentWeightGrams),
+        copies: copies.map(({ book, ...copy }) => ({ ...copy, title: book.title })),
+      })),
+    })),
+  };
+}
+
+export async function listBookcases({ limit, afterBookcaseId }) {
+  const { prisma } = await import('../config/database.js');
+  const bookcases = await prisma.bookcase.findMany({
+    where: afterBookcaseId ? { bookcaseId: { gt: afterBookcaseId } } : undefined,
+    orderBy: { bookcaseId: 'asc' },
+    take: limit + 1,
+    select: bookcaseHierarchy,
+  });
+  const page = bookcases.slice(0, limit);
+  return {
+    items: page.map(serializeBookcase),
+    nextCursor: bookcases.length > limit ? encodeCursor(page.at(-1).bookcaseId, bookcasesCursorScope) : null,
+  };
+}
+
+export async function findBookcase(bookcaseId) {
+  const { prisma } = await import('../config/database.js');
+  const bookcase = await prisma.bookcase.findUnique({
+    where: { bookcaseId },
+    select: bookcaseHierarchy,
+  });
+  return bookcase === null ? null : serializeBookcase(bookcase);
 }

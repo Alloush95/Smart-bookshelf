@@ -2,7 +2,7 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The Express application serves `GET /api/health` and public reads for the book catalog, book details, a book's copies, and standalone copy listing and details. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
+The Express application serves `GET /api/health` and public inventory reads for books, copies, and bookcase hierarchies. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
 
 ## Public book catalog
 
@@ -23,6 +23,14 @@ The nested copies collection provisionally uses `items` and `nextCursor`, sorts 
 `GET /api/v1/copies` accepts optional `bookId`, `sectionId`, and `status` filters. A copy must match every supplied filter. Results use the public copy-list shape and sort by ascending `copyId`. The `limit` defaults to 20 and supports 1 through 100. Pass each opaque cursor with the same filters. You can change the page size between requests. The last page has a null cursor.
 
 `GET /api/v1/copies/{copyId}` returns one object in the same shape as a list item. The provisional public policy hides archived copies, so `status=archived` returns an empty list and an archived copy ID returns the same `404 COPY_NOT_FOUND` as a missing ID. Malformed query values and copy IDs return `400 VALIDATION_ERROR`. Use the section as the recorded assignment and the copy status as its inventory status. Section measurements describe the whole section and stay null when unknown.
+
+### Bookcase reads
+
+`GET /api/v1/bookcases` returns the section 9 hierarchy inside `items` and `nextCursor`. Use `limit` from 1 through 100 (default 20) and a bookcase-list cursor to advance. Bookcases sort by `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and copy summaries by `copyId`, all ascending.
+
+`GET /api/v1/bookcases/{bookcaseId}` returns one hierarchy in the same shape. An existing bookcase with no shelves has `shelves: []`. An invalid UUID returns `400 VALIDATION_ERROR`, and a missing bookcase returns `404 BOOKCASE_NOT_FOUND`. The detail shape and list pagination are provisional pending frontend agreement.
+
+Both reads return recorded relationships, including empty collections and any incomplete shelf. Archived copies stay hidden. Section weights describe the section as a whole, with unknown weight and time represented by null. Copy summaries show recorded assignments and inventory statuses.
 
 ## Model responsibilities
 

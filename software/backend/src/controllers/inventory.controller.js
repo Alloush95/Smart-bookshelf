@@ -1,12 +1,12 @@
 import { sendError } from '../middleware/error-handler.js';
 import {
-  bookCopiesCursorScope, copiesCursorScope, decodeCursor, findBook, findCopy,
-  isInventoryId, listBookCopies, listBooks, listCopies,
+  bookcasesCursorScope, bookCopiesCursorScope, copiesCursorScope, decodeCursor, findBook,
+  findBookcase, findCopy, isInventoryId, listBookcases, listBookCopies, listBooks, listCopies,
 } from '../services/inventory.service.js';
 
 const catalogParameters = new Set(['q', 'limit', 'cursor']);
-const copyParameters = new Set(['limit', 'cursor']);
-const copyListParameters = new Set([...copyParameters, 'bookId', 'sectionId', 'status']);
+const paginationParameters = new Set(['limit', 'cursor']);
+const copyListParameters = new Set([...paginationParameters, 'bookId', 'sectionId', 'status']);
 const copyStatuses = new Set(['available', 'borrowed', 'awaiting_borrower_name', 'archived']);
 
 function invalidParameter(response, field, issue, message = 'Invalid inventory parameter.') {
@@ -63,7 +63,7 @@ export async function getBookCopies(request, response) {
   if (!isInventoryId(bookId)) return invalidParameter(response, 'bookId', 'must be a UUID');
 
   const query = request.query;
-  const issue = queryIssue(query, copyParameters);
+  const issue = queryIssue(query, paginationParameters);
   if (issue) return invalidParameter(response, ...issue);
 
   const afterCopyId = query.cursor === undefined ? undefined : decodeCursor(query.cursor, bookCopiesCursorScope(bookId));
@@ -108,4 +108,27 @@ export async function getCopy(request, response) {
   const copy = await findCopy(copyId);
   if (copy === null) return sendError(response, 404, 'COPY_NOT_FOUND', 'Copy not found.');
   return response.status(200).json(copy);
+}
+
+export async function getBookcases(request, response) {
+  const query = request.query;
+  const issue = queryIssue(query, paginationParameters);
+  if (issue) return invalidParameter(response, ...issue);
+
+  const afterBookcaseId = query.cursor === undefined ? undefined : decodeCursor(query.cursor, bookcasesCursorScope);
+  if (afterBookcaseId === null) {
+    return invalidParameter(response, 'cursor', 'must be a valid bookcase-list cursor');
+  }
+
+  const result = await listBookcases({ limit: Number(query.limit ?? 20), afterBookcaseId });
+  return response.status(200).json(result);
+}
+
+export async function getBookcase(request, response) {
+  const { bookcaseId } = request.params;
+  if (!isInventoryId(bookcaseId)) return invalidParameter(response, 'bookcaseId', 'must be a UUID');
+
+  const bookcase = await findBookcase(bookcaseId);
+  if (bookcase === null) return sendError(response, 404, 'BOOKCASE_NOT_FOUND', 'Bookcase not found.');
+  return response.status(200).json(bookcase);
 }

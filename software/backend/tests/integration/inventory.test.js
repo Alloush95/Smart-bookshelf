@@ -25,8 +25,35 @@ const bookPath = (bookId) => `${catalogPath}/${bookId}`;
 const copiesPath = (bookId) => `${bookPath(bookId)}/copies`;
 const copyListPath = '/api/v1/copies';
 const copyPath = (copyId) => `${copyListPath}/${copyId}`;
-const inventoryPaths = [catalogPath, bookPath(id(1)), copiesPath(id(1)), copyListPath, copyPath(id(301))];
+const bookcaseListPath = '/api/v1/bookcases';
+const bookcasePath = (bookcaseId) => `${bookcaseListPath}/${bookcaseId}`;
+const inventoryPaths = [
+  catalogPath, bookPath(id(1)), copiesPath(id(1)), copyListPath, copyPath(id(301)),
+  bookcaseListPath, bookcasePath(id(201)),
+];
 const measuredAt = '2026-01-02T03:04:05.000Z';
+const emptyBookcases = Array.from({ length: 21 }, (_, i) => ({
+  bookcaseId: id(401 + i), name: 'Empty test case',
+}));
+const bookcases = [
+  { bookcaseId: id(201), name: 'Catalog test case', location: 'Internal fixture location' },
+  { bookcaseId: id(211), name: 'Second test case' },
+  ...emptyBookcases,
+];
+const shelves = [
+  { shelfId: id(205), bookcaseId: id(201), shelfNumber: 2 },
+  { shelfId: id(202), bookcaseId: id(201), shelfNumber: 1 },
+  { shelfId: id(212), bookcaseId: id(211), shelfNumber: 1 },
+];
+const sections = [
+  { sectionId: id(204), shelfId: id(202), position: 2, side: 'right' },
+  { sectionId: id(203), shelfId: id(202), position: 1, side: 'left',
+    currentWeightGrams: 812.25, weightMeasuredAt: new Date(measuredAt) },
+  { sectionId: id(206), shelfId: id(205), position: 1, side: 'left',
+    currentWeightGrams: 0, weightMeasuredAt: new Date(measuredAt) },
+  { sectionId: id(207), shelfId: id(205), position: 2, side: 'right' },
+  { sectionId: id(213), shelfId: id(212), position: 2, side: 'right' },
+];
 let server;
 let origin;
 let fixturesCreated = false;
@@ -37,13 +64,9 @@ async function closeServer(listener) {
 
 before(async () => {
   await prisma.$transaction(async (tx) => {
-    await tx.bookcase.create({ data: { bookcaseId: id(201), name: 'Catalog test case' } });
-    await tx.shelf.create({ data: { shelfId: id(202), bookcaseId: id(201), shelfNumber: 1 } });
-    await tx.section.createMany({ data: [
-      { sectionId: id(203), shelfId: id(202), position: 1, side: 'left',
-        currentWeightGrams: 812.25, weightMeasuredAt: new Date(measuredAt) },
-      { sectionId: id(204), shelfId: id(202), position: 2, side: 'right' },
-    ] });
+    await tx.bookcase.createMany({ data: bookcases });
+    await tx.shelf.createMany({ data: shelves });
+    await tx.section.createMany({ data: sections });
     await tx.book.createMany({ data: books });
     await tx.bookCopy.createMany({ data: [
       { copyId: id(303), bookId: id(1), sectionId: id(203), status: 'awaiting_borrower_name', registeredWeight: 335.75 },
@@ -67,9 +90,9 @@ after(async () => {
       await prisma.$transaction([
         prisma.bookCopy.deleteMany({ where: { copyId: { in: [301, 302, 303, 304, 305, 306].map(id) } } }),
         prisma.book.deleteMany({ where: { bookId: { in: books.map(({ bookId }) => bookId) } } }),
-        prisma.section.deleteMany({ where: { sectionId: { in: [id(203), id(204)] } } }),
-        prisma.shelf.delete({ where: { shelfId: id(202) } }),
-        prisma.bookcase.delete({ where: { bookcaseId: id(201) } }),
+        prisma.section.deleteMany({ where: { sectionId: { in: sections.map(({ sectionId }) => sectionId) } } }),
+        prisma.shelf.deleteMany({ where: { shelfId: { in: shelves.map(({ shelfId }) => shelfId) } } }),
+        prisma.bookcase.deleteMany({ where: { bookcaseId: { in: bookcases.map(({ bookcaseId }) => bookcaseId) } } }),
       ]);
     }
   } finally {
@@ -411,10 +434,100 @@ test('copy reads return safe validation errors for malformed IDs, status, and pa
   assertError(await read(copyPath('%E0%A4%A')), 400, 'VALIDATION_ERROR');
 });
 
-test('health still responds and later copy routes remain absent', async () => {
+test('public bookcase list returns the ordered recorded hierarchy and active copy summaries', async () => {
+  const { status, body } = await read(bookcaseListPath + '?limit=100');
+  assert.equal(status, 200);
+  assert.equal(body.items.length, 23);
+  assert.equal(body.nextCursor, null);
+  assert.deepEqual(body.items[0], {
+    bookcaseId: id(201),
+    name: 'Catalog test case',
+    shelves: [
+      {
+        shelfId: id(202),
+        shelfNumber: 1,
+        sections: [
+          {
+            sectionId: id(203), position: 1, side: 'left', currentWeightGrams: 812.25,
+            weightMeasuredAt: measuredAt,
+            copies: [
+              { copyId: id(301), bookId: id(1), title: 'Orbital Atlas', status: 'available' },
+              { copyId: id(303), bookId: id(1), title: 'Orbital Atlas', status: 'awaiting_borrower_name' },
+            ],
+          },
+          {
+            sectionId: id(204), position: 2, side: 'right', currentWeightGrams: null, weightMeasuredAt: null,
+            copies: [
+              { copyId: id(302), bookId: id(1), title: 'Orbital Atlas', status: 'borrowed' },
+              { copyId: id(306), bookId: id(4), title: 'Catalog fixture', status: 'available' },
+            ],
+          },
+        ],
+      },
+      {
+        shelfId: id(205), shelfNumber: 2,
+        sections: [
+          { sectionId: id(206), position: 1, side: 'left', currentWeightGrams: 0, weightMeasuredAt: measuredAt, copies: [] },
+          { sectionId: id(207), position: 2, side: 'right', currentWeightGrams: null, weightMeasuredAt: null, copies: [] },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(body.items[1], {
+    bookcaseId: id(211), name: 'Second test case',
+    shelves: [{
+      shelfId: id(212), shelfNumber: 1,
+      sections: [{ sectionId: id(213), position: 2, side: 'right', currentWeightGrams: null, weightMeasuredAt: null, copies: [] }],
+    }],
+  });
+});
+
+test('bookcase detail matches the list item and preserves empty shelves', async () => {
+  const list = await read(bookcaseListPath);
+  for (const bookcase of list.body.items.slice(0, 3)) {
+    assert.deepEqual(await read(bookcasePath(bookcase.bookcaseId)), { status: 200, body: bookcase });
+  }
+  assert.deepEqual(await read(bookcasePath(id(401))), {
+    status: 200, body: { bookcaseId: id(401), name: 'Empty test case', shelves: [] },
+  });
+});
+
+test('bookcase pages use the default limit and resource-specific cursors without gaps', async () => {
+  const first = await read(bookcaseListPath);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.items.length, 20);
+  const cursor = first.body.nextCursor;
+  assert.equal(typeof cursor, 'string');
+  const next = await read(bookcaseListPath + '?cursor=' + cursor);
+  assert.equal(next.status, 200);
+  assert.equal(next.body.items.length, 3);
+  assert.equal(next.body.nextCursor, null);
+  assert.deepEqual(
+    [...first.body.items, ...next.body.items].map(({ bookcaseId }) => bookcaseId),
+    bookcases.map(({ bookcaseId }) => bookcaseId),
+  );
+  assertError(await read(copyListPath + '?cursor=' + cursor), 400, 'VALIDATION_ERROR');
+  const copies = await read(copyListPath + '?limit=1');
+  assertError(await read(bookcaseListPath + '?cursor=' + copies.body.nextCursor), 400, 'VALIDATION_ERROR');
+});
+
+test('bookcase reads use shared validation and missing-resource errors', async () => {
+  for (const query of ['limit=0', 'limit=101', 'limit=1&limit=2', 'cursor=invalid%21', 'cursor=x&cursor=y']) {
+    assertError(await read(bookcaseListPath + '?' + query), 400, 'VALIDATION_ERROR');
+  }
+  const invalid = assertError(await read(bookcasePath('not-a-uuid')), 400, 'VALIDATION_ERROR');
+  assert.deepEqual(invalid.details, [{ field: 'bookcaseId', issue: 'must be a UUID' }]);
+  assertError(await read(bookcasePath('%E0%A4%A')), 400, 'VALIDATION_ERROR');
+  const missing = assertError(await read(bookcasePath(id(999))), 404, 'BOOKCASE_NOT_FOUND');
+  assert.deepEqual(Object.keys(missing), ['code', 'message', 'requestId']);
+});
+
+test('health still responds and later inventory routes remain absent', async () => {
   assert.deepEqual(await read('/api/health'), {
     status: 200, body: { status: 'ok', message: 'Backend is running' },
   });
   assert.equal((await fetch(origin + copyPath(id(301)) + '/location')).status, 404);
   assert.equal((await fetch(origin + copyPath(id(301)) + '/locate', { method: 'POST' })).status, 404);
+  assert.equal((await fetch(origin + '/api/v1/sections/' + id(203))).status, 404);
+  assert.equal((await fetch(origin + '/api/v1/sections/' + id(203) + '/copies')).status, 404);
 });

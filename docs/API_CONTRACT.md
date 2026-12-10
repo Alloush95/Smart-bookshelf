@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The five public book and copy reads in section 2 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
+**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public book and copy reads in section 2 and the two public bookcase reads in section 3 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
 
 ## 1. API overview and base URL
 
@@ -83,6 +83,8 @@ The standalone public list applies supplied `bookId`, `sectionId`, and `status` 
 | `PATCH /sections/{sectionId}` | Admin | Make an audited section/device-assignment correction. |
 
 The backend rejects shelf changes that would leave other than exactly two sections. A section cannot have a second weight sensor or overhead LED. A missing or stale weight reading is not proof that a section is empty.
+
+The public bookcase list uses the hierarchy in section 9 with `items` and `nextCursor`. It provisionally accepts `limit` (default 20, maximum 100) and a cursor issued for the bookcase list. Bookcases sort by ascending `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and non-archived copy summaries by `copyId`. Bookcase detail provisionally returns a single item in the same shape. An existing empty bookcase returns `200` with `shelves: []`. Malformed identifiers return `400 VALIDATION_ERROR`, and a well-formed UUID with no bookcase returns `404 BOOKCASE_NOT_FOUND`. Confirm the list pagination and detail shape with the frontend team.
 
 ## 4. Book-copy location and LED control API
 
@@ -366,7 +368,7 @@ data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","removedAt":"2026-12-
 }
 ```
 
-The bookcase response has both distinct section sides for each shelf and includes the latest measured section weight and copy IDs to let the frontend render a useful inventory view without additional searches.
+The example shows the two designed section sides. The read returns the sections and assigned copies recorded in the database, along with the latest measured section weight and timestamp when available. Unknown measurements stay null.
 
 ### Register a physical copy by measured weight (admin)
 
