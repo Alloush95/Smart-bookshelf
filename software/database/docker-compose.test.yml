@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: smart_bookshelf
+      POSTGRES_USER: bookshelf_test
+      POSTGRES_PASSWORD: ${SMART_BOOKSHELF_TEST_PASSWORD:?Set a disposable test password}
+    command: ["postgres", "-c", "smart_bookshelf.disposable_seed_test=on"]
+    ports:
+      - "127.0.0.1::5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bookshelf_test", "-d", "smart_bookshelf"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  seed-tests:
+    image: node:24-slim
+    network_mode: "service:postgres"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    working_dir: /backend
+    volumes:
+      - ../backend/package.json:/backend/package.json:ro
+      - ../backend/prisma:/backend/prisma:ro
+      - ../backend/src:/backend/src:ro
+      - ../backend/tests:/backend/tests:ro
+      - ../backend/node_modules:/backend/node_modules:ro
+    environment:
+      SMART_BOOKSHELF_DB_TEST: "1"
+      SMART_BOOKSHELF_TEST_PASSWORD: ${SMART_BOOKSHELF_TEST_PASSWORD:?Set a disposable test password}
+    command: ["node", "--test", "tests/integration/seed.test.js"]

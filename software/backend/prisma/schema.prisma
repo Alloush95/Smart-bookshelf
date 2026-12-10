@@ -1,0 +1,406 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SectionSide {
+  left
+  right
+
+  @@map("section_side")
+}
+
+enum BookCopyStatus {
+  available
+  awaiting_borrower_name
+  borrowed
+  archived
+
+  @@map("book_copy_status")
+}
+
+enum DeviceType {
+  weight_sensor
+  led
+
+  @@map("device_type")
+}
+
+enum DeviceStatus {
+  online
+  offline
+  error
+
+  @@map("device_status")
+}
+
+enum DeviceCommandType {
+  set_led
+
+  @@map("device_command_type")
+}
+
+enum DeviceCommandStatus {
+  queued
+  accepted
+  completed
+  failed
+  expired
+
+  @@map("device_command_status")
+}
+
+enum WeightReadingProcessingStatus {
+  queued
+  processed
+  ignored
+  review_required
+
+  @@map("weight_reading_processing_status")
+}
+
+enum WeightEventDirection {
+  removal
+  return
+
+  @@map("weight_event_direction")
+}
+
+enum WeightEventResolutionStatus {
+  awaiting_candidate_selection
+  unmatched
+  awaiting_admin_resolution
+  resolved
+  dismissed
+
+  @@map("weight_event_resolution_status")
+}
+
+/// `returned` and `cancelled` are proposed lifecycle names completing the existing API contract.
+enum BorrowingLifecycleStatus {
+  awaiting_borrower_name
+  borrowed
+  returned
+  returned_unconfirmed
+  cancelled
+
+  @@map("borrowing_lifecycle_status")
+}
+
+enum RegistrationState {
+  awaiting_baseline
+  awaiting_book
+  awaiting_stable_reading
+  completed
+  failed
+
+  @@map("registration_state")
+}
+
+model Book {
+  bookId               String                @id @default(uuid()) @map("book_id") @db.Uuid
+  title                String
+  author               String
+  isbn                 String?
+  copies               BookCopy[]
+  registrationSessions RegistrationSession[]
+
+  @@map("books")
+}
+
+model Admin {
+  adminId              String                @id @default(uuid()) @map("admin_id") @db.Uuid
+  /// Normalize consistently before account creation and authentication.
+  email                String                @unique(map: "admins_email_key")
+  passwordHash         String                @map("password_hash")
+  isActive             Boolean               @default(true) @map("is_active")
+  archivedCopies       BookCopy[]            @relation("BookCopyArchivedByAdmin")
+  cancelledBorrowings  Borrowing[]           @relation("BorrowingCancelledByAdmin")
+  registrationSessions RegistrationSession[]
+  auditLogs            AuditLog[]
+
+  @@map("admins")
+}
+
+model Bookcase {
+  bookcaseId String  @id @default(uuid()) @map("bookcase_id") @db.Uuid
+  name       String
+  location   String?
+  shelves    Shelf[]
+
+  @@map("bookcases")
+}
+
+model Shelf {
+  shelfId     String    @id @default(uuid()) @map("shelf_id") @db.Uuid
+  bookcaseId  String    @map("bookcase_id") @db.Uuid
+  shelfNumber Int       @map("shelf_number")
+  bookcase    Bookcase  @relation(fields: [bookcaseId], references: [bookcaseId], onDelete: Restrict)
+  sections    Section[]
+
+  @@unique([bookcaseId, shelfNumber], map: "shelves_bookcase_id_shelf_number_key")
+  @@map("shelves")
+}
+
+model Section {
+  sectionId              String                @id @default(uuid()) @map("section_id") @db.Uuid
+  shelfId                String                @map("shelf_id") @db.Uuid
+  /// Position 1 is left (A); position 2 is right (B).
+  position               Int
+  side                   SectionSide
+  /// Latest accepted stable sensor measurement; not the reconciled matching baseline.
+  currentWeightGrams     Decimal?              @map("current_weight_g")
+  /// Timestamp of the latest accepted stable sensor measurement.
+  weightMeasuredAt       DateTime?             @map("last_read_at") @db.Timestamptz(3)
+  /// Reconciled reference for subsequent matching; a verified baseline does not prove book identity.
+  baselineWeightGrams    Decimal?              @map("baseline_weight_g")
+  /// Time the reconciled baseline was accepted.
+  baselineVerifiedAt     DateTime?             @map("baseline_verified_at") @db.Timestamptz(3)
+  baselineReadingId      String?               @unique(map: "sections_baseline_reading_id_key") @map("baseline_reading_id") @db.Uuid
+  /// New sections and sections with failed/abandoned registrations, invalid baselines, or inconsistent
+  /// inventory remain blocked from normal matching until initialized or reconciled. Active registrations
+  /// and unresolved weight events are checked separately; preserving this flag keeps the prior baseline.
+  requiresReconciliation Boolean               @default(true) @map("requires_reconciliation")
+  shelf                  Shelf                 @relation(fields: [shelfId], references: [shelfId], onDelete: Restrict)
+  copies                 BookCopy[]
+  devices                Device[]
+  weightReadings         WeightReading[]
+  weightEvents           WeightEvent[]
+  registrationSessions   RegistrationSession[]
+  deviceCommands         DeviceCommand[]
+  /// Baseline advancement requires initialization/reconciliation, not merely a new reading.
+  baselineReading        WeightReading?        @relation("SectionBaselineReading", fields: [baselineReadingId], references: [readingId], onDelete: Restrict)
+
+  @@unique([shelfId, position], map: "sections_shelf_id_position_key")
+  @@unique([shelfId, side], map: "sections_shelf_id_side_key")
+  @@map("sections")
+}
+
+model BookCopy {
+  copyId              String               @id @default(uuid()) @map("copy_id") @db.Uuid
+  bookId              String               @map("book_id") @db.Uuid
+  sectionId           String               @map("section_id") @db.Uuid
+  registeredWeight    Decimal              @map("weight_g")
+  status              BookCopyStatus       @default(available)
+  archivedAt          DateTime?            @map("archived_at") @db.Timestamptz(3)
+  archivedByAdminId   String?              @map("archived_by_admin_id") @db.Uuid
+  archiveReason       String?              @map("archive_reason")
+  book                Book                 @relation(fields: [bookId], references: [bookId], onDelete: Restrict)
+  section             Section              @relation(fields: [sectionId], references: [sectionId], onDelete: Restrict)
+  weightEventCopies   WeightEventCopy[]
+  borrowings          Borrowing[]
+  archivedByAdmin     Admin?               @relation("BookCopyArchivedByAdmin", fields: [archivedByAdminId], references: [adminId], onDelete: Restrict)
+  registrationSession RegistrationSession?
+
+  @@index([bookId], map: "book_copies_book_id_idx")
+  @@index([sectionId], map: "book_copies_section_id_idx")
+  @@index([sectionId, status], map: "book_copies_section_id_status_idx")
+  @@index([status], map: "book_copies_status_idx")
+  @@index([archivedByAdminId], map: "book_copies_archived_by_admin_id_idx")
+  @@map("book_copies")
+}
+
+/// Proposed identity mapping requires hardware-team confirmation: deviceId identifies a
+/// backend logical device, sensorId identifies a reading source, and hardwareAddress
+/// carries a hardware identifier. Their mapping to physical Arduino boards is unresolved.
+model Device {
+  deviceId        String          @id @default(uuid()) @map("device_id") @db.Uuid
+  sectionId       String          @map("section_id") @db.Uuid
+  type            DeviceType
+  hardwareAddress String          @map("hardware_address")
+  sensorId        String?         @map("sensor_id")
+  status          DeviceStatus    @default(offline)
+  lastSeenAt      DateTime?       @map("last_seen_at") @db.Timestamptz(3)
+  retiredAt       DateTime?       @map("retired_at") @db.Timestamptz(3)
+  section         Section         @relation(fields: [sectionId], references: [sectionId], onDelete: Restrict)
+  weightReadings  WeightReading[]
+  commands        DeviceCommand[]
+
+  @@index([sectionId], map: "devices_section_id_idx")
+  @@index([type], map: "devices_type_idx")
+  @@index([status], map: "devices_status_idx")
+  @@index([hardwareAddress], map: "devices_hardware_address_idx")
+  @@index([sensorId], map: "devices_sensor_id_idx")
+  @@map("devices")
+}
+
+/// sensorId is required on a reading as shown in the API payload; how it relates to
+/// the optional Device.sensorId remains subject to hardware-team confirmation.
+model WeightReading {
+  readingId           String                        @id @default(uuid()) @map("reading_id") @db.Uuid
+  deviceId            String                        @map("device_id") @db.Uuid
+  sectionId           String                        @map("section_id") @db.Uuid
+  /// Stores the incoming hardware payload's readingId, not this row's UUID.
+  deviceMessageId     String                        @map("device_message_id")
+  sensorId            String                        @map("sensor_id")
+  weightGrams         Decimal                       @map("weight_g")
+  stable              Boolean
+  sequence            BigInt
+  measuredAt          DateTime                      @map("measured_at") @db.Timestamptz(3)
+  receivedAt          DateTime                      @default(now()) @map("received_at") @db.Timestamptz(3)
+  processingStatus    WeightReadingProcessingStatus @default(queued) @map("processing_status")
+  device              Device                        @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
+  section             Section                       @relation(fields: [sectionId], references: [sectionId], onDelete: Restrict)
+  weightEvent         WeightEvent?
+  registrationsBefore RegistrationSession[]         @relation("RegistrationBeforeReading")
+  registrationsAfter  RegistrationSession[]         @relation("RegistrationAfterReading")
+  verifiedBaselineFor Section?                      @relation("SectionBaselineReading")
+
+  @@unique([deviceId, deviceMessageId], map: "weight_readings_device_id_device_message_id_key")
+  @@index([processingStatus, receivedAt], map: "weight_readings_processing_status_received_at_idx")
+  @@index([sectionId, processingStatus, sequence], map: "weight_readings_section_status_sequence_idx")
+  @@index([deviceId, sequence], map: "weight_readings_device_sequence_idx")
+  @@map("weight_readings")
+}
+
+/// Event resolution must later update this event, inventory, and related borrowings
+/// transactionally; ambiguous and unmatched events must not change active inventory.
+model WeightEvent {
+  weightEventId         String                      @id @default(uuid()) @map("weight_event_id") @db.Uuid
+  readingId             String                      @unique(map: "weight_events_reading_id_key") @map("reading_id") @db.Uuid
+  sectionId             String                      @map("section_id") @db.Uuid
+  previousWeightGrams   Decimal                     @map("previous_weight_g")
+  currentWeightGrams    Decimal                     @map("current_weight_g")
+  deltaWeightGrams      Decimal                     @map("delta_weight_g")
+  direction             WeightEventDirection
+  resolutionStatus      WeightEventResolutionStatus @map("resolution_status")
+  candidateCombinations Json?                       @map("candidate_combinations")
+  detectedAt            DateTime                    @map("detected_at") @db.Timestamptz(3)
+  resolvedAt            DateTime?                   @map("resolved_at") @db.Timestamptz(3)
+  reading               WeightReading               @relation(fields: [readingId], references: [readingId], onDelete: Restrict)
+  section               Section                     @relation(fields: [sectionId], references: [sectionId], onDelete: Restrict)
+  copies                WeightEventCopy[]
+  removalBorrowings     Borrowing[]                 @relation("BorrowingRemovalEvent")
+  returnBorrowings      Borrowing[]                 @relation("BorrowingReturnEvent")
+
+  @@index([resolutionStatus, detectedAt], map: "weight_events_resolution_status_detected_at_idx")
+  @@index([detectedAt], map: "weight_events_detected_at_idx")
+  @@index([sectionId, detectedAt], map: "weight_events_section_detected_at_idx")
+  @@map("weight_events")
+}
+
+model WeightEventCopy {
+  weightEventId String      @map("weight_event_id") @db.Uuid
+  copyId        String      @map("copy_id") @db.Uuid
+  weightEvent   WeightEvent @relation(fields: [weightEventId], references: [weightEventId], onDelete: Restrict)
+  copy          BookCopy    @relation(fields: [copyId], references: [copyId], onDelete: Restrict)
+
+  @@id([weightEventId, copyId], map: "weight_event_copies_pkey")
+  @@index([copyId], map: "weight_event_copies_copy_id_idx")
+  @@map("weight_event_copies")
+}
+
+model Borrowing {
+  borrowingId        String                   @id @default(uuid()) @map("borrowing_id") @db.Uuid
+  copyId             String                   @map("copy_id") @db.Uuid
+  borrowerName       String?                  @map("borrower_name")
+  removedAt          DateTime                 @map("removed_at") @db.Timestamptz(3)
+  confirmedAt        DateTime?                @map("confirmed_at") @db.Timestamptz(3)
+  returnedAt         DateTime?                @map("returned_at") @db.Timestamptz(3)
+  removalEventId     String                   @map("removal_event_id") @db.Uuid
+  returnEventId      String?                  @map("return_event_id") @db.Uuid
+  lifecycleStatus    BorrowingLifecycleStatus @default(awaiting_borrower_name) @map("lifecycle_status")
+  cancelledAt        DateTime?                @map("cancelled_at") @db.Timestamptz(3)
+  cancelledByAdminId String?                  @map("cancelled_by_admin_id") @db.Uuid
+  cancellationReason String?                  @map("cancellation_reason")
+  copy               BookCopy                 @relation(fields: [copyId], references: [copyId], onDelete: Restrict)
+  removalEvent       WeightEvent              @relation("BorrowingRemovalEvent", fields: [removalEventId], references: [weightEventId], onDelete: Restrict)
+  returnEvent        WeightEvent?             @relation("BorrowingReturnEvent", fields: [returnEventId], references: [weightEventId], onDelete: Restrict)
+  cancelledByAdmin   Admin?                   @relation("BorrowingCancelledByAdmin", fields: [cancelledByAdminId], references: [adminId], onDelete: Restrict)
+
+  @@unique([removalEventId, copyId], map: "borrowings_removal_event_id_copy_id_key")
+  @@unique([returnEventId, copyId], map: "borrowings_return_event_id_copy_id_key")
+  @@index([copyId], map: "borrowings_copy_id_idx")
+  @@index([lifecycleStatus], map: "borrowings_lifecycle_status_idx")
+  @@index([removedAt], map: "borrowings_removed_at_idx")
+  @@index([cancelledByAdminId], map: "borrowings_cancelled_by_admin_id_idx")
+  @@map("borrowings")
+}
+
+model RegistrationSession {
+  registrationId        String            @id @default(uuid()) @map("registration_id") @db.Uuid
+  adminId               String            @map("admin_id") @db.Uuid
+  sectionId             String            @map("section_id") @db.Uuid
+  bookId                String            @map("book_id") @db.Uuid
+  copyId                String?           @unique(map: "registration_sessions_copy_id_key") @map("copy_id") @db.Uuid
+  beforeReadingId       String?           @map("before_reading_id") @db.Uuid
+  afterReadingId        String?           @map("after_reading_id") @db.Uuid
+  beforeWeightGrams     Decimal?          @map("before_weight_g")
+  afterWeightGrams      Decimal?          @map("after_weight_g")
+  state                 RegistrationState @default(awaiting_baseline)
+  createdAt             DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// Server-side time when completion was requested; not proof that the next reading is fresh.
+  completionRequestedAt DateTime?         @map("completion_requested_at") @db.Timestamptz(3)
+  completedAt           DateTime?         @map("completed_at") @db.Timestamptz(3)
+  failedAt              DateTime?         @map("failed_at") @db.Timestamptz(3)
+  failureReason         String?           @map("failure_reason")
+  admin                 Admin             @relation(fields: [adminId], references: [adminId], onDelete: Restrict)
+  section               Section           @relation(fields: [sectionId], references: [sectionId], onDelete: Restrict)
+  book                  Book              @relation(fields: [bookId], references: [bookId], onDelete: Restrict)
+  copy                  BookCopy?         @relation(fields: [copyId], references: [copyId], onDelete: Restrict)
+  beforeReading         WeightReading?    @relation("RegistrationBeforeReading", fields: [beforeReadingId], references: [readingId], onDelete: Restrict)
+  afterReading          WeightReading?    @relation("RegistrationAfterReading", fields: [afterReadingId], references: [readingId], onDelete: Restrict)
+
+  @@index([sectionId, state, createdAt], map: "registration_sessions_section_state_created_at_idx")
+  @@index([adminId, createdAt], map: "registration_sessions_admin_created_at_idx")
+  @@index([bookId], map: "registration_sessions_book_id_idx")
+  @@index([state, createdAt], map: "registration_sessions_state_created_at_idx")
+  @@index([createdAt], map: "registration_sessions_created_at_idx")
+  @@map("registration_sessions")
+}
+
+model DeviceCommand {
+  commandId     String              @id @default(uuid()) @map("command_id") @db.Uuid
+  deviceId      String              @map("device_id") @db.Uuid
+  /// Section assignment captured at issuance; validate against Device.sectionId then.
+  sectionId     String              @map("section_id") @db.Uuid
+  type          DeviceCommandType
+  /// Proposed set_led payload: state is "on" or "off"; supplied durationMs is a positive integer.
+  /// Hardware-team approval is still required for these values, duration requirements, and bounds.
+  payload       Json
+  status        DeviceCommandStatus @default(queued)
+  issuedAt      DateTime            @default(now()) @map("issued_at") @db.Timestamptz(3)
+  expiresAt     DateTime            @map("expires_at") @db.Timestamptz(3)
+  acceptedAt    DateTime?           @map("accepted_at") @db.Timestamptz(3)
+  completedAt   DateTime?           @map("completed_at") @db.Timestamptz(3)
+  failedAt      DateTime?           @map("failed_at") @db.Timestamptz(3)
+  expiredAt     DateTime?           @map("expired_at") @db.Timestamptz(3)
+  failureReason String?             @map("failure_reason")
+  device        Device              @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
+  section       Section             @relation(fields: [sectionId], references: [sectionId], onDelete: Restrict)
+
+  @@index([deviceId, status, issuedAt], map: "device_commands_device_status_issued_at_idx")
+  @@index([sectionId, issuedAt], map: "device_commands_section_issued_at_idx")
+  @@index([status, expiresAt], map: "device_commands_status_expires_at_idx")
+  @@index([issuedAt], map: "device_commands_issued_at_idx")
+  @@map("device_commands")
+}
+
+/// Append-only administrative history. Protect against UPDATE/DELETE with future
+/// database permissions or SQL protections; allowlist snapshots and exclude passwords, hashes,
+/// tokens, device credentials, and unnecessary personal data.
+model AuditLog {
+  auditId      String   @id @default(uuid()) @map("audit_id") @db.Uuid
+  adminId      String   @map("admin_id") @db.Uuid
+  action       String
+  /// Polymorphic target reference; entityId intentionally has no foreign key.
+  entityType   String   @map("entity_type")
+  entityId     String   @map("entity_id") @db.Uuid
+  previousData Json?    @map("previous_data")
+  newData      Json?    @map("new_data")
+  reason       String?
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  admin        Admin    @relation(fields: [adminId], references: [adminId], onDelete: Restrict)
+
+  @@index([adminId, createdAt], map: "audit_logs_admin_created_at_idx")
+  @@index([entityType, entityId, createdAt], map: "audit_logs_entity_history_idx")
+  @@index([action, createdAt], map: "audit_logs_action_created_at_idx")
+  @@index([createdAt], map: "audit_logs_created_at_idx")
+  @@map("audit_logs")
+}
