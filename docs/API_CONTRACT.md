@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. These routes describe the interface for parallel development; they are not implemented endpoints.
+**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public reads `GET /api/v1/books`, `GET /api/v1/books/{bookId}`, and `GET /api/v1/books/{bookId}/copies` are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
 
 ## 1. API overview and base URL
 
@@ -61,6 +61,8 @@ Each bookcase may contain multiple shelves with unique shelf numbers within that
 | `PATCH /copies/{copyId}` | Admin | Make an audited inventory correction, such as changing its assigned section. |
 
 Normal registration uses the weight-based workflow in section 7; it does not accept a manually entered `registeredWeight`. Admin inventory corrections remain protected and should be auditable. Archiving sets `status` to `archived`; it does not erase the copy or its borrowing history. An archived copy cannot be borrowed, located, or used as an active weight match.
+
+The current book detail read returns the four metadata fields from section 1. The nested copies read provisionally follows the public copy-list example in section 9, including the `items` and `nextCursor` envelope and section information. It lists non-archived copies by ascending `copyId` and accepts `limit` (default 20, maximum 100) and a cursor issued for that book's copy list. An existing book with no active copies returns `200` with an empty `items` array and a null cursor. Both reads return `400 VALIDATION_ERROR` for malformed UUIDs and `404 BOOK_NOT_FOUND` for valid UUIDs with no matching book. The nested collection format and pagination need frontend agreement.
 
 ## 3. Bookcases, shelves, and sections API
 

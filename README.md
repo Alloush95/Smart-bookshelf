@@ -2,7 +2,7 @@
 
 Smart Bookshelf is a React application backed by one Node.js/Express service and one PostgreSQL database. The Arduino Nano RP2040 Connect communicates through the backend; hardware does not connect directly to PostgreSQL.
 
-The Prisma schema contains 14 models and 11 enums. The current backend exposes only `GET /api/health`; routes in the [API contract](docs/API_CONTRACT.md) are proposals and are not implemented.
+The Prisma schema contains 14 models and 11 enums. The backend exposes `GET /api/health` and public reads for the book catalog, book details, and a book's copies. These reads use provisional decisions from the [API contract](docs/API_CONTRACT.md).
 
 ## Verified development toolchain
 

@@ -1,0 +1,331 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { after, before, test } from 'node:test';
+import { promisify } from 'node:util';
+import {
+  connectClient, countApplicationRows, testUrlString, verifyTestDatabase,
+} from './test-database.js';
+
+await verifyTestDatabase();
+process.env.DATABASE_URL = testUrlString;
+const { app } = await import('../../src/app.js');
+const { prisma, disconnectDatabase } = await import('../../src/config/database.js');
+const runNode = promisify(execFile);
+const id = (number) => `20000000-0000-4000-8000-${String(number).padStart(12, '0')}`;
+const books = Array.from({ length: 103 }, (_, i) => ({
+  bookId: id(i + 1), title: 'Catalog fixture', author: 'Test Author',
+}));
+Object.assign(books[0], { title: 'Orbital Atlas', author: 'Mira Chen', isbn: '9781234567890' });
+Object.assign(books[1], { title: 'Archived Atlas', author: 'Other Author' });
+Object.assign(books[2], { title: '100%_Guide\\Index' });
+const catalogPath = '/api/v1/books';
+const bookPath = (bookId) => `${catalogPath}/${bookId}`;
+const copiesPath = (bookId) => `${bookPath(bookId)}/copies`;
+const measuredAt = '2026-01-02T03:04:05.000Z';
+let server;
+let origin;
+let fixturesCreated = false;
+
+async function closeServer(listener) {
+  await new Promise((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+}
+
+before(async () => {
+  await prisma.$transaction(async (tx) => {
+    await tx.bookcase.create({ data: { bookcaseId: id(201), name: 'Catalog test case' } });
+    await tx.shelf.create({ data: { shelfId: id(202), bookcaseId: id(201), shelfNumber: 1 } });
+    await tx.section.createMany({ data: [
+      { sectionId: id(203), shelfId: id(202), position: 1, side: 'left',
+        currentWeightGrams: 812.25, weightMeasuredAt: new Date(measuredAt) },
+      { sectionId: id(204), shelfId: id(202), position: 2, side: 'right' },
+    ] });
+    await tx.book.createMany({ data: books });
+    await tx.bookCopy.createMany({ data: [
+      { copyId: id(303), bookId: id(1), sectionId: id(203), status: 'awaiting_borrower_name', registeredWeight: 335.75 },
+      { copyId: id(301), bookId: id(1), sectionId: id(203), status: 'available', registeredWeight: 312.4 },
+      { copyId: id(302), bookId: id(1), sectionId: id(204), status: 'borrowed', registeredWeight: 315 },
+      { copyId: id(304), bookId: id(1), sectionId: id(203), status: 'archived', registeredWeight: 300, archivedAt: new Date('2026-01-01T00:00:00Z') },
+      { copyId: id(305), bookId: id(2), sectionId: id(203), status: 'archived', registeredWeight: 300, archivedAt: new Date('2026-01-01T00:00:00Z') },
+      { copyId: id(306), bookId: id(4), sectionId: id(204), status: 'available', registeredWeight: 300 },
+    ] });
+  });
+  fixturesCreated = true;
+  server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  origin = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  try {
+    if (server?.listening) await closeServer(server);
+    if (fixturesCreated) {
+      await prisma.$transaction([
+        prisma.bookCopy.deleteMany({ where: { copyId: { in: [301, 302, 303, 304, 305, 306].map(id) } } }),
+        prisma.book.deleteMany({ where: { bookId: { in: books.map(({ bookId }) => bookId) } } }),
+        prisma.section.deleteMany({ where: { sectionId: { in: [id(203), id(204)] } } }),
+        prisma.shelf.delete({ where: { shelfId: id(202) } }),
+        prisma.bookcase.delete({ where: { bookcaseId: id(201) } }),
+      ]);
+    }
+  } finally {
+    await disconnectDatabase();
+  }
+  const client = await connectClient(testUrlString);
+  try {
+    assert.ok(Object.values(await countApplicationRows(client)).every((count) => count === 0));
+  } finally {
+    await client.end();
+  }
+});
+
+async function read(path = catalogPath) {
+  const response = await fetch(origin + path);
+  assert.match(response.headers.get('content-type'), /^application\/json\b/);
+  return { status: response.status, body: await response.json() };
+}
+
+function assertError(result, status, code) {
+  assert.equal(result.status, status);
+  assert.deepEqual(Object.keys(result.body), ['error']);
+  const { error } = result.body;
+  assert.equal(error.code, code);
+  assert.equal(typeof error.message, 'string');
+  assert.match(error.requestId, /^[\da-f-]{36}$/);
+  return error;
+}
+
+test('public catalog uses the exact response shape and counts only active copies', async () => {
+  const { status, body } = await read(catalogPath + '?limit=3');
+  assert.equal(status, 200);
+  assert.deepEqual(Object.keys(body), ['items', 'nextCursor']);
+  assert.equal(body.items.length, 3);
+  assert.equal(typeof body.nextCursor, 'string');
+  assert.deepEqual(body.items[0], {
+    ...books[0],
+    availability: { availableCopies: 1, activeCopies: 3 },
+    copies: [
+      { copyId: id(301), sectionId: id(203), status: 'available' },
+      { copyId: id(302), sectionId: id(204), status: 'borrowed' },
+      { copyId: id(303), sectionId: id(203), status: 'awaiting_borrower_name' },
+    ],
+  });
+  for (const index of [1, 2]) {
+    assert.deepEqual(body.items[index], {
+      ...books[index],
+      isbn: null,
+      availability: { availableCopies: 0, activeCopies: 0 },
+      copies: [],
+    });
+  }
+});
+
+test('search trims whitespace and matches title, author, and ISBN by partial text', async () => {
+  for (const q of ['  bItAl  ', 'mIrA cH', '345678']) {
+    const result = await read(`${catalogPath}?q=${encodeURIComponent(q)}`);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.items.map(({ bookId }) => bookId), [id(1)]);
+    assert.equal(result.body.nextCursor, null);
+  }
+});
+
+test('search treats SQL pattern characters literally and returns an empty success for no matches', async () => {
+  for (const q of ['%_', '\\Index']) {
+    const result = await read(`${catalogPath}?q=${encodeURIComponent(q)}`);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.items.map(({ bookId }) => bookId), [id(3)]);
+  }
+  assert.deepEqual(await read(catalogPath + '?q=unmatched-catalog-title'), {
+    status: 200, body: { items: [], nextCursor: null },
+  });
+});
+
+test('catalog defaults to 20 items and accepts the maximum page size of 100', async () => {
+  const first = await read();
+  assert.equal(first.status, 200);
+  assert.equal(first.body.items.length, 20);
+  assert.equal(typeof first.body.nextCursor, 'string');
+  const maximum = await read(catalogPath + '?limit=100');
+  assert.equal(maximum.status, 200);
+  assert.equal(maximum.body.items.length, 100);
+  assert.equal(typeof maximum.body.nextCursor, 'string');
+});
+
+test('cursors traverse pages in a stable order with no duplicates or skipped books', async () => {
+  const ids = [];
+  let cursor = null;
+  for (const expectedSize of [40, 40, 23]) {
+    const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
+    const { status, body } = await read(catalogPath + '?limit=40' + suffix);
+    assert.equal(status, 200);
+    assert.equal(body.items.length, expectedSize);
+    ids.push(...body.items.map(({ bookId }) => bookId));
+    cursor = body.nextCursor;
+  }
+  assert.equal(cursor, null);
+  assert.deepEqual(ids, books.map(({ bookId }) => bookId));
+});
+
+test('search cursors preserve the filter and reject reuse with another search', async () => {
+  const first = await read(catalogPath + '?q=atlas&limit=1');
+  assert.equal(first.status, 200);
+  const cursor = first.body.nextCursor;
+  assert.equal(typeof cursor, 'string');
+  const next = await read(catalogPath + `?q=%20atlas%20&limit=1&cursor=${cursor}`);
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.body.items.map(({ bookId }) => bookId), [id(2)]);
+  assert.equal(next.body.nextCursor, null);
+  assertError(await read(catalogPath + `?q=orbital&cursor=${cursor}`), 400, 'VALIDATION_ERROR');
+});
+
+test('malformed, repeated, and non-scalar query parameters receive safe validation errors', async () => {
+  let previousRequestId;
+  for (const query of [
+    'limit=0', 'limit=-1', 'limit=1.5', 'limit=foo', 'limit=101', 'limit=',
+    'cursor=', 'cursor=invalid%21', `cursor=${'A'.repeat(138)}`,
+    'q=atlas&q=other', 'limit=1&limit=2', 'cursor=x&cursor=y',
+    'q%5B%5D=atlas', 'limit%5Bx%5D=1', 'cursor%5B%5D=x', 'q=%00',
+  ]) {
+    const error = assertError(await read(catalogPath + '?' + query), 400, 'VALIDATION_ERROR');
+    assert.ok(Array.isArray(error.details));
+    assert.notEqual(error.requestId, previousRequestId);
+    previousRequestId = error.requestId;
+  }
+});
+
+test('an unexpected Prisma query failure returns a redacted 500', async () => {
+  const client = await connectClient(testUrlString);
+  try {
+    // Hide the relation briefly so a real query fails in the already verified test database.
+    await client.query('ALTER TABLE public.books RENAME TO inventory_test_hidden_books');
+    try {
+      for (const path of [catalogPath, bookPath(id(1)), copiesPath(id(1))]) {
+        const error = assertError(await read(path), 500, 'INTERNAL_ERROR');
+        assert.deepEqual(Object.keys(error), ['code', 'message', 'requestId']);
+        assert.equal(error.message, 'An unexpected error occurred.');
+      }
+    } finally {
+      await client.query('ALTER TABLE public.inventory_test_hidden_books RENAME TO books');
+    }
+  } finally {
+    await client.end();
+  }
+});
+
+test('a refused PostgreSQL connection returns a redacted 503', async () => {
+  const socket = createServer().listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const url = new URL(testUrlString);
+  url.port = String(socket.address().port);
+  await closeServer(socket);
+  const result = await runNode(process.execPath, ['--input-type=module', '-e', `
+    import { once } from 'node:events';
+    import { app } from './src/app.js';
+    import { disconnectDatabase } from './src/config/database.js';
+    const http = app.listen(0, '127.0.0.1');
+    await once(http, 'listening');
+    try {
+      const results = [];
+      for (const path of JSON.parse(process.argv[1])) {
+        const response = await fetch('http://127.0.0.1:' + http.address().port + path);
+        results.push({ status: response.status, body: await response.json() });
+      }
+      console.log(JSON.stringify(results));
+    } finally {
+      http.close();
+      await disconnectDatabase();
+    }
+  `, JSON.stringify([catalogPath, bookPath(id(1)), copiesPath(id(1))])], {
+    env: { ...process.env, DATABASE_URL: url.toString() }, timeout: 15_000,
+  });
+  const responses = JSON.parse(result.stdout);
+  assert.equal(responses.length, 3);
+  for (const response of responses) {
+    const error = assertError(response, 503, 'SERVICE_UNAVAILABLE');
+    assert.deepEqual(Object.keys(error), ['code', 'message', 'requestId']);
+    assert.equal(error.message, 'The database is temporarily unavailable.');
+  }
+});
+
+test('public book details return only metadata, including a null ISBN without active copies', async () => {
+  assert.deepEqual(await read(bookPath(id(1))), { status: 200, body: books[0] });
+  assert.deepEqual(await read(bookPath(id(2))), {
+    status: 200, body: { ...books[1], isbn: null },
+  });
+});
+
+test('book reads distinguish malformed IDs and missing books', async () => {
+  for (const path of [bookPath, copiesPath]) {
+    const invalid = assertError(await read(path('not-a-uuid')), 400, 'VALIDATION_ERROR');
+    assert.deepEqual(invalid.details, [{ field: 'bookId', issue: 'must be a UUID' }]);
+    assertError(await read(path('%E0%A4%A')), 400, 'VALIDATION_ERROR');
+    const missing = assertError(await read(path(id(999))), 404, 'BOOK_NOT_FOUND');
+    assert.deepEqual(Object.keys(missing), ['code', 'message', 'requestId']);
+  }
+});
+
+test('public book copies return only active copies for that book in the documented format', async () => {
+  const { status, body } = await read(copiesPath(id(1)));
+  assert.equal(status, 200);
+  const { bookId, ...book } = books[0];
+  const expectedCopies = [
+    { copyId: id(301), sectionId: id(203), status: 'available', registeredWeight: 312.4 },
+    { copyId: id(302), sectionId: id(204), status: 'borrowed', registeredWeight: 315 },
+    { copyId: id(303), sectionId: id(203), status: 'awaiting_borrower_name', registeredWeight: 335.75 },
+  ];
+  assert.deepEqual(body, {
+    items: expectedCopies.map((copy) => ({
+      ...copy,
+      bookId,
+      book,
+      archive: { archivedAt: null, archivedByAdminId: null, reason: null },
+      section: {
+        bookcaseId: id(201),
+        bookcaseName: 'Catalog test case',
+        shelfNumber: 1,
+        side: copy.sectionId === id(203) ? 'left' : 'right',
+        currentWeightGrams: copy.sectionId === id(203) ? 812.25 : null,
+        weightMeasuredAt: copy.sectionId === id(203) ? measuredAt : null,
+      },
+    })),
+    nextCursor: null,
+  });
+  assert.deepEqual((await read(copiesPath(id(4)))).body.items.map(({ copyId }) => copyId), [id(306)]);
+});
+
+test('existing books with archived-only or no copies return an empty collection', async () => {
+  for (const bookId of [id(2), id(3)]) {
+    assert.deepEqual(await read(copiesPath(bookId)), {
+      status: 200, body: { items: [], nextCursor: null },
+    });
+  }
+});
+
+test('book-copy pagination is stable and cursors are specific to the book and resource', async () => {
+  const path = copiesPath(id(1));
+  const first = await read(path + '?limit=1');
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.items.map(({ copyId }) => copyId), [id(301)]);
+  const cursor = first.body.nextCursor;
+  assert.equal(typeof cursor, 'string');
+  const next = await read(path + `?limit=2&cursor=${cursor}`);
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.body.items.map(({ copyId }) => copyId), [id(302), id(303)]);
+  assert.equal(next.body.nextCursor, null);
+  assertError(await read(copiesPath(id(4)) + '?cursor=' + cursor), 400, 'VALIDATION_ERROR');
+  assertError(await read(catalogPath + '?cursor=' + cursor), 400, 'VALIDATION_ERROR');
+  const catalog = await read(catalogPath + '?limit=1');
+  assertError(await read(path + '?cursor=' + catalog.body.nextCursor), 400, 'VALIDATION_ERROR');
+  for (const query of ['limit=0', 'limit=101', 'cursor=invalid%21', 'limit=1&limit=2', 'cursor=x&cursor=y']) {
+    assertError(await read(path + '?' + query), 400, 'VALIDATION_ERROR');
+  }
+});
+
+test('health still responds and standalone copy routes remain absent', async () => {
+  assert.deepEqual(await read('/api/health'), {
+    status: 200, body: { status: 'ok', message: 'Backend is running' },
+  });
+  assert.equal((await fetch(origin + '/api/v1/copies')).status, 404);
+  assert.equal((await fetch(origin + '/api/v1/copies/' + id(301))).status, 404);
+});

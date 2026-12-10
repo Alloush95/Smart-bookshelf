@@ -2,7 +2,21 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The current Express application implements only `GET /api/health`. Routes and workflows in [API_CONTRACT.md](../../docs/API_CONTRACT.md) remain proposed; database constraints and integration tests do not mean those application services exist.
+The Express application serves `GET /api/health` and public reads for the book catalog, book details, and a book's copies. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
+
+## Public book catalog
+
+`GET /api/v1/books` is public. Omit `q` or send a blank search to list all metadata. Search trims surrounding whitespace and matches literal substrings of title, author, or ISBN case-insensitively. The page size defaults to 20 and accepts integers from 1 to 100. Query parameters must be supplied at most once.
+
+Books are ordered by ascending `bookId` and the response contains `items` and `nextCursor`. To advance, pass the returned opaque cursor with the same trimmed `q` value. You can change `limit` between pages. The cursor identifies the last book position for that search. Concurrent changes to the catalog may affect later pages. `nextCursor` is `null` on the last page. A search with no matches returns HTTP 200 with an empty `items` array and a null cursor.
+
+Copy summaries contain `copyId`, `sectionId`, and `status`. Only available copies count toward `availableCopies`. All non-archived copies count toward `activeCopies`, including borrowed copies and those awaiting a borrower name. Catalog metadata remains visible with zero counts when no active copies exist.
+
+Malformed catalog queries return `400 VALIDATION_ERROR`. Recognized temporary database connectivity failures return `503 SERVICE_UNAVAILABLE`. Unexpected failures return `500 INTERNAL_ERROR`. Errors contain a server-generated request ID.
+
+`GET /api/v1/books/{bookId}` returns `bookId`, `title`, `author`, and `isbn`, including a null ISBN when it is unknown. `GET /api/v1/books/{bookId}/copies` lists the book's non-archived copies and uses the public copy-list representation described in section 9 of the contract. Registered weights are JSON numbers in grams. The section describes the assigned location, with measured weight and timestamp left null when unknown.
+
+The nested copies collection provisionally uses `items` and `nextCursor`, sorts by ascending `copyId`, and shares the catalog's page size of 20 by default and 100 at most. Each cursor belongs to one book's copy list. The last page has a null cursor. An existing book with no active copies returns `200` with an empty collection. A malformed book UUID returns `400 VALIDATION_ERROR`, and a well-formed UUID with no book returns `404 BOOK_NOT_FOUND`. Confirm the nested collection format with the frontend team.
 
 ## Model responsibilities
 
@@ -108,7 +122,7 @@ Repeat execution reuses matching fixtures without overwriting their states. To c
 
 ### Database integration tests
 
-Run both suites against the disposable PostgreSQL 17 project below. The host database suite uses `smart_bookshelf_test` and verifies the target name, server version, both migrations, and empty application tables. It rolls back ordinary test writes and removes explicitly owned fixtures after concurrency tests. The seed suite runs inside a Node container sharing the disposable server's network namespace. Its loopback address and database name satisfy the unchanged seed guard. The suite also checks the disposable server marker and emptiness before writing. Neither suite reads the development database or requires development demo data.
+Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. The API and database suites use `smart_bookshelf_test` and verify the target name, server version, both migrations, and empty application tables. The API suite starts Express on a temporary port, creates its own catalog records, and deletes them after the run. The database suite rolls back ordinary test writes and removes explicitly owned fixtures after concurrency tests. The seed suite runs inside a Node container sharing the disposable server's network namespace. Its loopback address and database name satisfy the unchanged seed guard. The suite also checks the disposable server marker and emptiness before writing. All three suites run independently of development records.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
@@ -141,6 +155,8 @@ try {
         npx.cmd prisma migrate deploy
         if ($LASTEXITCODE -ne 0) { throw 'Disposable database migration failed.' }
     }
+    npm.cmd run test:api
+    if ($LASTEXITCODE -ne 0) { throw 'API integration tests failed.' }
     npm.cmd run test:db
     if ($LASTEXITCODE -ne 0) { throw 'Database integration tests failed.' }
 } finally {
@@ -152,7 +168,7 @@ docker @composeTest run --rm seed-tests
 if ($LASTEXITCODE -ne 0) { throw 'Seed integration tests failed.' }
 ```
 
-To repeat the suites while this disposable server is running, rerun `npm.cmd run test:db` from `software/backend` and `docker @composeTest run --rm seed-tests` from the repository root in the same session. Run one copy of each suite per database at a time. The seed tests verify refusal, 15 correctly linked fixtures, idempotency, preservation of a modified fixture, and rollback on a late conflict.
+To repeat the suites while this disposable server is running, run `npm.cmd run test:api` and `npm.cmd run test:db` sequentially from `software/backend`, followed by `docker @composeTest run --rm seed-tests` from the repository root in the same session. Run only one suite at a time per database. The seed tests verify refusal, 15 correctly linked fixtures, idempotency, preservation of a modified fixture, and rollback on a late conflict.
 
 When finished, run `docker @composeTest down` from the repository root. This stops the disposable project and its temporary storage. Keep the development Compose project and its volume separate.
 
