@@ -235,7 +235,15 @@ Return and removal resolution remain internal. Database write coordination does 
 
 Complete matches retain nested candidate summaries in deterministic order. Return candidates include the original section ID for review. Unmatched and incomplete searches store empty lists. The event stores the selected measured weight and exact delta, with a server detection time and null resolution time. The reading becomes `processed` to indicate durable detection. Event resolution and confirmed copy associations are separate. A verified retry preserves the event ID, evidence, and timestamps. The transaction preserves inventory, borrowings, observations, and the verified baseline.
 
-Later stable readings still queue, and the unresolved event blocks matching. Before enabling automatic queue processing, defer cross-section returns when an unresolved or unprocessed removal could add a competing loan and physical ordering is uncertain. Public candidate selection and administrative resolution remain Phase 5 and Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
+Later stable readings still queue, and the unresolved event blocks matching. Public candidate selection and administrative resolution remain Phase 5 and Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
+
+### Internal ordered queue processing
+
+Use `processWeightQueue({ sectionIds, limit })` explicitly in a controlled backend run. The default budget is 20 committed readings and the maximum is 100. The processor visits sorted section UUIDs and handles one queued sensor sequence per transaction. An unresolved event, invalid baseline, unsafe sequence, registration or contention stops the affected section for that invocation. Independent selected sections may continue. A transient failure rolls back only its current reading. Resume after an operator establishes a valid verified anchor and resolves the outstanding conditions. Merely deleting an unresolved event leaves meaningful processed evidence beyond that anchor and blocks replay.
+
+With an initial 1,400 g verified baseline and available 350 g, 450 g and 600 g copies, sequences 41–43 at 1,050 g, 600 g and 950 g remove the first two copies and return the first. The final baseline is 950 g, with one open borrowing and one returned unconfirmed. Newer observations remain untouched. Insignificant readings are processed without events and leave the baseline fixed so accumulated drift remains detectable.
+
+Before committing a unique local return, the processor checks the other sections for known evidence that could hide a competing removal. It uses section locks shared with ingestion and defers on contention or potentially relevant evidence regardless of device timestamps. Delayed reports can still arrive after commit. Live ingestion remains disconnected from the processor pending hardware agreement on clock, ordering, delivery recovery and progress guarantees. See the [ordered processing contract](../../docs/API_CONTRACT.md#phase-4-internal-ordered-queue-processing).
 
 ### Backend work still required
 
@@ -312,6 +320,8 @@ Run `node --test tests/integration/weight-resolution.test.js` in the same dispos
 Run `node --test tests/integration/weight-return.test.js` serially in the same setup for confirmed, unconfirmed, mixed returns, wrong-section protection, historical retries, cross-section contention, and rollback.
 
 Run `node --test tests/integration/unresolved-weight-event.test.js` serially in the same setup for unresolved status mapping, evidence preservation, queue blocking, retries, and rollback.
+
+Run `node --test tests/integration/weight-queue.test.js` serially in the same disposable setup for ordered lifecycle, drift, replay, foreign evidence, ingestion contention, and rollback.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 

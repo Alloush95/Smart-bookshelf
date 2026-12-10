@@ -4,7 +4,7 @@ import { Prisma } from '../generated/prisma/client.ts';
 const ExactDecimal = Prisma.Decimal.clone({ precision: 66 });
 const noiseLiteral = /^(0|[1-9]\d{0,8})(\.\d{1,3})?$/;
 const maxSequence = BigInt(Number.MAX_SAFE_INTEGER);
-const activeRegistrationStates = ['awaiting_baseline', 'awaiting_book', 'awaiting_stable_reading'];
+export const activeRegistrationStates = ['awaiting_baseline', 'awaiting_book', 'awaiting_stable_reading'];
 const registrationReadingFields = ['beforeReadingId', 'afterReadingId'];
 const blocked = (reason) => ({ classification: 'blocked', reason });
 
@@ -39,6 +39,24 @@ function classifyDelta(baseline, measured, tolerance) {
   const classification = delta.abs().lte(tolerance) ? 'no_change'
     : delta.isNegative() ? 'possible_removal' : 'possible_return';
   return { classification, deltaWeightGrams: delta.toFixed() };
+}
+
+export async function baselineRegistrationBlockReason(transaction, section, baseline) {
+  const registrations = await transaction.registrationSession.findMany({
+    where: { OR: registrationReadingFields.map((field) => ({ [field]: baseline.readingId })) },
+    select: { sectionId: true, state: true, afterReadingId: true, afterWeightGrams: true, completedAt: true },
+  });
+  const needsProof = registrations.some(
+    ({ afterReadingId }) => afterReadingId === baseline.readingId || baseline.processingStatus === 'review_required',
+  );
+  if (needsProof && !registrations.some((registration) =>
+    registration.sectionId === section.sectionId && registration.state === 'completed' &&
+    registration.afterReadingId === baseline.readingId &&
+    registration.afterWeightGrams?.eq(baseline.weightGrams) &&
+    registration.completedAt <= section.baselineVerifiedAt)) {
+    return 'BASELINE_PROVENANCE';
+  }
+  return null;
 }
 
 // Call inside a database transaction. Any future writes must use this same transaction.
@@ -80,20 +98,8 @@ export async function classifyQueuedWeightReading(transaction, {
   });
   if (unresolvedEvent) return blocked('WEIGHT_EVENT_UNRESOLVED');
 
-  const baselineRegistrations = await transaction.registrationSession.findMany({
-    where: { OR: registrationReadingFields.map((field) => ({ [field]: baseline.readingId })) },
-    select: { sectionId: true, state: true, afterReadingId: true, afterWeightGrams: true, completedAt: true },
-  });
-  const requiresRegistrationProof = baselineRegistrations.some(
-    ({ afterReadingId }) => afterReadingId === baseline.readingId || baseline.processingStatus === 'review_required',
-  );
-  if (requiresRegistrationProof && !baselineRegistrations.some((registration) =>
-    registration.sectionId === sectionId && registration.state === 'completed' &&
-    registration.afterReadingId === baseline.readingId &&
-    registration.afterWeightGrams?.eq(baseline.weightGrams) &&
-    registration.completedAt <= section.baselineVerifiedAt)) {
-    return blocked('BASELINE_PROVENANCE');
-  }
+  const registrationProblem = await baselineRegistrationBlockReason(transaction, section, baseline);
+  if (registrationProblem) return blocked(registrationProblem);
 
   const reading = await transaction.weightReading.findUnique({ where: { readingId } });
   if (!reading) return blocked('READING_NOT_FOUND');

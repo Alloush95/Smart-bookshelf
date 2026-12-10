@@ -1,6 +1,7 @@
 import { Prisma } from '../generated/prisma/client.ts';
 import { matchQueuedWeightReading } from './weight-matching.service.js';
 import { isInventoryId } from './inventory.service.js';
+import { baselineBlockReason, baselineRegistrationBlockReason, activeRegistrationStates } from './weight-detection.service.js';
 
 const ExactDecimal = Prisma.Decimal.clone({ precision: 70 });
 const openBorrowing = {
@@ -170,27 +171,117 @@ export function recordUnresolvedWeightEvent(options) {
   return resolveWeightChange('unresolved', options);
 }
 
-async function resolveWeightChange(direction, { sectionId, readingId, noiseToleranceGrams, matchingToleranceGrams }) {
+async function selectQueuedReading(transaction, sectionId, sensor) {
+  const where = { sectionId, processingStatus: 'queued' };
+  const reading = await transaction.weightReading.findFirst({
+    where, orderBy: [{ sequence: 'asc' }, { readingId: 'asc' }], select: { readingId: true },
+  });
+  if (!reading) return { outcome: 'idle' };
+  if (!sensor?.sensorId?.trim()) return { outcome: 'blocked', reason: 'SENSOR_NOT_CONFIGURED' };
+  const replacementEvidence = await transaction.weightReading.findFirst({
+    where: { ...where, NOT: { deviceId: sensor.deviceId, sensorId: sensor.sensorId } },
+    select: { readingId: true },
+  });
+  if (replacementEvidence) return { outcome: 'blocked', reason: 'QUEUED_SENSOR_MISMATCH', ...replacementEvidence };
+  return reading;
+}
+
+async function hasUnanchoredProcessedReading(transaction, sectionId, noiseToleranceGrams) {
+  const [unanchored] = await transaction.$queryRaw`
+    SELECT reading.reading_id
+    FROM sections AS section
+    JOIN weight_readings AS baseline ON baseline.reading_id = section.baseline_reading_id
+    JOIN weight_readings AS reading ON reading.section_id = section.section_id
+      AND reading.device_id = baseline.device_id AND reading.sequence > baseline.sequence
+    LEFT JOIN weight_events AS event ON event.reading_id = reading.reading_id
+    WHERE section.section_id = ${sectionId}::uuid AND reading.processing_status = 'processed'
+      AND (event.reading_id IS NOT NULL OR
+        abs(reading.weight_g - baseline.weight_g) > ${noiseToleranceGrams}::numeric)
+    LIMIT 1
+  `;
+  return Boolean(unanchored);
+}
+
+async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGrams) {
+  // Ingestion takes the section lock first. Read evidence after locking, and keep
+  // the locks through commit. NOWAIT avoids cycles with other section users.
+  await transaction.$queryRaw`
+    SELECT section_id FROM sections WHERE section_id <> ${sectionId}::uuid
+    ORDER BY section_id FOR UPDATE NOWAIT
+  `;
+  const unresolvedRemoval = await transaction.weightEvent.findFirst({
+    where: { sectionId: { not: sectionId }, direction: 'removal', resolutionStatus: { in: unresolvedStatuses } },
+    select: { weightEventId: true },
+  });
+  if (unresolvedRemoval) return 'FOREIGN_UNRESOLVED_REMOVAL';
+
+  const [pending] = await transaction.$queryRaw`
+    SELECT reading.reading_id FROM weight_readings AS reading
+    JOIN sections AS section ON section.section_id = reading.section_id
+    WHERE section.section_id <> ${sectionId}::uuid
+      AND ((reading.processing_status = 'queued') OR
+        (reading.processing_status = 'review_required' AND
+          reading.reading_id IS DISTINCT FROM section.baseline_reading_id))
+    LIMIT 1
+  `;
+  if (pending) return 'FOREIGN_READING_PENDING';
+
+  const activeSensor = { type: 'weight_sensor', retiredAt: null };
+  const sections = await transaction.section.findMany({
+    where: {
+      sectionId: { not: sectionId },
+      OR: [{ devices: { some: activeSensor } }, { baselineReadingId: { not: null } }],
+    },
+    include: {
+      devices: { where: activeSensor, select: { deviceId: true, sensorId: true } },
+      baselineReading: true,
+      registrationSessions: { where: { state: { in: activeRegistrationStates } }, take: 1 },
+    },
+  });
+  for (const section of sections) {
+    const [sensor] = section.devices;
+    if ((sensor && (section.requiresReconciliation || section.registrationSessions.length ||
+        !sensor.sensorId?.trim() || baselineBlockReason(section, section.baselineReading, sensor) ||
+        await baselineRegistrationBlockReason(transaction, section, section.baselineReading))) ||
+        await hasUnanchoredProcessedReading(transaction, section.sectionId, noiseToleranceGrams)) {
+      return 'FOREIGN_SECTION_UNSAFE';
+    }
+  }
+  return null;
+}
+
+export function processNextQueuedWeightReading(options) {
+  return resolveWeightChange('queue', options);
+}
+
+async function resolveWeightChange(mode, {
+  sectionId, readingId, noiseToleranceGrams = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5',
+  matchingToleranceGrams,
+}) {
   const { prisma } = await import('../config/database.js');
-  const isReturn = direction === 'return';
-  const recordingUnresolved = direction === 'unresolved';
-  let waitingForResolutionLock = true;
+  const queue = mode === 'queue';
+  let contentionReason = 'RESOLUTION_LOCK_BUSY';
   try {
-    return await prisma.$transaction(async (transaction) => {
+    const result = await prisma.$transaction(async (transaction) => {
       // Across sections a new removal can change a return's plausible candidate set.
       await transaction.$queryRaw`SELECT set_config('lock_timeout', '2s', true)`;
       await transaction.$queryRaw`SELECT pg_advisory_xact_lock(170024, 5)::text`;
-      waitingForResolutionLock = false;
+      contentionReason = 'INVENTORY_LOCK_BUSY';
       const [section] = await transaction.$queryRaw`
         SELECT baseline_weight_g AS "baselineWeightGrams"
         FROM sections WHERE section_id = ${sectionId}::uuid FOR UPDATE
       `;
       if (!section) return { outcome: 'blocked', reason: 'SECTION_NOT_FOUND' };
-      await transaction.$queryRaw`
-        SELECT device_id FROM devices
+      const [sensor] = await transaction.$queryRaw`
+        SELECT device_id AS "deviceId", sensor_id AS "sensorId" FROM devices
         WHERE section_id = ${sectionId}::uuid AND retired_at IS NULL AND type = 'weight_sensor'
         FOR UPDATE
       `;
+      if (queue) {
+        const selected = await selectQueuedReading(transaction, sectionId, sensor);
+        readingId = selected.readingId;
+        if (selected.outcome) return selected;
+      }
       const [reading] = await transaction.$queryRaw`
         SELECT stable, weight_g AS "weightGrams", section_id AS "sectionId",
                measured_at AS "measuredAt", received_at AS "receivedAt",
@@ -213,7 +304,8 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
         },
       });
       if (existing) {
-        if (recordingUnresolved) {
+        if (queue) return { outcome: 'blocked', reason: 'QUEUED_READING_HAS_EVENT' };
+        if (mode === 'unresolved') {
           return unresolvedStatuses.includes(existing.resolutionStatus)
             ? existingUnresolvedResult(existing, reading)
             : { outcome: 'deferred', reason: 'READING_HAS_TERMINAL_EVENT' };
@@ -221,7 +313,7 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
         if (unresolvedStatuses.includes(existing.resolutionStatus)) {
           return { outcome: 'blocked', reason: 'WEIGHT_EVENT_UNRESOLVED' };
         }
-        return existingResolutionResult(direction, existing, reading);
+        return existingResolutionResult(mode, existing, reading);
       }
 
       // Locate locks a copy before creating a command that references this section.
@@ -240,9 +332,19 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
       const match = await matchQueuedWeightReading(transaction, {
         sectionId, readingId, noiseToleranceGrams, matchingToleranceGrams,
       });
-      if (recordingUnresolved) {
+      const noChange = match.reason === 'NO_MEANINGFUL_CHANGE';
+      if (queue && (match.outcome !== 'blocked' || noChange)) {
+        if (await hasUnanchoredProcessedReading(transaction, sectionId, noiseToleranceGrams)) {
+          return { outcome: 'blocked', reason: 'UNSAFE_QUEUE_REPLAY' };
+        }
+        if (noChange) {
+          await markReadingProcessed(transaction, sectionId, readingId);
+          return { outcome: 'no_change' };
+        }
+      }
+      const resolutionStatus = unresolvedStatus(match);
+      if (mode === 'unresolved' || (queue && resolutionStatus)) {
         if (match.outcome === 'blocked') return { outcome: 'blocked', reason: match.reason };
-        const resolutionStatus = unresolvedStatus(match);
         if (!resolutionStatus) return { outcome: 'deferred', reason: 'UNIQUE_MATCH_REQUIRES_RESOLUTION' };
         const detectedAt = new Date();
         if (detectedAt < reading.measuredAt || detectedAt < reading.receivedAt) {
@@ -261,6 +363,8 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
         await markReadingProcessed(transaction, sectionId, readingId);
         return { outcome: 'recorded', weightEventId, resolutionStatus };
       }
+      const direction = queue ? match.direction : mode;
+      const isReturn = direction === 'return';
       if (match.direction && match.direction !== direction && match.outcome !== 'blocked') {
         return { outcome: 'deferred', reason: isReturn ? 'REMOVAL_REQUIRES_REMOVAL_RESOLVER' : 'RETURN_NOT_IMPLEMENTED' };
       }
@@ -270,6 +374,12 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
       }
       if (isReturn && match.disposition !== 'possible_correct_section_return') {
         return { outcome: 'deferred', reason: 'WRONG_SECTION_RETURN' };
+      }
+      if (queue && isReturn) {
+        contentionReason = 'FOREIGN_SECTION_LOCK_BUSY';
+        const reason = await foreignReturnBlockReason(transaction, sectionId, noiseToleranceGrams);
+        if (reason) return { outcome: 'deferred', reason };
+        contentionReason = 'INVENTORY_LOCK_BUSY';
       }
 
       // A verified baseline timestamp cannot precede the measurement or its receipt.
@@ -345,11 +455,12 @@ async function resolveWeightChange(direction, { sectionId, readingId, noiseToler
         data: { baselineWeightGrams: reading.weightGrams, baselineReadingId: readingId, baselineVerifiedAt: verifiedAt },
       });
       requireCount('baseline update', 1, advanced.count);
-      return { outcome: 'resolved', weightEventId, copyIds };
+      return { outcome: 'resolved', weightEventId, copyIds, ...(queue ? { direction } : {}) };
     }, { isolationLevel: 'ReadCommitted' });
+    return queue ? { ...result, sectionId, ...(readingId ? { readingId } : {}) } : result;
   } catch (error) {
     if (error.code === 'P2010' && error.meta?.driverAdapterError?.cause?.originalCode === '55P03') {
-      return { outcome: 'deferred', reason: waitingForResolutionLock ? 'RESOLUTION_LOCK_BUSY' : 'INVENTORY_LOCK_BUSY' };
+      return { outcome: 'deferred', reason: contentionReason, ...(queue ? { sectionId, readingId } : {}) };
     }
     throw error;
   }
