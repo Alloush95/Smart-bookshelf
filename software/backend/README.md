@@ -2,7 +2,7 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The Express application serves `GET /api/health` and public inventory reads for books, copies, and bookcase hierarchies. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
+The Express application serves `GET /api/health` and public inventory reads for books, copies, bookcases, and sections. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
 
 ## Public book catalog
 
@@ -31,6 +31,12 @@ The nested copies collection provisionally uses `items` and `nextCursor`, sorts 
 `GET /api/v1/bookcases/{bookcaseId}` returns one hierarchy in the same shape. An existing bookcase with no shelves has `shelves: []`. An invalid UUID returns `400 VALIDATION_ERROR`, and a missing bookcase returns `404 BOOKCASE_NOT_FOUND`. The detail shape and list pagination are provisional pending frontend agreement.
 
 Both reads return recorded relationships, including empty collections and any incomplete shelf. Archived copies stay hidden. Section weights describe the section as a whole, with unknown weight and time represented by null. Copy summaries show recorded assignments and inventory statuses.
+
+### Section reads
+
+`GET /api/v1/sections/{sectionId}` returns the section hierarchy fields plus its parent `bookcase` and `shelf`, and `devices.weightSensor` and `devices.led`. Each device summary contains recorded `status` and nullable `lastSeenAt`. An unassigned or retired-only device type returns null. Device status is stored inventory data. LED on/off state and live connectivity are outside this response.
+
+`GET /api/v1/sections/{sectionId}/copies` lists non-archived copies assigned to that section in the shared public-copy format. It returns `items` and `nextCursor`, sorts by ascending `copyId`, and takes `limit` from 1 to 100 (default 20) and a cursor specific to the section. An existing section with no active copies returns an empty page. Invalid input returns `400 VALIDATION_ERROR`, and a missing section returns `404 SECTION_NOT_FOUND`. Unknown measurements stay null regardless of assigned copies. The section detail shape and copy pagination are provisional pending frontend agreement.
 
 ## Model responsibilities
 

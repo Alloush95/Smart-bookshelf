@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   getBook, getBookcase, getBookcases, getBookCopies, getBooks, getCopies, getCopy,
+  getSection, getSectionCopies,
 } from '../controllers/inventory.controller.js';
 
 const router = Router();
@@ -12,5 +13,7 @@ router.get('/copies', getCopies);
 router.get('/copies/:copyId', getCopy);
 router.get('/bookcases', getBookcases);
 router.get('/bookcases/:bookcaseId', getBookcase);
+router.get('/sections/:sectionId', getSection);
+router.get('/sections/:sectionId/copies', getSectionCopies);
 
 export default router;

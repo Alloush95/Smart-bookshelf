@@ -27,9 +27,12 @@ const copyListPath = '/api/v1/copies';
 const copyPath = (copyId) => `${copyListPath}/${copyId}`;
 const bookcaseListPath = '/api/v1/bookcases';
 const bookcasePath = (bookcaseId) => `${bookcaseListPath}/${bookcaseId}`;
+const sectionPath = (sectionId) => `/api/v1/sections/${sectionId}`;
+const sectionCopiesPath = (sectionId) => `${sectionPath(sectionId)}/copies`;
 const inventoryPaths = [
   catalogPath, bookPath(id(1)), copiesPath(id(1)), copyListPath, copyPath(id(301)),
   bookcaseListPath, bookcasePath(id(201)),
+  sectionPath(id(203)), sectionCopiesPath(id(203)),
 ];
 const measuredAt = '2026-01-02T03:04:05.000Z';
 const emptyBookcases = Array.from({ length: 21 }, (_, i) => ({
@@ -54,6 +57,16 @@ const sections = [
   { sectionId: id(207), shelfId: id(205), position: 2, side: 'right' },
   { sectionId: id(213), shelfId: id(212), position: 2, side: 'right' },
 ];
+const devices = [
+  { deviceId: id(501), sectionId: id(203), type: 'weight_sensor', status: 'online',
+    hardwareAddress: 'internal-sensor-501', sensorId: 'internal-source-501', lastSeenAt: new Date(measuredAt) },
+  { deviceId: id(502), sectionId: id(203), type: 'weight_sensor', status: 'error',
+    hardwareAddress: 'retired-sensor-502', retiredAt: new Date(measuredAt) },
+  { deviceId: id(503), sectionId: id(203), type: 'led', status: 'error', hardwareAddress: 'internal-led-503' },
+  { deviceId: id(504), sectionId: id(204), type: 'weight_sensor', status: 'offline', hardwareAddress: 'internal-sensor-504' },
+  { deviceId: id(505), sectionId: id(204), type: 'led', status: 'online',
+    hardwareAddress: 'retired-led-505', retiredAt: new Date(measuredAt) },
+];
 let server;
 let origin;
 let fixturesCreated = false;
@@ -67,6 +80,7 @@ before(async () => {
     await tx.bookcase.createMany({ data: bookcases });
     await tx.shelf.createMany({ data: shelves });
     await tx.section.createMany({ data: sections });
+    await tx.device.createMany({ data: devices });
     await tx.book.createMany({ data: books });
     await tx.bookCopy.createMany({ data: [
       { copyId: id(303), bookId: id(1), sectionId: id(203), status: 'awaiting_borrower_name', registeredWeight: 335.75 },
@@ -90,6 +104,7 @@ after(async () => {
       await prisma.$transaction([
         prisma.bookCopy.deleteMany({ where: { copyId: { in: [301, 302, 303, 304, 305, 306].map(id) } } }),
         prisma.book.deleteMany({ where: { bookId: { in: books.map(({ bookId }) => bookId) } } }),
+        prisma.device.deleteMany({ where: { deviceId: { in: devices.map(({ deviceId }) => deviceId) } } }),
         prisma.section.deleteMany({ where: { sectionId: { in: sections.map(({ sectionId }) => sectionId) } } }),
         prisma.shelf.deleteMany({ where: { shelfId: { in: shelves.map(({ shelfId }) => shelfId) } } }),
         prisma.bookcase.deleteMany({ where: { bookcaseId: { in: bookcases.map(({ bookcaseId }) => bookcaseId) } } }),
@@ -522,12 +537,99 @@ test('bookcase reads use shared validation and missing-resource errors', async (
   assert.deepEqual(Object.keys(missing), ['code', 'message', 'requestId']);
 });
 
+test('public section details match the hierarchy and expose only recorded device summaries', async () => {
+  const { body: bookcase } = await read(bookcasePath(id(201)));
+  const [left, right] = bookcase.shelves[0].sections;
+  const parent = {
+    bookcase: { bookcaseId: id(201), name: 'Catalog test case' },
+    shelf: { shelfId: id(202), shelfNumber: 1 },
+  };
+  assert.deepEqual(await read(sectionPath(id(203))), {
+    status: 200,
+    body: {
+      ...left,
+      ...parent,
+      devices: {
+        weightSensor: { status: 'online', lastSeenAt: measuredAt },
+        led: { status: 'error', lastSeenAt: null },
+      },
+    },
+  });
+  assert.deepEqual(await read(sectionPath(id(204))), {
+    status: 200,
+    body: {
+      ...right,
+      ...parent,
+      devices: { weightSensor: { status: 'offline', lastSeenAt: null }, led: null },
+    },
+  });
+});
+
+test('empty sections preserve actual zero and unknown measurements and missing devices', async () => {
+  for (const [sectionId, position, side, weight, timestamp] of [
+    [id(206), 1, 'left', 0, measuredAt],
+    [id(207), 2, 'right', null, null],
+  ]) {
+    assert.deepEqual(await read(sectionPath(sectionId)), {
+      status: 200,
+      body: {
+        sectionId, position, side, currentWeightGrams: weight, weightMeasuredAt: timestamp, copies: [],
+        bookcase: { bookcaseId: id(201), name: 'Catalog test case' },
+        shelf: { shelfId: id(205), shelfNumber: 2 },
+        devices: { weightSensor: null, led: null },
+      },
+    });
+    assert.deepEqual(await read(sectionCopiesPath(sectionId)), {
+      status: 200, body: { items: [], nextCursor: null },
+    });
+  }
+});
+
+test('section copy lists reuse the public copy shape for active assignments only', async () => {
+  for (const [sectionId, expected] of [[id(203), [301, 303]], [id(204), [302, 306]]]) {
+    const result = await read(sectionCopiesPath(sectionId));
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.items.map(({ copyId }) => copyId), expected.map(id));
+    assert.deepEqual(result, await read(copyListPath + '?sectionId=' + sectionId));
+  }
+});
+
+test('section-copy pagination preserves order and rejects cursors from other sections or routes', async () => {
+  const path = sectionCopiesPath(id(203));
+  const first = await read(path + '?limit=1');
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.items.map(({ copyId }) => copyId), [id(301)]);
+  const cursor = first.body.nextCursor;
+  assert.equal(typeof cursor, 'string');
+  const next = await read(path + '?limit=100&cursor=' + cursor);
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.body.items.map(({ copyId }) => copyId), [id(303)]);
+  assert.equal(next.body.nextCursor, null);
+  assertError(await read(sectionCopiesPath(id(204)) + '?cursor=' + cursor), 400, 'VALIDATION_ERROR');
+  assertError(await read(copyListPath + '?cursor=' + cursor), 400, 'VALIDATION_ERROR');
+  const copies = await read(copyListPath + '?limit=1');
+  assertError(await read(path + '?cursor=' + copies.body.nextCursor), 400, 'VALIDATION_ERROR');
+});
+
+test('section reads use shared validation and missing-resource errors', async () => {
+  for (const path of [sectionPath, sectionCopiesPath]) {
+    const invalid = assertError(await read(path('not-a-uuid')), 400, 'VALIDATION_ERROR');
+    assert.deepEqual(invalid.details, [{ field: 'sectionId', issue: 'must be a UUID' }]);
+    assertError(await read(path('%E0%A4%A')), 400, 'VALIDATION_ERROR');
+    const missing = assertError(await read(path(id(999))), 404, 'SECTION_NOT_FOUND');
+    assert.deepEqual(Object.keys(missing), ['code', 'message', 'requestId']);
+  }
+  assertError(await read(sectionPath(id(203)) + '?limit=1'), 400, 'VALIDATION_ERROR');
+  for (const query of ['limit=0', 'limit=101', 'limit=1&limit=2', 'cursor=invalid%21', 'cursor=x&cursor=y', 'status=available']) {
+    assertError(await read(sectionCopiesPath(id(203)) + '?' + query), 400, 'VALIDATION_ERROR');
+  }
+});
+
 test('health still responds and later inventory routes remain absent', async () => {
   assert.deepEqual(await read('/api/health'), {
     status: 200, body: { status: 'ok', message: 'Backend is running' },
   });
   assert.equal((await fetch(origin + copyPath(id(301)) + '/location')).status, 404);
   assert.equal((await fetch(origin + copyPath(id(301)) + '/locate', { method: 'POST' })).status, 404);
-  assert.equal((await fetch(origin + '/api/v1/sections/' + id(203))).status, 404);
-  assert.equal((await fetch(origin + '/api/v1/sections/' + id(203) + '/copies')).status, 404);
+  assert.equal((await fetch(origin + sectionPath(id(203)) + '/led', { method: 'POST' })).status, 404);
 });

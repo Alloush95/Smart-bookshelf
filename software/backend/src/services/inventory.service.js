@@ -28,6 +28,18 @@ const copyFields = {
   },
 };
 const copyWithBook = { ...copyFields, book: { select: bookFields } };
+const sectionSummary = {
+  sectionId: true,
+  position: true,
+  side: true,
+  currentWeightGrams: true,
+  weightMeasuredAt: true,
+  copies: {
+    where: { status: activeCopyStatus },
+    orderBy: { copyId: 'asc' },
+    select: { copyId: true, bookId: true, status: true, book: { select: { title: true } } },
+  },
+};
 const bookcaseHierarchy = {
   bookcaseId: true,
   name: true,
@@ -38,18 +50,7 @@ const bookcaseHierarchy = {
       shelfNumber: true,
       sections: {
         orderBy: { position: 'asc' },
-        select: {
-          sectionId: true,
-          position: true,
-          side: true,
-          currentWeightGrams: true,
-          weightMeasuredAt: true,
-          copies: {
-            where: { status: activeCopyStatus },
-            orderBy: { copyId: 'asc' },
-            select: { copyId: true, bookId: true, status: true, book: { select: { title: true } } },
-          },
-        },
+        select: sectionSummary,
       },
     },
   },
@@ -84,6 +85,10 @@ export function bookCopiesCursorScope(bookId) {
 
 export function copiesCursorScope({ bookId, sectionId, status }) {
   return `\0copies:${JSON.stringify([bookId, sectionId, status])}`;
+}
+
+export function sectionCopiesCursorScope(sectionId) {
+  return `\0section-copies:${sectionId}`;
 }
 
 function weightInGrams(weight) {
@@ -204,16 +209,20 @@ export async function findCopy(copyId) {
   return copy === null ? null : serializeCopy(copy);
 }
 
+function serializeSection({ copies, currentWeightGrams, ...section }) {
+  return {
+    ...section,
+    currentWeightGrams: weightInGrams(currentWeightGrams),
+    copies: copies.map(({ book, ...copy }) => ({ ...copy, title: book.title })),
+  };
+}
+
 function serializeBookcase({ shelves, ...bookcase }) {
   return {
     ...bookcase,
     shelves: shelves.map(({ sections, ...shelf }) => ({
       ...shelf,
-      sections: sections.map(({ copies, currentWeightGrams, ...section }) => ({
-        ...section,
-        currentWeightGrams: weightInGrams(currentWeightGrams),
-        copies: copies.map(({ book, ...copy }) => ({ ...copy, title: book.title })),
-      })),
+      sections: sections.map(serializeSection),
     })),
   };
 }
@@ -240,4 +249,58 @@ export async function findBookcase(bookcaseId) {
     select: bookcaseHierarchy,
   });
   return bookcase === null ? null : serializeBookcase(bookcase);
+}
+
+function deviceSummary(devices, type) {
+  const device = devices.find((record) => record.type === type);
+  return device ? { status: device.status, lastSeenAt: device.lastSeenAt } : null;
+}
+
+export async function findSection(sectionId) {
+  const { prisma } = await import('../config/database.js');
+  const section = await prisma.section.findUnique({
+    where: { sectionId },
+    select: {
+      ...sectionSummary,
+      shelf: {
+        select: {
+          shelfId: true,
+          shelfNumber: true,
+          bookcase: { select: { bookcaseId: true, name: true } },
+        },
+      },
+      devices: {
+        where: { retiredAt: null },
+        select: { type: true, status: true, lastSeenAt: true },
+      },
+    },
+  });
+  if (section === null) return null;
+
+  const { shelf: { bookcase, ...shelf }, devices, ...summary } = section;
+  return {
+    ...serializeSection(summary),
+    bookcase,
+    shelf,
+    devices: {
+      weightSensor: deviceSummary(devices, 'weight_sensor'),
+      led: deviceSummary(devices, 'led'),
+    },
+  };
+}
+
+export async function listSectionCopies({ sectionId, limit, afterCopyId }) {
+  const { prisma } = await import('../config/database.js');
+  const section = await prisma.section.findUnique({
+    where: { sectionId },
+    select: {
+      copies: {
+        where: { status: activeCopyStatus, copyId: afterCopyId ? { gt: afterCopyId } : undefined },
+        orderBy: { copyId: 'asc' },
+        take: limit + 1,
+        select: copyWithBook,
+      },
+    },
+  });
+  return section === null ? null : copyPage(section.copies, limit, sectionCopiesCursorScope(sectionId));
 }

@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public book and copy reads in section 2 and the two public bookcase reads in section 3 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
+**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public book, copy, bookcase, and section reads in sections 2 and 3 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
 
 ## 1. API overview and base URL
 
@@ -85,6 +85,10 @@ The standalone public list applies supplied `bookId`, `sectionId`, and `status` 
 The backend rejects shelf changes that would leave other than exactly two sections. A section cannot have a second weight sensor or overhead LED. A missing or stale weight reading is not proof that a section is empty.
 
 The public bookcase list uses the hierarchy in section 9 with `items` and `nextCursor`. It provisionally accepts `limit` (default 20, maximum 100) and a cursor issued for the bookcase list. Bookcases sort by ascending `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and non-archived copy summaries by `copyId`. Bookcase detail provisionally returns a single item in the same shape. An existing empty bookcase returns `200` with `shelves: []`. Malformed identifiers return `400 VALIDATION_ERROR`, and a well-formed UUID with no bookcase returns `404 BOOKCASE_NOT_FOUND`. Confirm the list pagination and detail shape with the frontend team.
+
+Section detail provisionally returns the section fields from the bookcase hierarchy, plus `bookcase: { bookcaseId, name }`, `shelf: { shelfId, shelfNumber }`, and `devices: { weightSensor, led }`. Each device entry contains its recorded `status` and nullable `lastSeenAt`, or is null when there is no non-retired assignment of that type. These fields describe recorded device information. Unknown measurements stay null, and copy summaries describe recorded assignments.
+
+Section copies provisionally uses the public copy-list item shape in section 9 with `items` and `nextCursor`. It lists non-archived copies assigned to the section in ascending `copyId` order and accepts `limit` (default 20, maximum 100) and a cursor issued for that section's copy list. An existing section with no active copies returns `200` with `items: []` and `nextCursor: null`. Malformed identifiers or query parameters return `400 VALIDATION_ERROR`. A well-formed UUID with no section returns `404 SECTION_NOT_FOUND`. Confirm the detail shape and copy-list pagination with the frontend team.
 
 ## 4. Book-copy location and LED control API
 

@@ -1,13 +1,15 @@
 import { sendError } from '../middleware/error-handler.js';
 import {
   bookcasesCursorScope, bookCopiesCursorScope, copiesCursorScope, decodeCursor, findBook,
-  findBookcase, findCopy, isInventoryId, listBookcases, listBookCopies, listBooks, listCopies,
+  findBookcase, findCopy, findSection, isInventoryId, listBookcases, listBookCopies,
+  listBooks, listCopies, listSectionCopies, sectionCopiesCursorScope,
 } from '../services/inventory.service.js';
 
 const catalogParameters = new Set(['q', 'limit', 'cursor']);
 const paginationParameters = new Set(['limit', 'cursor']);
 const copyListParameters = new Set([...paginationParameters, 'bookId', 'sectionId', 'status']);
 const copyStatuses = new Set(['available', 'borrowed', 'awaiting_borrower_name', 'archived']);
+const sectionDetailParameters = new Set();
 
 function invalidParameter(response, field, issue, message = 'Invalid inventory parameter.') {
   return sendError(response, 400, 'VALIDATION_ERROR', message, [{ field, issue }]);
@@ -131,4 +133,35 @@ export async function getBookcase(request, response) {
   const bookcase = await findBookcase(bookcaseId);
   if (bookcase === null) return sendError(response, 404, 'BOOKCASE_NOT_FOUND', 'Bookcase not found.');
   return response.status(200).json(bookcase);
+}
+
+function sendSectionResult(response, section) {
+  if (section === null) return sendError(response, 404, 'SECTION_NOT_FOUND', 'Section not found.');
+  return response.status(200).json(section);
+}
+
+export async function getSection(request, response) {
+  const { sectionId } = request.params;
+  if (!isInventoryId(sectionId)) return invalidParameter(response, 'sectionId', 'must be a UUID');
+
+  const issue = queryIssue(request.query, sectionDetailParameters);
+  if (issue) return invalidParameter(response, ...issue);
+
+  return sendSectionResult(response, await findSection(sectionId));
+}
+
+export async function getSectionCopies(request, response) {
+  const sectionId = request.params.sectionId.toLowerCase();
+  if (!isInventoryId(sectionId)) return invalidParameter(response, 'sectionId', 'must be a UUID');
+
+  const query = request.query;
+  const issue = queryIssue(query, paginationParameters);
+  if (issue) return invalidParameter(response, ...issue);
+
+  const afterCopyId = query.cursor === undefined ? undefined : decodeCursor(query.cursor, sectionCopiesCursorScope(sectionId));
+  if (afterCopyId === null) {
+    return invalidParameter(response, 'cursor', 'must be a valid copy cursor for this section');
+  }
+
+  return sendSectionResult(response, await listSectionCopies({ sectionId, limit: Number(query.limit ?? 20), afterCopyId }));
 }
