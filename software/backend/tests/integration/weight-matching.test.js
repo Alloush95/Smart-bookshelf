@@ -49,6 +49,7 @@ async function openBorrowing(copy, lifecycleStatus = 'borrowed', origin = copy.s
       }) },
     },
   });
+  await prisma.weightEventCopy.create({ data: { weightEventId: removalId, copyId: copy.copyId } });
   return prisma.borrowing.create({ data: {
     copyId: copy.copyId, removalEventId: removalId, lifecycleStatus, removedAt: earlierAt,
     ...(lifecycleStatus === 'borrowed' && { borrowerName: 'Private fixture name', confirmedAt: earlierAt }),
@@ -65,6 +66,7 @@ function match(reading, options = {}) {
 async function resetFixtures() {
   await prisma.$transaction([
     prisma.borrowing.deleteMany({ where: { copy: { bookId } } }),
+    prisma.weightEventCopy.deleteMany({ where: { copy: { bookId } } }),
     prisma.weightEvent.deleteMany({ where: { sectionId: { in: [local, foreign] } } }),
     prisma.registrationSession.deleteMany({ where: { sectionId: local } }),
     prisma.bookCopy.deleteMany({ where: { bookId } }),

@@ -217,7 +217,17 @@ Matching holds the detecting section and sensor locks via classification. Candid
 
 A complete unique removal commits the resolved event, one confirmed association and one pending borrowing per copy, copy status updates, the processed reading, and its measured weight as the new verified baseline together. Borrowing removal time is the measurement time. Event and baseline verification timestamps are the server resolution time. A future-skewed measurement defers until the server can verify it without assigning a future timestamp. The latest observed weight and timestamp are preserved, including a newer queued observation.
 
-A successful retry returns the original event and copy IDs as `already_resolved` after checking the persisted history. Ambiguity, incomplete searches, returns and blocked readings are left alone. There is no public resolver endpoint, and ingestion does not invoke it. See the [atomic removal contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-removal-resolution) for the remaining work.
+A successful retry returns the original event and copy IDs as `already_resolved` after checking the persisted history. Ambiguity, incomplete searches, returns and blocked readings leave records unchanged when presented to the removal resolver. See the [atomic removal contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-removal-resolution).
+
+### Internal atomic return resolution
+
+`resolveUniqueReturn` accepts a persisted reading only when a complete installation-wide search yields one original-section combination. Each existing loan must agree with the copy's status and have a resolved removal event in the detecting section with a confirmed association for that copy. Foreign, mixed-section, ambiguous and incomplete matches remain unresolved.
+
+Confirmed loans close as `returned`; pending loans close as `returned_unconfirmed`. Both retain their original borrower data and removal history. Copies become `available` without changing assignments. One transaction writes the return event, all confirmed associations, the loan closures, copy updates, processed reading, and measured baseline. Measurement time becomes `returnedAt` only if it follows removal and confirmation. A newer stable observation remains intact. Historical retries use `returnEventId` and leave any later loan alone.
+
+Both resolvers take advisory lock `(170024, 5)` before section, sensor, reading, copy and borrowing locks. This coordinates installation-wide candidate-set changes. Advisory lock waits are limited to two seconds, while local inventory locks use NOWAIT to avoid waiting on Locate. Ordinary ingestion and inventory reads do not take the advisory lock. Future borrower confirmation, registration, candidate selection, and administrative writers that affect detection eligibility need the same protocol.
+
+Return and removal resolution remain internal. Database write coordination does not order physical events from different sections. An unresolved or not-yet-processed removal may hide a competing return candidate, so live processing remains disabled. See the [atomic return contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-original-section-return-resolution).
 
 ### Backend work still required
 
@@ -290,6 +300,8 @@ Run `node --test tests/integration/weight-detection.test.js` serially in the sam
 Run `node --test tests/unit/weight-matching.test.js` for direct search tests and exhaustive reference comparisons. Run `node --test tests/integration/weight-matching.test.js` serially in the disposable PostgreSQL setup for actual copy and loan eligibility, cross-section candidates, and unchanged records.
 
 Run `node --test tests/integration/weight-resolution.test.js` in the same disposable setup for atomic removal, consistent inventory reads, concurrent retries, and forced late-stage rollback.
+
+Run `node --test tests/integration/weight-return.test.js` serially in the same setup for confirmed, unconfirmed, mixed returns, wrong-section protection, historical retries, cross-section contention, and rollback.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 

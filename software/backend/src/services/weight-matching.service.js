@@ -83,6 +83,10 @@ async function loadCandidates(transaction, sectionId, direction) {
                     AND loan.lifecycle_status::text = copy.status::text
                     AND removal.section_id = copy.section_id
                     AND removal.direction = 'removal' AND removal.resolution_status = 'resolved'
+                    AND (${direction} <> 'return' OR EXISTS (
+                      SELECT 1 FROM weight_event_copies
+                      WHERE weight_event_id = removal.weight_event_id AND copy_id = copy.copy_id
+                    ))
              END AS consistent
       FROM book_copies AS copy
       LEFT JOIN borrowings AS loan ON loan.copy_id = copy.copy_id AND loan.returned_at IS NULL
