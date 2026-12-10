@@ -2,6 +2,8 @@
 
 **Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public inventory reads in sections 2 through 4 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
 
+Implemented Phase 3 functionality includes effective device connectivity in section detail, public copy Locate, and controller authentication, heartbeat, command polling, and acknowledgement. These interfaces remain provisional. `GET /api/health` reports process liveness outside the versioned API.
+
 The PoC starts with one section and the MVP exercises at least one full shelf. The inventory reads currently include complete nested summaries. A collection page limits the number of parent resources, while response size also depends on the number of nested records. Keep complete summaries for the current scope and measure larger fixtures before proposing a different response shape or an index. A provisional search limit of 256 characters after trimming would cover typical title, author, and ISBN fragments. Enforcing the limit with a JSON `400 VALIDATION_ERROR` requires team confirmation.
 
 The current section detail rejects query parameters. Book, copy, bookcase, and copy-location details ignore them. Proposed policy for team approval is to reject unsupported and repeated parameters consistently across detail reads. Existing clients retain the current behavior until agreement.
@@ -175,9 +177,13 @@ The backend persists a `set_led` command for the section's LED with `{"state":"o
 
 `202` confirms a stored command and the assignment used to target it. It provides no evidence of LED execution or copy presence. Locate targets only the assigned section. Public section toggles, cross-section lights-off behavior, and maintenance controls still require team decisions.
 
+Public Locate assumes a controlled lab network. Deduplication limits outstanding commands per LED, but it does not prevent continuous successive requests after earlier commands finish or expire. Agree on a traffic policy before exposing the route more widely.
+
 **Unapproved proposals.** Current LED output and per-command frontend status are unavailable in the public reads. For live output, consider an optional LED-only report on the authenticated heartbeat, sampled from the controller's output state after local timeout logic. Acknowledgement can corroborate that firmware reported completing a timed operation. Output can change independently afterward. Persist a reported output state, its own server receipt time, and an ordering value only if the team approves a durable live output read. Missing or stale reports should produce `unknown`; connectivity or command state should never supply a substitute.
 
 For frontend Locate progress, consider a read keyed by the command ID returned by Locate. Expose a minimal status and deadline for that command, with an effective expired state for a queued or accepted row past the deadline. Avoid publishing section command history or hardware diagnostics. The same representation could be used after refresh or reconnect and with a future `command.status_changed` event. Both interfaces are proposals and are not implemented.
+
+An additive bookcase device summary, direct public section toggles, cross-section lights-off behavior, administrator all-off controls, and real-time notifications also remain unimplemented pending agreement on scope, access, and client behavior.
 
 ## 5. Weight events, borrowing confirmation, and public history
 
@@ -239,6 +245,8 @@ Every section reading comes from its one assigned weight sensor. The backend com
 `POST /devices/{deviceId}/heartbeat` responds with `200 OK`, for example `{ "deviceId": "22222222-2222-4222-8222-222222222222", "receivedAt": "2026-12-10T12:00:01Z" }`.
 
 **Phase 3 heartbeat implementation, provisional pending hardware-team confirmation.** Send `Authorization: Bearer <controller-token>` and `Content-Type: application/json`. The path and body use the same logical device UUID. A private credential belongs to one physical controller and authorizes only its provisioned logical device IDs. A controller reports each logical sensor or LED independently. Only `online` and `error` are accepted reports. Unknown fields are rejected. Optional `firmwareVersion` accepts 1–64 ASCII letters, digits, or `.+_-` characters, starting with a letter or digit. It is validated without persistence.
+
+A logical UUID listed under more than one controller credential is authorized under every listed credential. Avoid unintended overlaps. Use a single logical device owner for normal provisioning and confirm any required overlap policy before enforcing exclusivity.
 
 `reportedAt` uses UTC with a trailing `Z` and up to three fractional-second digits. Reports more than 30 seconds old or more than 5 seconds ahead of server receipt return `409 HEARTBEAT_STALE`. PostgreSQL stores the reported status and server-generated `lastSeenAt`. An earlier server receipt cannot overwrite a later one. Reports arriving out of client order within the accepted window can still change recorded status. The suggested interval is 10 seconds. Effective status is offline with no contact or contact older than 30 seconds. At exactly 30 seconds the report is still fresh. Existing inventory responses continue to expose recorded status. A disconnected device need not send an offline message, and connectivity provides no LED output evidence.
 
@@ -325,10 +333,14 @@ Send `{"status":"completed"}`, `{"status":"failed","failureReason":"LED executio
 | Stored status | New transitions | Retry behavior |
 |---|---|---|
 | `queued` | `accepted` before the deadline with more than the LED duration remaining; `expired` at or after the deadline | Completion or failure requires acceptance first. |
-| `accepted` | `completed` or `failed` before the deadline; `expired` at or after the deadline | Retrying `accepted` succeeds only while more than the LED duration remains. It preserves `acceptedAt`. |
+| `accepted` | `completed` from `acceptedAt + durationMs` until before the deadline; `failed` before the deadline; `expired` at or after the deadline | Retrying `accepted` succeeds only while more than the LED duration remains. It preserves `acceptedAt`. |
 | `completed`, `failed`, `expired` | None | Retrying the identical terminal outcome returns the original status even after the deadline. A failed retry must include the same trimmed reason. A different outcome, including a retry of acceptance, conflicts. |
 
 The existing Locate profile uses a 10-second LED duration and a 30-second command lifetime. The server checks time after acquiring the LED and command locks. At exactly `expiresAt`, a new execution-related acknowledgement is too late and `expired` is permitted. A rejected request leaves the command unchanged. An expired deadline makes queued work ineligible for polling and Locate conflict checks even when the row still has its earlier status. Acknowledgements use server-generated transition timestamps and preserve the original deadline.
+
+The first completion uses `durationMs` from the validated persisted command. Before `acceptedAt + durationMs` the server returns `409 COMMAND_COMPLETION_TOO_EARLY`. It may accept a failure immediately after acceptance. An identical terminal completion retry preserves the recorded result even after expiry.
+
+Polling evaluates eligibility with PostgreSQL time. Locate and acknowledgement use the Node.js process clock. Synchronize backend and database clocks and verify deadline and heartbeat freshness boundaries before split-host deployment. Clock skew can otherwise make those endpoints disagree near a boundary.
 
 The workflow is online heartbeat → public Locate → authenticated poll → successful acceptance → execute and shut off on the local timer → report completion or failure. Before switching on, firmware must confirm acceptance and verify enough time remains for both the timed operation and the final acknowledgement. Network delay can consume that margin after a successful acceptance. Firmware owns output timing and deduplicates by `commandId` so retrying a lost response never restarts the timer. `completed` is a firmware report that the timed operation finished, including automatic shutdown. A late outcome can be rejected despite actual operation. Neither acknowledgement nor deadline rejection verifies current LED output or copy presence. Acknowledgement does not refresh heartbeat or change recorded connectivity. A valid completion or failure can still be recorded while recorded heartbeat health is offline or error.
 
@@ -341,6 +353,7 @@ The workflow is online heartbeat → public Locate → authenticated poll → su
 | 409 | `DEVICE_ASSIGNMENT_CHANGED`, `COMMAND_UNSUPPORTED` | Section mismatch or unsupported command type or payload. |
 | 409 | `COMMAND_STATE_CONFLICT` | An invalid transition or a conflicting terminal outcome. |
 | 409 | `COMMAND_EXPIRED`, `COMMAND_NOT_EXPIRED`, `COMMAND_INSUFFICIENT_TIME` | Deadline passed, expiry reported prematurely, or insufficient time remains to accept execution. |
+| 409 | `COMMAND_COMPLETION_TOO_EARLY` | The persisted command duration has not elapsed since acceptance. |
 | 413 | `PAYLOAD_TOO_LARGE` | JSON request body exceeded the parser limit. |
 | 500 | `INTERNAL_ERROR` | Unexpected backend failure. |
 | 503 | `SERVICE_UNAVAILABLE` | Temporary database unavailability or invalid/missing provisioning. |

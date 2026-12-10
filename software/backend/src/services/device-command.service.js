@@ -30,7 +30,7 @@ export async function acknowledgeDeviceCommand(deviceId, commandId, status, fail
 
     const [command] = await transaction.$queryRaw`
       SELECT section_id AS "sectionId", type::text AS type, payload, status::text AS status,
-             expires_at AS "expiresAt", failure_reason AS "failureReason"
+             accepted_at AS "acceptedAt", expires_at AS "expiresAt", failure_reason AS "failureReason"
       FROM device_commands
       WHERE command_id = ${commandId}::uuid AND device_id = ${deviceId}::uuid
       FOR UPDATE
@@ -56,6 +56,11 @@ export async function acknowledgeDeviceCommand(deviceId, commandId, status, fail
       }
       if (status === 'accepted' && remaining <= locatePayload.durationMs) {
         return { error: 'COMMAND_INSUFFICIENT_TIME' };
+      }
+      if (status === 'completed') {
+        if (command.acceptedAt === null) return { error: 'COMMAND_STATE_CONFLICT' };
+        const earliestCompletion = command.acceptedAt.getTime() + command.payload.durationMs;
+        if (now.getTime() < earliestCompletion) return { error: 'COMMAND_COMPLETION_TOO_EARLY' };
       }
       if (command.status === status) return result;
     }

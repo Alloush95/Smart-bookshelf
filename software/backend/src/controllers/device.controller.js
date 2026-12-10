@@ -16,6 +16,7 @@ const acknowledgementErrors = {
   COMMAND_EXPIRED: [409, 'The command deadline has passed.'],
   COMMAND_NOT_EXPIRED: [409, 'The command deadline has not passed.'],
   COMMAND_INSUFFICIENT_TIME: [409, 'Insufficient time remains to execute the timed command.'],
+  COMMAND_COMPLETION_TOO_EARLY: [409, 'The timed command duration has not elapsed since acceptance.'],
 };
 const utcTimestamp = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/;
 

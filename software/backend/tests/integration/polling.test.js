@@ -318,7 +318,11 @@ test('simulated heartbeat, Locate, poll, acknowledgement, completion, replay and
   assertAcknowledgement(await acknowledge(commandId, { status: 'accepted' }), commandId, 'accepted');
   assert.deepEqual(await readCommand(commandId), accepted);
 
-  t.mock.timers.enable({ apis: ['Date'], now: accepted.acceptedAt.getTime() + queued.payload.durationMs });
+  t.mock.timers.enable({ apis: ['Date'], now: accepted.acceptedAt.getTime() + 1 });
+  const premature = await acknowledge(commandId, { status: 'completed' });
+  assertError(premature, 409, 'COMMAND_COMPLETION_TOO_EARLY');
+  assert.deepEqual(await readCommand(commandId), accepted);
+  t.mock.timers.setTime(accepted.acceptedAt.getTime() + queued.payload.durationMs);
   const completion = await acknowledge(commandId, { status: 'completed' });
   assertAcknowledgement(completion, commandId, 'completed');
   const completed = await readCommand(commandId);
@@ -331,15 +335,16 @@ test('simulated heartbeat, Locate, poll, acknowledgement, completion, replay and
   assert.equal(next.status, 202);
   assert.notEqual((await next.json()).commandId, commandId);
   assert.deepEqual(await readCommand(commandId), completed);
-  t.diagnostic(JSON.stringify({ led, queued, acceptance: acceptance.body, acceptedAt: accepted.acceptedAt,
+  t.diagnostic(JSON.stringify({ led, queued, acceptance: acceptance.body, acceptedAt: accepted.acceptedAt, premature,
     completion: completion.body, completedAt: completed.completedAt }));
 });
 
-test('accepted commands can fail even with a faulted heartbeat and exact failure replay preserves history', async () => {
+test('accepted commands can fail before the duration elapses with a faulted heartbeat and preserve exact replay', async (t) => {
   const command = await prisma.deviceCommand.create({ data: commandData({ status: 'accepted' }) });
   await prisma.device.update({ where: { deviceId: led }, data: { status: 'error' } });
   const before = await snapshotApplicationRows(guard);
   const failed = { status: 'failed', failureReason: 'LED execution failed' };
+  t.mock.timers.enable({ apis: ['Date'], now: command.acceptedAt.getTime() + 1 });
   assertAcknowledgement(await acknowledge(command.commandId, failed), command.commandId, 'failed');
   const stored = await readCommand(command.commandId);
   assert.ok(stored.failedAt >= command.acceptedAt && stored.failedAt.getTime() <= Date.now());
@@ -355,12 +360,38 @@ test('accepted commands can fail even with a faulted heartbeat and exact failure
 test('completion remains eligible with offline heartbeat and exact terminal replay survives expiry', async (t) => {
   const command = await prisma.deviceCommand.create({ data: commandData({ status: 'accepted' }) });
   await prisma.device.update({ where: { deviceId: led }, data: { status: 'offline' } });
+  t.mock.timers.enable({ apis: ['Date'], now: command.acceptedAt.getTime() + command.payload.durationMs + 1 });
   assertAcknowledgement(await acknowledge(command.commandId, { status: 'completed' }), command.commandId, 'completed');
   const completed = await readCommand(command.commandId);
-  t.mock.timers.enable({ apis: ['Date'], now: command.expiresAt });
+  t.mock.timers.setTime(command.expiresAt.getTime());
   assertAcknowledgement(await acknowledge(command.commandId, { status: 'completed' }), command.commandId, 'completed');
   assertError(await acknowledge(command.commandId, { status: 'accepted' }), 409, 'COMMAND_STATE_CONFLICT');
   assert.deepEqual(await readCommand(command.commandId), completed);
+});
+
+test('completion rejects one millisecond before minimum duration and succeeds exactly at it', async (t) => {
+  const command = await prisma.deviceCommand.create({ data: commandData({ status: 'accepted' }) });
+  const earliest = command.acceptedAt.getTime() + command.payload.durationMs;
+  t.mock.timers.enable({ apis: ['Date'], now: earliest - 1 });
+  const before = await snapshotApplicationRows(guard);
+  assertError(await acknowledge(command.commandId, { status: 'completed' }), 409, 'COMMAND_COMPLETION_TOO_EARLY');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  t.mock.timers.setTime(earliest);
+  assertAcknowledgement(await acknowledge(command.commandId, { status: 'completed' }), command.commandId, 'completed');
+  assert.deepEqual(await readCommand(command.commandId), {
+    ...command, status: 'completed', completedAt: new Date(earliest),
+  });
+});
+
+test('first completion at or after expiry is rejected without changing an accepted command', async (t) => {
+  const command = await prisma.deviceCommand.create({ data: commandData({ status: 'accepted' }) });
+  const deadline = command.expiresAt.getTime();
+  t.mock.timers.enable({ apis: ['Date'], now: deadline });
+  const before = await snapshotApplicationRows(guard);
+  assertError(await acknowledge(command.commandId, { status: 'completed' }), 409, 'COMMAND_EXPIRED');
+  t.mock.timers.setTime(deadline + 1);
+  assertError(await acknowledge(command.commandId, { status: 'completed' }), 409, 'COMMAND_EXPIRED');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
 });
 
 test('acknowledgement deadlines are strict and expiry is allowed exactly at the boundary', async (t) => {
@@ -428,7 +459,7 @@ test('the acknowledgement API rejects invalid payloads, ownership and section mi
   assert.deepEqual(await snapshotApplicationRows(guard), before);
 });
 
-test('concurrent acceptance, Locate, and conflicting terminal reports preserve a single outcome', async () => {
+test('concurrent acceptance, Locate, and conflicting terminal reports preserve a single outcome', async (t) => {
   const command = await prisma.deviceCommand.create({ data: commandData() });
   const body = { status: 'accepted' };
   const [locate, ...replies] = await Promise.all([
@@ -439,6 +470,7 @@ test('concurrent acceptance, Locate, and conflicting terminal reports preserve a
   else assertError({ status: locate.status, body: await locate.json() }, 409, 'LED_COMMAND_IN_PROGRESS');
   for (const reply of replies) assertAcknowledgement(reply, command.commandId, 'accepted');
   const accepted = await readCommand(command.commandId);
+  t.mock.timers.enable({ apis: ['Date'], now: accepted.acceptedAt.getTime() + command.payload.durationMs });
   const reports = [{ status: 'completed' }, { status: 'failed', failureReason: 'Output fault' }];
   const outcomes = await Promise.all(reports.map((report) => acknowledge(command.commandId, report)));
   assert.deepEqual(outcomes.map((outcome) => outcome.status).sort(), [200, 409]);

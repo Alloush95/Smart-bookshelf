@@ -2,7 +2,7 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The Express application serves `GET /api/health` and public inventory reads for books, copies, assigned copy locations, bookcases, and sections. These reads follow the provisional shapes in [API_CONTRACT.md](../../docs/API_CONTRACT.md). Other routes and workflows in the contract are planned.
+The Express application serves `GET /api/health` and ten public inventory endpoints for books, copies, assigned copy locations, bookcases, and sections. Section detail includes effective device connectivity. Phase 3 implements public copy Locate and controller-authenticated heartbeat, LED command polling, and command acknowledgement. The [API contract](../../docs/API_CONTRACT.md) marks provisional behavior and future interfaces.
 
 `GET /api/health` reports process liveness. It does not check database readiness. On SIGINT or SIGTERM, the server stops accepting connections, allows up to five seconds for HTTP requests to finish, then closes any remaining HTTP connections and disconnects Prisma. Shutdown has a ten-second overall deadline. Server-side HTTP errors emit a diagnostic with the error code and the same request ID returned to the caller.
 
@@ -20,6 +20,8 @@ Phase 3 implements `POST /api/v1/devices/{deviceId}/heartbeat`. HTTP REST, beare
    ```
 
 3. Configure the private server environment variable `SMART_BOOKSHELF_DEVICE_CONTROLLERS` with a JSON array, for example `[{"tokenDigest":"<64-character SHA-256 hex digest>","deviceIds":["22222222-2222-4222-8222-222222222222"]}]`. Replace all placeholders and use the exact logical UUIDs. Add more UUIDs to the same entry for a controller with multiple devices. Add entries for other controllers. Keep the token and digest configuration out of Git and logs. Restart the backend after provisioning, rotation, or revocation. Missing or invalid configuration disables hardware authentication while inventory and health still work.
+
+If a logical UUID appears in multiple entries, each listed controller is authorized to act for it. Avoid unintended overlaps. Provision one owner per logical device for normal operation. Agree with the hardware team on any temporary overlap needed for handover or credential rotation before making exclusivity a configuration rule.
 
 From the local lab host, with the server running and the token still in `$controllerToken`, send a fresh report using a provisioned test device:
 
@@ -47,6 +49,8 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/copies/$copyId
 
 `202 Accepted` returns `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. The provisional command requests a 10-second LED duration and expires 30 seconds after issuance. Sequential and concurrent requests for the same LED reuse its equivalent live queued command without extending expiry. An accepted or incompatible live command yields `409 LED_COMMAND_IN_PROGRESS`. Expired and completed commands remain in history.
 
+The public Locate policy assumes a controlled lab network. Deduplication limits outstanding commands for each LED, but successive requests can queue new commands after earlier commands finish or expire. Review the intended exposure and agree on a traffic policy before wider deployment.
+
 Malformed input yields `400 VALIDATION_ERROR`, missing or archived copies yield `404 COPY_NOT_FOUND`, and unavailable copies or LEDs yield the documented `409` errors. A queued command provides no evidence of physical illumination. See the [Locate contract](../../docs/API_CONTRACT.md#phase-3-locate-implementation) for the full error list and provisional policies.
 
 ## Device command polling
@@ -62,6 +66,8 @@ The proposed response has an `items` array with up to 20 queued, unexpired Locat
 
 Keep heartbeat reporting separate from polling. An offline or faulted LED receives `409 LED_UNAVAILABLE`. Retry transport and temporary service failures with backoff and jitter. Check provisioning on authentication or authorization failures. Duplicate polls can return the same command ID. Firmware must deduplicate and honor expiry. A GET changes neither command lifecycle nor LED state. See the [command polling contract](../../docs/API_CONTRACT.md#phase-3-command-polling-implementation) for full HTTP and JSON examples and error codes.
 
+Keep the backend and PostgreSQL host clocks synchronized. Polling compares deadlines against PostgreSQL time. Locate and acknowledgement use the Node.js process clock. Clock skew can cause disagreement around expiry or heartbeat freshness. Verify synchronization and exercise the boundary before deploying the backend and database on separate hosts.
+
 ## Device command acknowledgement
 
 After an authenticated online heartbeat, queue Locate for a copy assigned to that LED and retrieve its command by authenticated polling. Set `$commandId` to the returned UUID, then acknowledge acceptance using the same controller credential:
@@ -75,6 +81,8 @@ Invoke-RestMethod -Method Post -Uri $ackUri -Headers $headers -ContentType 'appl
 A `200` returns `commandId` and the recorded `status`. Accepted commands disappear from polling. Once firmware confirms acceptance and sufficient remaining time, it may start the timed LED operation. After successful automatic shutdown, report `{"status":"completed"}` to the same URL. Report `{"status":"failed","failureReason":"LED execution failed"}` for a known failure, or `{"status":"expired"}` once the server deadline has elapsed. Use generic reasons without private values or logs.
 
 Retry a lost response with the same body. Terminal retries preserve the original result. An acceptance retry does not extend the deadline and stops succeeding when the remaining time is insufficient. Deduplicate physical execution by command ID. A successful response records the device's report and does not establish current LED output. Heartbeats remain independent. See the [acknowledgement contract](../../docs/API_CONTRACT.md#phase-3-command-acknowledgement-implementation) for the provisional transition matrix, deadlines, and error codes.
+
+The first completion is eligible from `acceptedAt + durationMs` through the instant before `expiresAt`, using the validated stored payload. An earlier completion returns `409 COMMAND_COMPLETION_TOO_EARLY` and leaves the row unchanged. At the hard deadline a first completion returns `409 COMMAND_EXPIRED`. Failure may be reported before the timer would elapse. An identical completed retry still succeeds after expiry. Elapsed time is a consistency check on the report. It provides no physical output evidence.
 
 ## Public book catalog
 
