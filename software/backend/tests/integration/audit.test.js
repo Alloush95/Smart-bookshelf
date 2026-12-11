@@ -69,7 +69,7 @@ test('write-based host suites reject development and marker override URLs before
   }
 });
 
-test('shutdown finishes an in-flight HTTP request and closes the listener', async () => {
+test('shutdown finishes an in-flight HTTP request and closes an active SSE stream and listener', async () => {
   const appUrl = new URL('../../src/app.js', import.meta.url).href;
   const serverUrl = new URL('../../src/server.js', import.meta.url).href;
   const { stdout, stderr } = await runNode(process.execPath, ['--input-type=module', '-e', `
@@ -86,8 +86,13 @@ test('shutdown finishes an in-flight HTTP request and closes the listener', asyn
     });
     await import(${JSON.stringify(serverUrl)});
     if (!listener.listening) await once(listener, 'listening');
-    const response = await fetch('http://127.0.0.1:' + listener.address().port + '/shutdown-fixture');
+    const origin = 'http://127.0.0.1:' + listener.address().port;
+    const events = await fetch(origin + '/api/v1/events', { signal: AbortSignal.timeout(2000) });
+    assert.equal(events.status, 200);
+    assert.equal(events.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+    const response = await fetch(origin + '/shutdown-fixture');
     assert.equal(await response.text(), 'finished');
+    assert.equal(await events.text(), ': connected\\n\\nretry: 3000\\n\\n');
     console.log('request drained');
   `], { env: { ...process.env, DATABASE_URL: '' }, timeout: 5000 });
   assert.match(stdout, /request drained/);

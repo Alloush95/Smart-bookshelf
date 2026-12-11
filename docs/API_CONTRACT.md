@@ -190,7 +190,7 @@ An additive bookcase device summary, direct public section toggles, cross-sectio
 | Method and path | Access | Purpose |
 |---|---|---|
 | `GET /borrowings/pending` | **Public** | Retrieve outstanding removal detections, including unique pending borrowings and unresolved removal candidates. Persists in the shared database across refresh/reconnect. |
-| `POST /weight-events/{weightEventId}/select-copies` | Public | Select the matching combination of physical copies for an ambiguous removal. |
+| `POST /weight-events/{weightEventId}/select-copies` | Public | Select one persisted combination of physical copies for an ambiguous removal. Implemented. |
 | `POST /borrowings/{borrowingId}/confirm` | Public | Add the mandatory borrower name to the existing pending borrowing. |
 | `GET /borrowings/{borrowingId}` | Public | Read a borrowing lifecycle record. |
 | `GET /borrowings/history` | Public | Read public borrowing history; supports `copyId`, `from`, `to`, `limit`, and `cursor`. |
@@ -201,11 +201,29 @@ Weight events have a separate `resolutionStatus`: `awaiting_candidate_selection`
 
 For a uniquely matched removal combination, create one pending borrowing record per detected physical copy, all linked to the same `weightEventId` and `removedAt`; change each copy's status to `awaiting_borrower_name`. For an ambiguous removal, the public selects one matching combination; resolving the event then creates one pending borrowing record per selected copy. Each copy can have only one open borrowing at a time. Confirmation requires a non-empty `borrowerName`, updates the existing record, sets `confirmedAt`, and changes that copy's status to `borrowed`. It must not create another borrowing.
 
+`POST /borrowings/{borrowingId}/confirm` is implemented as a public write. Supply a borrowing UUID, no query parameters, and an `application/json` object containing only `borrowerName`. Surrounding whitespace is trimmed. Unicode names are supported. Blank names, control characters, bidi formatting controls, and names above the provisional limit of 120 Unicode code points are rejected with `400 VALIDATION_ERROR`. The development name is self-reported, and public deployment requires privacy approval.
+
+Confirmation takes the same transaction-scoped advisory lock as weight resolution, then the section and sensor locks and deterministic inventory locks. The transaction verifies the original resolved removal and copy association, and commits the server timestamp, name, and both status changes together. A fresh confirmation defers while queued readings, unresolved events, unsafe sensor evidence, active registration, or reconciliation make the ordering uncertain. A return that commits first closes the pending loan as usual. A later valid return closes a confirmed loan as `returned`. The database can enforce ordering against persisted evidence. Readings that have yet to arrive remain a live hardware integration limitation.
+
 Automatically process a return only if the matching copy (or uniquely matched combination of copies) is unambiguous **and** the weight increase is detected in each copy's original assigned section. If a copy appears to return in another section, flag the event for review, leave the borrowing open, and do not change the copy status or assigned `sectionId`. Ambiguous or unmatched returns also require review and must not automatically change copy status.
 
 If a uniquely matched copy returns to its original section before the borrower name is supplied, the backend automatically closes the existing pending borrowing, preserves `removedAt`, leaves `confirmedAt` null, sets `returnedAt`, and changes the copy status to `available`. The lifecycle value for that record is `returned_unconfirmed`. For a confirmed loan, a matching return in the original section sets `returnedAt`, closes the borrowing, and changes the copy to `available`; its `sectionId` remains unchanged. Borrowing lifecycle values are not BookCopy statuses.
 
-`GET /borrowings/pending` remains the durable source of truth after refresh or lost real-time connection. Its `items` can contain a `type: "borrowing"` entry for a uniquely matched removal combination (one item per copy), or `type: "weight_event"` for an ambiguous/unmatched removal. Public borrowing history includes borrower names as shown in the V4.2 prototype; this public exposure is intentional and should be reviewed before deployment.
+`GET /borrowings/pending` is implemented as a public, read-only feed under `/api/v1`. Its response and pagination conventions remain provisional for team review. The feed reads durable PostgreSQL records and works after refresh or reconnect. It includes one `type: "borrowing"` item per open copy awaiting a borrower name, plus `type: "weight_event"` items for removals in `awaiting_candidate_selection`, `unmatched`, or `awaiting_admin_resolution`. Public borrowing history and its borrower-name policy are separate from this feed.
+
+The only query parameters are `limit` (integer from 1 to 100, default 20) and `cursor` (opaque continuation returned by this endpoint). The feed sorts by `removedAt` descending, then places borrowings before weight events for equal timestamps, then sorts by the item UUID ascending. The event time is the persisted reading's measurement time. `nextCursor` is null at the end of the feed. A page reads one database snapshot. Start again from page one on refresh, reconnect, or a relevant mutation because membership can change between requests. Unsupported or repeated query parameters, invalid limits, and malformed cursors return `400 VALIDATION_ERROR` in the shared error envelope.
+
+Only `awaiting_candidate_selection` events with valid persisted evidence expose candidate combinations. Review-only or inconsistent evidence has `candidateCombinations: []`. The client should offer a selection action only when the status and the nonempty list both permit it. Candidate snapshots describe the options persisted at detection. The implemented selection endpoint revalidates eligibility and candidate evidence. This read leaves inventory, readings, events, borrowings, and the processing queue untouched.
+
+`GET /borrowings/{borrowingId}` is implemented as a public, read-only lookup. Supply a borrowing UUID with no query parameters. It returns `200 OK` and `Cache-Control: no-store` for any existing lifecycle, including archived copies. A malformed UUID or unsupported query returns `400 VALIDATION_ERROR`. A valid UUID with no borrowing returns `404 BORROWING_NOT_FOUND`.
+
+The provisional detail response includes the original removal event ID as `weightEventId`, current catalog metadata, and the stored lifecycle values. It includes `awaiting_borrower_name`, `borrowed`, `returned`, `returned_unconfirmed`, and `cancelled`. Missing names and timestamps remain null. The response omits internal cancellation and archive fields, historical location, and the return event ID. The development contract exposes the stored, self-reported borrower name. Obtain team privacy approval before deploying public borrower-name visibility.
+
+`GET /borrowings/history` is implemented as a public, read-only list of borrowing records in all five lifecycle statuses, including archived copies. Unresolved events without loans do not appear. Each item uses the borrowing details projection and current catalog metadata. The development borrower-name policy and deployment privacy requirement also apply here. Responses use `Cache-Control: no-store`.
+
+The provisional filters are `copyId` (physical copy UUID), `from` (inclusive) and `to` (exclusive) on `removedAt`, plus `limit` (1–100, default 20) and `cursor`. Dates require a valid calendar timestamp written as `YYYY-MM-DDTHH:mm:ss[.SSS]Z`, with one to three fractional digits if supplied and uppercase `Z`. When both bounds are present, `from` must precede `to`. Unsupported or repeated query parameters, invalid ranges, and invalid or mismatched cursors return `400 VALIDATION_ERROR`.
+
+History sorts by `removedAt` descending, then `borrowingId` ascending. Continue with the opaque `nextCursor` and the same normalized filters. You may change the page size. Each page reads a single database snapshot, and records can change between requests. Restart at page one after relevant changes. An empty result, including one for an unknown valid copy UUID, returns `200 OK` with `{"items":[],"nextCursor":null}`.
 
 ## 6. Hardware weight readings and device commands
 
@@ -315,7 +333,7 @@ The transaction writes one resolved return event and one confirmed copy associat
 
 `returnedAt` uses measurement time and must be at or after removal and, for a confirmed loan, confirmation. An earlier time blocks resolution. Event and baseline verification timestamps use server resolution time. A future-skewed reading defers until verification time can be at or after measurement and receipt. Failure rolls back the full operation. A consistent retry uses the original `returnEventId` relationships and returns `already_resolved` without closing a newer borrowing or changing the baseline.
 
-Both resolvers acquire the same transaction-scoped PostgreSQL advisory lock before section, sensor, reading, and local inventory locks. The lock prevents a removal or return in another section from changing the eligible loan set during matching. For a unique local return, direct and queue-driven resolution both acquire the other section locks without waiting and apply the foreign evidence checks below. Advisory contention is bounded, and busy local copy or borrowing locks defer without waiting, including locks held by Locate. Unrelated inventory reads and ordinary ingestion do not acquire this advisory lock. Future borrower confirmation, registration, candidate selection, or administrative writes that can affect detection eligibility must take the same advisory lock before section locks and follow the existing lock order.
+Both resolvers acquire the same transaction-scoped PostgreSQL advisory lock before section, sensor, reading, and local inventory locks. The lock prevents a removal or return in another section from changing the eligible loan set during matching. For a unique local return, direct and queue-driven resolution both acquire the other section locks without waiting and apply the foreign evidence checks below. Advisory contention is bounded, and busy local copy or borrowing locks defer without waiting, including locks held by Locate. Unrelated inventory reads and ordinary ingestion do not acquire this advisory lock. Borrower confirmation and candidate selection use the same advisory lock before section locks. Future registration and administrative writers that affect detection eligibility must follow that lock protocol.
 
 Serializing these writes does not establish physical sequence across sensors. An unresolved or not-yet-processed removal elsewhere could add a plausible candidate after a return is matched. Keep live processing disabled until that condition is addressed or conservatively handled. The matching limits and calibration thresholds remain provisional.
 
@@ -334,7 +352,7 @@ The event stores the verified baseline, the selected reading's measured weight, 
 
 Recording an event marks its source reading `processed`, meaning detection is complete and the event is durable. Resolution is tracked separately by the event status. No confirmed associations, inventory changes, loan changes, baseline advancement, or observation changes occur. A consistent replay returns `already_recorded` with the original event ID and status. Replays preserve candidate evidence and timestamps. Unique matches, insignificant changes, and blocked conditions leave records unchanged. Baseline, inventory, and continuity problems must be addressed before matching can proceed.
 
-Later readings can still queue and update the latest trustworthy observation. The unresolved event blocks normal matching against the held baseline. Fresh writes through direct resolvers and the queue also reject unanchored processed evidence and queued evidence from another sensor assignment. Public candidate selection is Phase 5. Administrative resolution and reconciliation are Phase 6.
+Later readings can still queue and update the latest trustworthy observation. The unresolved event blocks normal matching against the held baseline. Fresh writes through direct resolvers and the queue also reject unanchored processed evidence and queued evidence from another sensor assignment. Public candidate selection is implemented in Phase 5. Administrative resolution and reconciliation remain Phase 6 work.
 
 ### Phase 4 internal ordered queue processing
 
@@ -504,29 +522,71 @@ Registration state values such as `awaiting_baseline`, `awaiting_book`, `awaitin
 
 ## 8. Real-time events
 
-**Real-time transport is unresolved. SSE at `GET /events` and Socket.IO are proposed alternatives** for backend-to-frontend updates, pending team approval. Hardware communication is separate (section 6). The selected transport should support reconnect; events notify clients but do not replace persisted API resources.
+**Server-Sent Events (SSE) is the selected backend-to-frontend notification transport.** The implemented public stream is `GET /api/v1/events`. It accepts no query parameters and returns `200 OK`, `Content-Type: text/event-stream; charset=utf-8`, and `Cache-Control: no-store, no-transform`. Headers are flushed immediately. The stream starts with `: connected` and `retry: 3000` frames, and sends a `: keep-alive` comment every 15 seconds. Frames use UTF-8 and are followed by a blank line. The initial limits are 32 concurrent subscribers per process and 512 bytes per event frame. Excess connections return `429 EVENT_STREAM_FULL`. During shutdown, new streams return `503 EVENT_STREAM_UNAVAILABLE` while the listener remains available, and existing streams end. Slow clients are disconnected on write backpressure.
 
-The frontend subscribes on app load. No prior search is needed to show a removal, and the frontend also fetches `GET /borrowings/pending` on load/reconnect so events missed while disconnected are recovered.
+Subscribe once at application scope and fetch pending borrowings and relevant inventory on every connection and reconnection. Refresh affected REST resources on `borrowing.pending` and after successful REST mutations. If a notification arrives during a refresh, refresh again after the first request finishes. Treat disconnected data as potentially stale, and close `EventSource` when disposing of the subscription. PostgreSQL and the REST resources are authoritative. Delivery is best effort within one process. Event IDs, `Last-Event-ID` replay, and durable notification history are unavailable.
+
+For the implemented REST workflow, refresh pending borrowings, details or history, and inventory after a mutation or reconnect. The loopback simulator permits the local Vite origins `http://localhost:5173` and `http://127.0.0.1:5173`. Its transport wrapper answers browser `OPTIONS` preflights for selection and confirmation with `204`, allowing `POST` and the `Content-Type` request header. Other origins, preflight methods, and request headers are denied. Preflight does not reach application handlers or touch the database. See the [simulator HTTP walkthrough](../software/backend/README.md#interactive-hardware-simulator).
 
 | Event | When | Minimum data |
 |---|---|---|
-| `removal.detected` | A stable weight decrease indicates a removal | `weightEventId`, `sectionId`, `removedAt`, `resolutionStatus`, `candidateCombinations` of `copyId` values |
-| `borrowing.pending` | A unique removal creates a pending borrowing | `borrowingId`, `copyId`, `removedAt`, `lifecycleStatus` |
-| `borrowing.confirmed` | Borrower name confirms an existing pending record | `borrowingId`, `copyId`, `confirmedAt` |
-| `copy.returned` | An unambiguous return closes a borrowing | `borrowingId`, `copyId`, `sectionId`, `returnedAt` |
-| `weight-event.resolution-required` | A removal is ambiguous/unmatched, or a return is not unambiguous | `weightEventId`, `sectionId`, `direction`, `resolutionStatus`, `candidateCombinations` |
-| `registration.completed` | The measured registration creates a copy | `registrationId`, `copyId`, `registeredWeight` |
-| `inventory.updated` | Known copy/section inventory changes | `sectionId`, affected `copyId` values |
-| `device.status_changed` | A device goes online/offline or reports an error | `deviceId`, `sectionId`, status |
-| `command.status_changed` | A device command changes state | `commandId`, status |
+| `borrowing.pending` | Implemented. One notification per newly created pending borrowing after an automatically resolved unique removal or a fresh public candidate selection commits. | `borrowingId`, `copyId`, `weightEventId` |
+| `borrowing.confirmed` | Implemented. One notification after borrower confirmation commits the transition from `awaiting_borrower_name` to `borrowed`. | `borrowingId`, `copyId` |
+| `copy.returned` | Implemented. One notification per closed borrowing after an automatic return commits. Multiple-copy returns emit frames in copy ID order. | `borrowingId`, `copyId`, `sectionId` |
+| `weight-event.resolution-required` | Implemented. One notification after a new unresolved event and its source reading's processed status commit. | `weightEventId`, `sectionId`, `direction`, `resolutionStatus` |
 
-Example SSE frame:
+On `borrowing.pending`, refresh pending borrowings and relevant inventory. On `borrowing.confirmed` and `copy.returned`, refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Treat the notifications as invalidation hints and read the current state from REST. `copy.returned` carries the original borrowing ID, copy ID, and validated return section ID. It covers both `returned` and `returned_unconfirmed`, including mixed multi-copy returns.
+
+`weight-event.resolution-required` supports `removal` and `return` with `unmatched` or `awaiting_admin_resolution`, and `removal` with `awaiting_candidate_selection`. Administrator review includes ambiguous returns, suspected wrong-section returns, and incomplete searches. Historical retries, duplicate reading deliveries, rolled-back operations, and operations that stop before recording an event stay silent. A candidate selection that commits emits `borrowing.pending` for the newly created loans.
+
+On an unresolved removal notification, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Get offered combinations from that pending response and enable selection only when it supplies an eligible choice. SSE carries no candidate evidence. On an unresolved return notification, clients can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrative retrieval and resolution of unresolved events belong to Phase 6.
+
+### Phase 5 frontend refresh matrix
+
+Phase 5 retains the four implemented events. `inventory.updated` is deferred until a separate inventory invalidation requirement is demonstrated. `removal.detected` is outside the Phase 5 implementation.
+
+| Event | Pending feed | Borrowing detail | Borrowing history | Book catalog | Copy details and lists | Section inventory | Bookcase inventory |
+|---|---|---|---|---|---|---|---|
+| `borrowing.pending` | Refresh | Invalidate the affected loan | Invalidate relevant history | Refresh availability and copy summaries | Refresh affected copy and status-filtered lists | Refresh affected section | Invalidate affected hierarchy |
+| `borrowing.confirmed` | Refresh | Refresh affected loan | Invalidate relevant history | Refresh displayed copy status | Refresh affected copy and status-filtered lists | Refresh displayed copy status | Invalidate displayed copy summaries |
+| `copy.returned` | Refresh | Refresh the original loan | Invalidate relevant history | Refresh availability and copy summaries | Refresh affected copy and status-filtered lists | Refresh the supplied section | Invalidate affected hierarchy |
+| `weight-event.resolution-required` | Refresh for removal. A return can show a generic notice. | No loan invalidation | No loan invalidation | No availability invalidation | Refresh when showing the section measurement | Refresh the supplied section | Invalidate if showing the section measurement |
+
+Use one application-scoped `EventSource`. Attach handlers before taking the REST snapshot on `open`, and repeat that snapshot on reconnect. If the UI fetched before `open`, reconcile again on `open`. Treat each frame as resource invalidation and refresh affected resources after successful REST mutations as well. Deduplicate resource keys within a multi-copy burst, permit one fetch in flight per key, and run a trailing fetch if that key was invalidated during its request. Restart affected paginated collections at page one. Mark disconnected or failed reads as potentially stale. The single-process stream is best effort, and a missed frame during an uninterrupted connection has no guaranteed immediate recovery.
+
+Stable ingestion can update `currentWeightGrams` and `weightMeasuredAt` before resolution, including insignificant changes and readings queued behind an unresolved event. Heartbeats can update recorded device `status` and `lastSeenAt`. Section REST derives `effectiveStatus` at read time, so elapsed time alone can make a device offline. These telemetry changes emit no Phase 5 SSE. A healthy stream can therefore coexist with stale telemetry. Browser EventSource integration and rendering are separate verification work.
+
+Later notification proposals include `removal.detected`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
+
+Express can dispatch HEAD to a GET handler. `HEAD /api/v1/events` returns `405 Method Not Allowed` with `Allow: GET` and does not allocate a subscription.
+
+Example SSE frames
 
 ```text
-id: event-uuid
 event: borrowing.pending
-data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","removedAt":"2026-12-10T12:00:02Z","lifecycleStatus":"awaiting_borrower_name"}
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","weightEventId":"weight-event-uuid"}
+
 ```
+
+```text
+event: borrowing.confirmed
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
+
+```
+
+```text
+event: copy.returned
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-uuid"}
+
+```
+
+```text
+event: weight-event.resolution-required
+data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction":"removal","resolutionStatus":"awaiting_candidate_selection"}
+
+```
+
+In the simulator, `EventSource` can open `http://127.0.0.1:3000/api/v1/events` from either of the two allowed local Vite origins. Production access remains same-origin pending separate deployment configuration. CORS controls browser access; it does not authenticate callers. Device communication remains separate, and real-hardware automatic weight processing remains disabled.
 
 ## 9. Request and response JSON examples
 
@@ -724,8 +784,9 @@ After adding one book:
       "type": "borrowing",
       "borrowingId": "borrowing-uuid",
       "copyId": "copy-uuid",
+      "weightEventId": "resolved-removal-uuid",
       "book": { "bookId": "book-uuid", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
-      "removedAt": "2026-12-10T12:00:02Z",
+      "removedAt": "2026-12-10T12:01:02.000Z",
       "confirmedAt": null,
       "returnedAt": null,
       "lifecycleStatus": "awaiting_borrower_name"
@@ -735,17 +796,13 @@ After adding one book:
       "weightEventId": "weight-event-uuid",
       "sectionId": "section-b-uuid",
       "direction": "removal",
-      "removedAt": "2026-12-10T12:01:00Z",
+      "removedAt": "2026-12-10T12:01:00.000Z",
       "resolutionStatus": "awaiting_candidate_selection",
       "candidateCombinations": [
         [
           { "copyId": "copy-2", "bookId": "book-2", "title": "Example Title" }
         ],
         [
-          { "copyId": "copy-3", "bookId": "book-3", "title": "Another Title" }
-        ],
-        [
-          { "copyId": "copy-2", "bookId": "book-2", "title": "Example Title" },
           { "copyId": "copy-3", "bookId": "book-3", "title": "Another Title" }
         ]
       ]
@@ -755,11 +812,13 @@ After adding one book:
 }
 ```
 
-The list is backed by persisted records, not only an in-memory event stream.
+The response above illustrates the item fields. With no outstanding records the endpoint returns `200 OK` and `{"items":[],"nextCursor":null}`.
 
 ### Select a candidate copy for an ambiguous removal (public)
 
 `POST /weight-events/weight-event-uuid/select-copies`
+
+Supply an event UUID, no query parameters, and an `application/json` object containing only `copyIds`. The array accepts 1–24 UUIDs, up to the existing matching candidate cap. IDs are compared case-insensitively as an unordered set, and duplicates are invalid.
 
 ```json
 { "copyIds": ["copy-2", "copy-3"] }
@@ -797,6 +856,24 @@ The list is backed by persisted records, not only an in-memory event stream.
 
 Each selected copy becomes `awaiting_borrower_name` and receives its own pending borrowing record linked to the shared weight event; selection does not supply or imply a borrower name. Confirm each borrowing with a mandatory name.
 
+The selection transaction uses the shared resolution advisory lock, section and sensor locks, source reading and event locks, and deterministic inventory locks. The accepted set must be one complete stored choice for an `awaiting_candidate_selection` removal. Under lock the backend revalidates the baseline and stream, compares the stored sets with a complete bounded search using current registered weights and tolerances, and checks current selected copy and book identities. It rejects incomplete searches and evidence that has changed. Detection-time tolerances and per-candidate weights are not separately persisted. Keep tolerances stable while events are unresolved. If changes produce the same complete choices, the current evidence check cannot establish which settings were used at detection.
+
+The transaction writes the confirmed associations, pending loans, copy statuses, resolved event timestamp, and verified baseline together. It preserves the full candidate list, the processed source reading, and newer observations. Copy IDs and borrowing summaries sort by copy UUID. Responses use `Cache-Control: no-store`. The same set retried after selection returns `200 OK` with the original loan IDs and their current persisted lifecycle values, even after return. A different set conflicts. Automatic unique resolutions remain ineligible for public selection.
+
+After success, refresh the pending feed, borrowing details or history, and affected inventory. To resume later queued readings in the controlled simulator, use its existing `process` command. The HTTP handler does not drain the queue. Failed follow-up processing leaves the selection committed. Live recovery still requires an approved hardware progress and retry policy. The response and retry conventions remain provisional for team review.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid event UUID, query parameters, or JSON payload. |
+| 404 | `WEIGHT_EVENT_NOT_FOUND` | A valid UUID does not identify a weight event. |
+| 409 | `WEIGHT_EVENT_NOT_SELECTABLE` | The event is ineligible for public selection. |
+| 409 | `WEIGHT_EVENT_INCONSISTENT` | Stored event, reading, or historical resolution evidence is inconsistent. |
+| 409 | `SELECTION_NOT_OFFERED` | The requested set is not a complete stored option. |
+| 409 | `SELECTION_CONFLICT` | A different option already resolved the event. |
+| 409 | `SELECTION_UNSAFE` | Current section or stream evidence blocks safe resolution. |
+| 409 | `CANDIDATE_EVIDENCE_CHANGED` | Stored choices no longer agree with current matching or inventory evidence. |
+| 503 | `SELECTION_LOCK_BUSY` | A required lock is busy. Retry the same request. |
+
 ### Confirm an existing pending borrowing (public)
 
 `POST /borrowings/borrowing-uuid/confirm`
@@ -819,7 +896,17 @@ Each selected copy becomes `awaiting_borrower_name` and receives its own pending
 }
 ```
 
-An empty or whitespace-only name returns `400`. Repeating a confirmation for the same record must not create a duplicate borrowing.
+This response uses `Cache-Control: no-store`. Repeating the same trimmed name for an open confirmed loan returns `200` with its original `confirmedAt`. Refresh the pending feed, borrowing detail or history, and affected inventory after success. These retry and conflict conventions remain provisional for team review.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid UUID, query parameters, or JSON payload. |
+| 404 | `BORROWING_NOT_FOUND` | A valid UUID does not identify a borrowing. |
+| 409 | `BORROWER_NAME_CONFLICT` | The open confirmed loan already has a different name. |
+| 409 | `BORROWING_NOT_CONFIRMABLE` | The borrowing has already been returned or cancelled. |
+| 409 | `BORROWING_INCONSISTENT` | The borrowing, original removal, or copy is inconsistent. |
+| 409 | `CONFIRMATION_DEFERRED` | Section evidence needs processing or review before confirmation can safely commit. |
+| 503 | `BORROWING_LOCK_BUSY` | A required lock is busy. Retry the same request. |
 
 ### Return before name confirmation / return after confirmation
 
@@ -856,20 +943,44 @@ Example cross-section review event:
 }
 ```
 
+### Public borrowing details
+
+`GET /borrowings/264f2817-cc39-4ee5-803f-28dff35d4c95`
+
+```json
+{
+  "borrowingId": "264f2817-cc39-4ee5-803f-28dff35d4c95",
+  "copyId": "ec47e078-bc22-4bf8-a0ee-436579a2b331",
+  "weightEventId": "9e26064e-27b2-43fa-9801-eec7836a1a46",
+  "book": {
+    "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
+    "title": "The Left Hand of Darkness",
+    "author": "Ursula K. Le Guin",
+    "isbn": "9780441478125"
+  },
+  "borrowerName": null,
+  "removedAt": "2026-12-10T12:00:02.000Z",
+  "confirmedAt": null,
+  "returnedAt": "2026-12-10T12:10:00.000Z",
+  "lifecycleStatus": "returned_unconfirmed"
+}
+```
+
 ### Public borrowing history
 
-`GET /borrowings/history?limit=1`
+`GET /borrowings/history?copyId=ec47e078-bc22-4bf8-a0ee-436579a2b331&from=2026-12-10T00:00:00Z&to=2026-12-11T00:00:00Z&limit=1`
 
 ```json
 {
   "items": [
     {
       "borrowingId": "borrowing-uuid",
-      "copyId": "copy-uuid",
+      "copyId": "ec47e078-bc22-4bf8-a0ee-436579a2b331",
+      "weightEventId": "removal-event-uuid",
       "book": { "bookId": "book-uuid", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
       "borrowerName": "Alex Morgan",
-      "removedAt": "2026-12-10T12:00:02Z",
-      "confirmedAt": "2026-12-10T12:05:00Z",
+      "removedAt": "2026-12-10T12:00:02.000Z",
+      "confirmedAt": "2026-12-10T12:05:00.000Z",
       "returnedAt": null,
       "lifecycleStatus": "borrowed"
     }

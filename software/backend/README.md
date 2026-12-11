@@ -145,6 +145,42 @@ For example, a device can return `{"status":"online","effectiveStatus":"offline"
 
 `GET /api/v1/sections/{sectionId}/copies` lists non-archived copies assigned to that section in the shared public-copy format. It returns `items` and `nextCursor`, sorts by ascending `copyId`, and takes `limit` from 1 to 100 (default 20) and a cursor specific to the section. An existing section with no active copies returns an empty page. Invalid input returns `400 VALIDATION_ERROR`, and a missing section returns `404 SECTION_NOT_FOUND`. Unknown measurements stay null regardless of assigned copies. The section detail shape and copy pagination are provisional pending frontend agreement.
 
+### Pending borrowings
+
+`GET /api/v1/borrowings/pending` is a public, read-only PostgreSQL feed for outstanding removals. Each open copy awaiting a borrower name has its own `borrowing` item with its `weightEventId`, book metadata and lifecycle timestamps. A `weight_event` item shows a removal requiring candidate selection or review. Review-only and invalid candidate evidence return an empty `candidateCombinations` array. The list excludes return events, terminal removal events and borrowings outside `awaiting_borrower_name`.
+
+The provisional response is `{"items":[],"nextCursor":null}` when empty. Requests accept `limit` from 1 to 100 (default 20) and an opaque `cursor` from this feed. Results sort newest removal first, then borrowing items before event items, then by UUID within each type. Invalid or repeated parameters return `400 VALIDATION_ERROR`. Begin at page one on refresh, reconnect, or a relevant mutation. This API reads persisted state without invoking queue processing. [Mixed JSON example](../../docs/API_CONTRACT.md#retrieve-pending-removals-after-page-loadreconnect-public)
+
+Run `node --test --test-concurrency=1 tests/integration/pending-borrowings.test.js` from `software/backend` with the disposable PostgreSQL test configuration.
+
+### Borrowing details
+
+`GET /api/v1/borrowings/{borrowingId}` reads one persisted borrowing by UUID, including `awaiting_borrower_name`, `borrowed`, `returned`, `returned_unconfirmed`, and `cancelled` records. A borrowing remains available after its copy is archived. The provisional response includes `borrowingId`, `copyId`, the removal `weightEventId`, `book` with `bookId`, `title`, `author` and `isbn`, `borrowerName`, `removedAt`, `confirmedAt`, `returnedAt`, and `lifecycleStatus`. Names and timestamps stay null where the record has no value.
+
+The route returns `200` with `Cache-Control: no-store`, `400 VALIDATION_ERROR` for invalid UUIDs or any query parameters, and `404 BORROWING_NOT_FOUND` for an unknown valid UUID. The development response exposes the self-reported borrower name. Obtain privacy approval before public deployment. The existing borrowing integration suite covers this route and the pending feed. [JSON example](../../docs/API_CONTRACT.md#public-borrowing-details)
+
+### Borrowing history
+
+`GET /api/v1/borrowings/history` lists persisted loans in all five lifecycle statuses, including loans for archived copies. It returns `{"items":[],"nextCursor":null}` when no loans match. Each item uses the borrowing details fields, including the original removal `weightEventId` and current book metadata. Responses use `Cache-Control: no-store`. Public visibility of self-reported borrower names and the response conventions are provisional. Obtain privacy approval before public deployment.
+
+Filter by physical copy UUID with `copyId`, or by `removedAt` with inclusive `from` and exclusive `to`. Use a valid UTC timestamp with trailing `Z`, seconds, and up to three fractional digits. If both bounds are supplied, `from` must be earlier. The page size defaults to 20 with a maximum of 100. Use the same normalized filters when passing a returned `nextCursor`. Invalid or repeated parameters return `400 VALIDATION_ERROR`. Rows sort by newest removal first, then borrowing UUID ascending. Each page is read in one PostgreSQL snapshot. Restart pagination after relevant changes.
+
+Example request and response are in the [API contract](../../docs/API_CONTRACT.md#public-borrowing-history). Run the history tests with the pending and detail tests from `software/backend` using `node --test --test-concurrency=1 tests/integration/pending-borrowings.test.js` on disposable PostgreSQL.
+
+### Borrower name confirmation
+
+`POST /api/v1/borrowings/{borrowingId}/confirm` accepts `{"borrowerName":"Alex Morgan"}` as JSON with no query parameters. The backend trims surrounding whitespace and accepts Unicode names. The provisional limit is 120 Unicode code points. A blank name, disallowed controls, extra fields, or malformed ID returns `400 VALIDATION_ERROR`. The server sets `confirmedAt` and changes the existing borrowing and copy to `borrowed` in one transaction. Success returns `200` with `Cache-Control: no-store`. An identical retry with the trimmed name preserves the original timestamp while the loan remains open.
+
+Confirmation uses the shared resolution locks. Queued or unsafe evidence can return `409 CONFIRMATION_DEFERRED` until the section is processed or reviewed. A terminal borrowing, a different name, or inconsistent provenance also returns a conflict. Lock contention returns retryable `503 BORROWING_LOCK_BUSY`. After success, refresh pending removals, borrowing details or history, and inventory. Borrower names are self-reported. Public deployment requires privacy approval. See the [confirmation contract](../../docs/API_CONTRACT.md#confirm-an-existing-pending-borrowing-public) for the exact response and error codes.
+
+### Ambiguous removal copy selection
+
+`POST /api/v1/weight-events/{weightEventId}/select-copies` takes `{"copyIds":["<copy UUID>"]}` and no query parameters. Supply 1–24 distinct UUIDs from one complete offered removal combination. Case and array order do not affect selection. The backend verifies the stored evidence, current matching candidates, sensor stream and verified baseline under the shared resolution locks. It resolves the existing event, creates one pending loan per selected copy, and advances the baseline to the persisted measurement in the same transaction. The original options and any newer observed weight are preserved.
+
+The first selection returns `201`. An identical retry returns `200` with the original borrowing IDs and their persisted lifecycle values. Both use `Cache-Control: no-store`. Invalid requests return `400`, missing events return `404`, conflicts return `409`, and busy locks return retryable `503 SELECTION_LOCK_BUSY`. Refresh pending removals, borrowing reads, and inventory after success. The response and retry conventions are provisional. [Confirmation, retry and error examples](../../docs/API_CONTRACT.md#select-a-candidate-copy-for-an-ambiguous-removal-public)
+
+In the simulator, run `process` after the HTTP selection to continue eligible queued readings. The selection commits before that queue attempt. Keep the matching and noise tolerances stable while an event remains unresolved because detection-time tolerances are not stored separately. Live automatic processing remains disabled.
+
 ## Model responsibilities
 
 The schema defines 14 models:
@@ -225,7 +261,7 @@ A successful retry returns the original event and copy IDs as `already_resolved`
 
 Confirmed loans close as `returned`; pending loans close as `returned_unconfirmed`. Both retain their original borrower data and removal history. Copies become `available` without changing assignments. One transaction writes the return event, all confirmed associations, the loan closures, copy updates, processed reading, and measured baseline. Measurement time becomes `returnedAt` only if it follows removal and confirmation. A newer stable observation remains intact. Historical retries use `returnEventId` and leave any later loan alone.
 
-Both resolvers take advisory lock `(170024, 5)` before section, sensor, reading, copy and borrowing locks. This coordinates installation-wide candidate-set changes. Advisory lock waits are limited to two seconds, while local inventory locks use NOWAIT to avoid waiting on Locate. Ordinary ingestion and inventory reads do not take the advisory lock. Future borrower confirmation, registration, candidate selection, and administrative writers that affect detection eligibility need the same protocol.
+Both resolvers take advisory lock `(170024, 5)` before section, sensor, reading, copy and borrowing locks. This coordinates installation-wide candidate-set changes. Advisory lock waits are limited to two seconds, while local inventory locks use NOWAIT to avoid waiting on Locate. Ordinary ingestion and inventory reads do not take the advisory lock. Borrower confirmation and candidate selection already follow this protocol. Future registration and administrative writers that affect detection eligibility must use it as well.
 
 Return and removal resolution remain internal. Database write coordination does not order physical events from different sections. An unresolved or not-yet-processed removal may hide a competing return candidate, so live processing remains disabled. See the [atomic return contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-original-section-return-resolution).
 
@@ -235,7 +271,7 @@ Return and removal resolution remain internal. Database write coordination does 
 
 Complete matches retain nested candidate summaries in deterministic order. Return candidates include the original section ID for review. Unmatched and incomplete searches store empty lists. The event stores the selected measured weight and exact delta, with a server detection time and null resolution time. The reading becomes `processed` to indicate durable detection. Event resolution and confirmed copy associations are separate. A verified retry preserves the event ID, evidence, and timestamps. The transaction preserves inventory, borrowings, observations, and the verified baseline.
 
-Later stable readings still queue, and the unresolved event blocks matching. Public candidate selection and administrative resolution remain Phase 5 and Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
+Later stable readings still queue, and the unresolved event blocks matching. Public candidate selection is implemented in Phase 5. Administrative resolution remains Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
 
 ### Internal ordered queue processing
 
@@ -252,7 +288,7 @@ Database constraints do **not** implement these workflows or invariants:
 - Enforcing exactly two sections per shelf. Unique position/side constraints do not prevent a shelf from having fewer sections.
 - Validate that the selected baseline reading is stable, fresh, from the correct section and sensor, and agrees with the stored baseline weight. Validate reading, event, section, and copy associations in the same transaction that changes inventory or advances the baseline.
 - Section-level transactional locking for matching, registration, and reconciliation.
-- Live integration of the existing matcher and queue, user-facing candidate selection in Phase 5, and reconciliation in Phase 6.
+- Live integration of the existing matcher and queue, plus reconciliation in Phase 6.
 - Borrowing creation, mandatory-name confirmation, return/cancellation processing, and copy-status transitions.
 - Registration lifecycle and baseline initialization/advancement; reconciliation procedures.
 - Confirm device and sensor identity and the scope of sequence numbers across device restarts and replacement. Test freshness, ordering, and replay handling using the agreed rules. The database deduplicates a repeated message ID for one device; equal sequences with distinct message IDs are possible.
@@ -260,7 +296,7 @@ Database constraints do **not** implement these workflows or invariants:
 - Enforce append-only audit history through runtime permissions or SQL protections. Allowlist snapshot fields and write administrative corrections and their audit records in the same transaction.
 - Before deployment, provision a least-privilege application role separately from database bootstrap and migration authority. The local Compose bootstrap role is a superuser.
 
-Hardware HTTP versus MQTT, frontend SSE versus Socket.IO, authentication/provisioning, and physical hardware identity/sequence decisions remain unresolved. Do not treat the API contract’s proposed routes or business rules as implemented behavior.
+SSE is the selected frontend notification transport. Hardware HTTP versus MQTT, authentication/provisioning, and physical hardware identity and sequence decisions remain unresolved. The API contract distinguishes implemented notification behavior from later proposals.
 
 ## Fresh-clone setup
 
@@ -373,11 +409,125 @@ In the simulator terminal, enter `status`, `remove A`, `remove B`, `return A`, a
 
 `retry` resends exactly the pending payload after an uncertain delivery. Until a valid receipt arrives, the simulator holds the sequence and the proposed physical change. A validation rejection leaves the prior state unchanged. `process` attempts queued processing again without another reading. Unresolved events still block subsequent processing. The simulated controller holds its pending request in memory for the session. The hardware team still needs to validate persistent counters and journal recovery on Arduino.
 
-For frontend development, use the base URL printed at startup, ordinarily `http://127.0.0.1:3000/api/v1`. The current React shell has no API client or base URL setting. A client can use the existing books, copies, bookcases, sections, and copy-location reads at that base. The simulator allows those browser requests from the local Vite origins `http://localhost:5173` and `http://127.0.0.1:5173`. Locate requires a provisioned LED, which this weight fixture does not include. Borrower confirmation, pending-borrowing and history APIs remain Phase 5 work. To inspect the running API from a second PowerShell window:
+For frontend development, use the base URL printed at startup, ordinarily `http://127.0.0.1:3000/api/v1`. The current React shell has no API client or base URL setting. Browser requests from `http://localhost:5173` and `http://127.0.0.1:5173` can read inventory and borrowing resources. The simulator handles browser `OPTIONS` preflights for the confirmation and selection JSON `POST` routes with `Content-Type`. Other origins, preflight methods, and headers are denied. Preflight handling leaves the database untouched. The ordinary backend and device authentication are unchanged.
+
+Use two terminals for a complete confirmed borrowing. In the simulator terminal, start from the default fixture and enter:
+
+```text
+status
+remove A
+```
+
+In the second PowerShell terminal, use the reported API base and the pending loan ID:
 
 ```powershell
-Invoke-RestMethod 'http://127.0.0.1:3000/api/v1/books'
+$api = 'http://127.0.0.1:3000/api/v1'
+$pending = Invoke-RestMethod "$api/borrowings/pending"
+$loan = $pending.items | Where-Object type -eq 'borrowing' | Select-Object -First 1
+$nameBody = @{ borrowerName = 'Alex Fixture' } | ConvertTo-Json
+Invoke-RestMethod "$api/borrowings/$($loan.borrowingId)/confirm" -Method Post -ContentType 'application/json' -Body $nameBody
+Invoke-RestMethod "$api/borrowings/$($loan.borrowingId)"
+Invoke-RestMethod "$api/copies/$($loan.copyId)"
 ```
+
+The detail and copy now show `borrowed`. In the simulator terminal enter `return A` and `status`. The copy is available and the verified baseline returns to 1,400 g. In the PowerShell terminal:
+
+```powershell
+Invoke-RestMethod "$api/borrowings/history?copyId=$($loan.copyId)"
+Invoke-RestMethod "$api/borrowings/pending"
+Invoke-RestMethod "$api/copies/$($loan.copyId)"
+```
+
+To exercise an ambiguous removal, start a separate disposable simulator session with `$env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS = '100'` and enter `remove B`. The controlled tolerance makes A and B offered alternatives. Fetch `/borrowings/pending`, display the stored choices, and submit one full set of IDs matching the simulated movement:
+
+```powershell
+$event = (Invoke-RestMethod "$api/borrowings/pending").items | Where-Object type -eq 'weight_event' | Select-Object -First 1
+$event.candidateCombinations | ConvertTo-Json -Depth 4
+# From the displayed choices, copy the UUID for Book B.
+$chosenCopyId = Read-Host 'Book B copy UUID'
+$selectionBody = @{ copyIds = @($chosenCopyId) } | ConvertTo-Json
+Invoke-RestMethod "$api/weight-events/$($event.weightEventId)/select-copies" -Method Post -ContentType 'application/json' -Body $selectionBody
+Invoke-RestMethod "$api/borrowings/pending"
+```
+
+Confirm the new loan before entering `return B` for a confirmed return. To exercise a return received before selection, enter `return B` while the event is unresolved, select B, then enter `process` in the simulator. The queued return can close the loan as `returned_unconfirmed`. Clear the controlled tolerance override after exiting with `Remove-Item Env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS`.
+
+Refresh pending, detail or history, and affected inventory after a mutation or reconnect. Retry a lost response with the same name or selected set. For busy locks, retry after a delay. For deferred confirmation, process or review the blocking evidence, then refresh. For a conflict, refetch the current state before offering another action. These reads recover durable state independently of the SSE connection. The simulator has no LED fixture, and real-hardware automatic processing remains disabled. Use fictional names during development. Public borrower-name exposure requires privacy approval before deployment.
+
+##### Subscribe to simulator notifications
+
+Open `GET /api/v1/events` and enter `remove A` in the simulator. The stream returns `200` with `text/event-stream; charset=utf-8` and `Cache-Control: no-store, no-transform`. It starts with a connection comment and `retry: 3000`, then sends a keep-alive comment every 15 seconds. A new unique removal emits one `borrowing.pending` frame per new loan, after commit, with only `borrowingId`, `copyId`, and `weightEventId`. These settings are initial tuning values. Streams share one heartbeat timer and are capped at 32 per process. Busy streams return `429`; backpressured clients are disconnected. `HEAD /api/v1/events` returns `405` with `Allow: GET` without opening a stream. The backend and simulator close subscriptions on shutdown before draining HTTP and disconnecting Prisma.
+
+For browser integration, use one application-scoped subscription. The [event-to-resource matrix](../../docs/API_CONTRACT.md#phase-5-frontend-refresh-matrix) identifies which REST views to refresh. The example below groups active views into one refresh. For targeted refreshes, keep the same dirty and in-flight state per resource key, combine keys from multi-copy bursts, and run a trailing fetch for keys invalidated during an active request. Restart affected paginated collections at page one. Refresh on initial connection, reconnect, and successful REST mutations. Keep stale data marked when disconnected or when a read fails. The current React shell has no verified EventSource integration.
+
+```js
+const stream = new EventSource('http://127.0.0.1:3000/api/v1/events');
+let dirty = false;
+let fetching = false;
+let disposed = false;
+
+async function refresh() {
+  dirty = true;
+  if (fetching || disposed) return;
+  fetching = true;
+  try {
+    while (dirty && !disposed) {
+      dirty = false;
+      await refreshFromRest();
+    }
+  } catch {
+    markDataStale();
+  } finally {
+    fetching = false;
+  }
+}
+
+stream.addEventListener('open', refresh);
+stream.addEventListener('borrowing.pending', refresh);
+stream.addEventListener('borrowing.confirmed', refresh);
+stream.addEventListener('copy.returned', refresh);
+stream.addEventListener('weight-event.resolution-required', refresh);
+stream.addEventListener('error', () => markDataStale());
+
+function dispose() {
+  disposed = true;
+  stream.close();
+}
+```
+
+Each connection and reconnection triggers a fresh REST read. Fresh public candidate selections also emit one `borrowing.pending` frame per new loan after commit with the same payload as automatically resolved unique removals. Refresh pending borrowings and affected inventory for either source.
+
+A fresh borrower confirmation emits one `borrowing.confirmed` frame after the loan and copy commit as borrowed. The public frame contains only the borrowing and copy IDs.
+
+```text
+event: borrowing.confirmed
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
+
+```
+
+An automatic return emits one `copy.returned` frame per closed loan after commit, in copy ID order. Confirmed and unconfirmed returns use the same event, including when a single return contains both. The payload identifies the original borrowing, copy, and validated return section.
+
+```text
+event: copy.returned
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-uuid"}
+
+```
+
+Use the confirmation and return events as invalidation hints to refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Read the loan's current lifecycle from REST.
+
+A newly recorded unresolved event emits one `weight-event.resolution-required` frame after the event and processed source reading commit. The payload contains the persisted event ID, section ID, direction, and resolution status. Both `removal` and `return` support `unmatched` and `awaiting_admin_resolution`. Public `awaiting_candidate_selection` applies to removals.
+
+```text
+event: weight-event.resolution-required
+data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction":"removal","resolutionStatus":"awaiting_candidate_selection"}
+
+```
+
+For unresolved removals, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Use only the candidate combinations offered by the pending response. For unresolved returns, a connected client can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrative retrieval and resolution of unresolved events belong to Phase 6.
+
+Phase 5 retains the four documented SSE events. Inventory-wide and raw removal notifications are outside this workflow. A healthy stream can coexist with stale telemetry. Stable readings can update currentWeightGrams and weightMeasuredAt without a notification. Heartbeats update device status and lastSeenAt, while effectiveStatus can change on a REST read as contact ages. These changes have no Phase 5 SSE trigger.
+
+PostgreSQL and REST remain authoritative. Retries, duplicate readings, rolled-back transactions, and operations that stop before recording an event stay silent. A successful candidate selection emits `borrowing.pending` for newly created loans. Notifications are best effort and offer no replay. Inventory, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
 
 Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
 

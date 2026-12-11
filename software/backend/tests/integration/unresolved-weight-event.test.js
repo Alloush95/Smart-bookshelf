@@ -3,7 +3,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { matchQueuedWeightReading } from '../../src/services/weight-matching.service.js';
+import { processWeightQueue } from '../../src/services/weight-queue.service.js';
 import { recordUnresolvedWeightEvent, resolveUniqueRemoval } from '../../src/services/weight-resolution.service.js';
+import { publishWeightEventResolutionRequired } from '../../src/services/event-stream.service.js';
+import { assertEventHandshake, openEventStream, readResolutionRequiredFrame } from './event-stream.js';
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
@@ -21,6 +24,43 @@ process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = JSON.stringify([{
 const { app } = await import('../../src/app.js');
 const { prisma, disconnectDatabase } = await import('../../src/config/database.js');
 let http;
+
+const origin = () => `http://127.0.0.1:${http.address().port}`;
+
+async function subscribe(t) {
+  const stream = await openEventStream(origin());
+  t.after(() => stream.close());
+  await assertEventHandshake(stream);
+  return stream;
+}
+
+async function assertQuiet(t, ...streams) {
+  t.mock.timers.tick(15_000);
+  for (const stream of streams) assert.equal(await stream.read(), ': keep-alive');
+}
+
+async function pending() {
+  const response = await fetch(origin() + '/api/v1/borrowings/pending');
+  assert.equal(response.status, 200);
+  return (await response.json()).items;
+}
+
+async function assertCommittedFrame(t, stream, event) {
+  const frame = await readResolutionRequiredFrame(stream, event);
+  await assertQuiet(t, stream);
+  t.diagnostic(JSON.stringify({ unresolvedSseEvidence: { scenario: t.name, frame } }));
+}
+
+async function assertSelectionUnavailable(t, stream, event) {
+  const before = await snapshotApplicationRows(guard);
+  const response = await fetch(`${origin()}/api/v1/weight-events/${event.weightEventId}/select-copies`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ copyIds: [id(30)] }),
+  });
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error.code, 'WEIGHT_EVENT_NOT_SELECTABLE');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await assertQuiet(t, stream);
+}
 
 function readingData(sectionId, sequence, weightGrams, extra = {}) {
   const measuredAt = new Date(baselineAt.getTime() + (sequence - 10) * 1000);
@@ -152,16 +192,36 @@ test('complete individual-versus-pair ambiguity records all exact physical-copy 
     currentWeightGrams: 777, weightMeasuredAt: new Date(reading.measuredAt.getTime() + 1000),
   } });
   const before = await snapshotApplicationRows(guard);
-  const results = await Promise.all(Array.from({ length: 5 }, () => record(reading)));
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const [first, second] = await Promise.all([subscribe(t), subscribe(t)]);
+  const recording = Promise.all(Array.from({ length: 5 }, () => record(reading)));
+  const frame = await first.read();
+  const [item] = await pending();
+  assert.equal(item.type, 'weight_event');
+  assert.deepEqual(item.candidateCombinations, [[candidate(20), candidate(21)], [candidate(22)]]);
+  assert.equal(await readResolutionRequiredFrame(second, item), frame);
+  const results = await recording;
   const result = results.find(({ outcome }) => outcome === 'recorded');
   const event = await verifyEvent(reading, result, {
     direction: 'removal', status: 'awaiting_candidate_selection', delta: '-800.125',
     candidates: [[candidate(20), candidate(21)], [candidate(22)]],
   }, before);
+  assert.equal(item.weightEventId, event.weightEventId);
   for (const duplicate of results.filter((item) => item !== result)) {
     assert.deepEqual(duplicate, { ...result, outcome: 'already_recorded' });
   }
   await assertNoWrite(reading, { ...result, outcome: 'already_recorded' });
+  const snapshot = await snapshotApplicationRows(guard);
+  const replay = await fetch(`${origin()}/api/v1/devices/${reading.deviceId}/readings`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      readingId: reading.deviceMessageId, deviceId: reading.deviceId, sectionId: local, sensorId: reading.sensorId,
+      weightGrams: 699.875, stable: true, sequence: Number(reading.sequence), measuredAt: reading.measuredAt.toISOString(),
+    }),
+  });
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).readingId, reading.readingId);
+  assert.deepEqual(await snapshotApplicationRows(guard), snapshot);
   const section = await prisma.section.findUniqueOrThrow({ where: { sectionId: local } });
   assert.equal(section.currentWeightGrams.toString(), '777');
   assert.equal(section.baselineWeightGrams.toString(), '1500');
@@ -173,28 +233,57 @@ test('complete individual-versus-pair ambiguity records all exact physical-copy 
     candidateCombinations: [[candidate(20)]],
   } });
   await assertNoWrite(reading, { outcome: 'blocked', reason: 'EXISTING_UNRESOLVED_EVENT_INCONSISTENT' });
+  await assertQuiet(t, first, second);
+  t.diagnostic(JSON.stringify({ unresolvedSseEvidence: { scenario: 'ambiguous removal', frame, pending: item } }));
 });
 
-test('equal-weight copies of one title stay distinct and later HTTP readings queue behind the unresolved event', async (t) => {
+test('a healthy stream observes unresolved events while measurements and device health update silently', async (t) => {
   await addCopy(20, 350);
   await addCopy(21, 350);
-  const reading = await addReading(local, 11, 1150);
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: baselineAt.getTime() + 1000 });
+  const stream = await subscribe(t);
+  const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const sectionState = async () => {
+    const response = await fetch(`${origin()}/api/v1/sections/${local}`);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  async function ingest(sequence, weightGrams) {
+    const measuredAt = new Date().toISOString();
+    const response = await fetch(`${origin()}/api/v1/devices/${id(5)}/readings`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({
+        readingId: `telemetry-${sequence}`, deviceId: id(5), sectionId: local, sensorId: 'scale-a',
+        weightGrams, stable: true, sequence, measuredAt,
+      }),
+    });
+    assert.equal(response.status, 201);
+    const receipt = await response.json();
+    assert.equal(receipt.processingStatus, 'queued');
+    const state = await sectionState();
+    assert.equal(state.currentWeightGrams, weightGrams);
+    assert.equal(state.weightMeasuredAt, measuredAt);
+    assert.ok(state.copies.every(({ status }) => status === 'available'));
+    return prisma.weightReading.findUniqueOrThrow({ where: { readingId: receipt.readingId } });
+  }
+
+  const insignificance = await ingest(11, 1498);
+  await assertQuiet(t, stream);
+  const noChange = await processWeightQueue({ sectionIds: [local] });
+  assert.deepEqual(noChange.processed.map(({ readingId, outcome }) => [readingId, outcome]),
+    [[insignificance.readingId, 'no_change']]);
+  assert.equal((await sectionState()).currentWeightGrams, 1498);
+  await assertQuiet(t, stream);
+
+  const reading = await ingest(12, 1150);
+  await assertQuiet(t, stream);
   const before = await snapshotApplicationRows(guard);
   const event = await verifyEvent(reading, await record(reading), {
     direction: 'removal', status: 'awaiting_candidate_selection', delta: '-350',
     candidates: [[candidate(20)], [candidate(21)]],
   }, before);
-  t.mock.timers.enable({ apis: ['Date'], now: reading.receivedAt.getTime() + 1000 });
-  const response = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/devices/${id(5)}/readings`, {
-    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      readingId: 'later-reading', deviceId: id(5), sectionId: local, sensorId: 'scale-a',
-      weightGrams: 800, stable: true, sequence: 12, measuredAt: new Date().toISOString(),
-    }),
-  });
-  assert.equal(response.status, 201);
-  const receipt = await response.json();
-  const later = await prisma.weightReading.findUniqueOrThrow({ where: { readingId: receipt.readingId } });
+  await readResolutionRequiredFrame(stream, event);
+  const later = await ingest(13, 800);
   assert.equal(later.processingStatus, 'queued');
   const section = await prisma.section.findUniqueOrThrow({ where: { sectionId: local } });
   assert.equal(section.currentWeightGrams.toString(), '800');
@@ -203,16 +292,46 @@ test('equal-weight copies of one title stay distinct and later HTTP readings que
   assert.equal(matched.reason, 'WEIGHT_EVENT_UNRESOLVED');
   await assertNoWrite(later, { outcome: 'blocked', reason: 'WEIGHT_EVENT_UNRESOLVED' });
   assert.equal(await prisma.weightEvent.count(), 1);
-  t.diagnostic(JSON.stringify({ unresolvedEvidence: { eventId: event.weightEventId, receipt, blocked: matched.reason } }));
+  await assertQuiet(t, stream);
+
+  const beforeHeartbeat = (await sectionState()).devices.weightSensor;
+  assert.equal(beforeHeartbeat.lastSeenAt, null);
+  assert.equal(beforeHeartbeat.effectiveStatus, 'offline');
+  const receivedAt = new Date();
+  const heartbeat = await fetch(`${origin()}/api/v1/devices/${id(5)}/heartbeat`, {
+    method: 'POST', headers: auth,
+    body: JSON.stringify({ deviceId: id(5), reportedAt: receivedAt.toISOString(), status: 'error' }),
+  });
+  assert.equal(heartbeat.status, 200);
+  await heartbeat.json();
+  const fresh = (await sectionState()).devices.weightSensor;
+  assert.deepEqual(fresh, { status: 'error', effectiveStatus: 'error', lastSeenAt: receivedAt.toISOString() });
+  await assertQuiet(t, stream);
+  t.mock.timers.setTime(receivedAt.getTime() + 30_000);
+  assert.deepEqual((await sectionState()).devices.weightSensor, fresh);
+  t.mock.timers.setTime(receivedAt.getTime() + 30_001);
+  const expired = (await sectionState()).devices.weightSensor;
+  assert.deepEqual(expired, { ...fresh, effectiveStatus: 'offline' });
+  await assertQuiet(t, stream);
+  t.diagnostic(JSON.stringify({ telemetrySseEvidence: {
+    weights: [1498, 1150, 800], queuedTimestamp: later.measuredAt, beforeHeartbeat, fresh, expired,
+  } }));
 });
 
 for (const [direction, measured, delta] of [['removal', 1350, '-150'], ['return', 1650, '150']]) {
-  test(`complete unmatched ${direction} records an empty candidate array`, async () => {
+  test(`complete unmatched ${direction} records an empty candidate array`, async (t) => {
     const reading = await addReading(local, 11, measured);
     const before = await snapshotApplicationRows(guard);
-    await verifyEvent(reading, await record(reading), {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const stream = await subscribe(t);
+    const event = await verifyEvent(reading, await record(reading), {
       direction, status: 'unmatched', delta, candidates: [],
     }, before);
+    await assertCommittedFrame(t, stream, event);
+    const items = await pending();
+    assert.deepEqual(items.map(({ weightEventId, candidateCombinations }) => [weightEventId, candidateCombinations]),
+      direction === 'removal' ? [[event.weightEventId, []]] : []);
+    if (direction === 'removal') await assertSelectionUnavailable(t, stream, event);
   });
 }
 
@@ -231,10 +350,14 @@ for (const [label, localWeight, foreignWeight, returnedGrams, candidates] of [
     const previous = 1500 - (localWeight ?? 0);
     const reading = await addReading(local, localWeight ? 12 : 11, previous + returnedGrams);
     const before = await snapshotApplicationRows(guard);
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const stream = await subscribe(t);
     const event = await verifyEvent(reading, await record(reading), {
       direction: 'return', status: 'awaiting_admin_resolution', previous: String(previous),
       delta: String(returnedGrams), candidates,
     }, before);
+    await assertCommittedFrame(t, stream, event);
+    assert.ok((await pending()).every(({ weightEventId }) => weightEventId !== event.weightEventId));
     t.diagnostic(JSON.stringify({ unresolvedEvidence: event }));
   });
 }
@@ -242,7 +365,7 @@ for (const [label, localWeight, foreignWeight, returnedGrams, candidates] of [
 for (const [label, count, measured, limit] of [
   ['state budget', 24, 250, 'STATE_LIMIT'], ['retained candidate limit', 12, 900, 'COMBINATION_LIMIT'],
 ]) {
-  test(`incomplete search at the ${label} retains no selectable candidate evidence`, async () => {
+  test(`incomplete search at the ${label} retains no selectable candidate evidence`, async (t) => {
     await prisma.bookCopy.createMany({ data: Array.from({ length: count }, (_, n) =>
       ({ copyId: id(30 + n), bookId, sectionId: local, registeredWeight: 100 })) });
     const reading = await addReading(local, 11, measured);
@@ -250,17 +373,50 @@ for (const [label, count, measured, limit] of [
     const result = await prisma.$transaction((transaction) => matchQueuedWeightReading(transaction, options(reading)));
     assert.equal(result.reason, limit);
     if (limit === 'COMBINATION_LIMIT') assert.equal(result.combinations.length, 64);
-    await verifyEvent(reading, await record(reading), {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const stream = await subscribe(t);
+    const event = await verifyEvent(reading, await record(reading), {
       direction: 'removal', status: 'awaiting_admin_resolution', delta: String(measured - 1500), candidates: [],
     }, before);
+    await assertCommittedFrame(t, stream, event);
+    assert.deepEqual((await pending())[0].candidateCombinations, []);
+    await assertSelectionUnavailable(t, stream, event);
   });
 }
 
-test('invalid configuration, baseline, registration, reading order and insignificant changes block without writes', async () => {
+test('one retained match after search exhaustion cannot resolve a removal', async (t) => {
+  await addCopy(20, 1250);
+  await prisma.bookCopy.createMany({ data: Array.from({ length: 23 }, (_, index) => ({
+    copyId: id(30 + index), bookId, sectionId: local, registeredWeight: 100,
+  })) });
+  const reading = await addReading(local, 11, 250);
+  const snapshot = await snapshotApplicationRows(guard);
+  const match = await prisma.$transaction((transaction) => matchQueuedWeightReading(transaction, options(reading)));
+  assert.equal(match.searchComplete, false);
+  assert.equal(match.reason, 'STATE_LIMIT');
+  assert.deepEqual(match.combinations.map(({ copyIds }) => copyIds), [[id(20)]]);
+  assert.deepEqual(await resolveUniqueRemoval(options(reading)), { outcome: 'search_limit_exceeded', reason: 'STATE_LIMIT' });
+  assert.deepEqual(await snapshotApplicationRows(guard), snapshot);
+
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
+  const event = await verifyEvent(reading, await record(reading), {
+    direction: 'removal', status: 'awaiting_admin_resolution', delta: '-1250', candidates: [],
+  }, snapshot);
+  await assertCommittedFrame(t, stream, event);
+  assert.deepEqual((await pending())[0].candidateCombinations, []);
+});
+
+test('invalid configuration, baseline, registration, reading order and insignificant changes block without writes', async (t) => {
   const reading = await addReading(local, 11, 1350);
   const later = await addReading(local, 12, 1000);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   await assertNoWrite(later, { outcome: 'blocked', reason: 'EARLIER_READING_QUEUED' });
   await assertNoWrite(reading, { outcome: 'blocked', reason: 'MATCH_TOLERANCE_INVALID' }, { matchingToleranceGrams: '-1' });
+  await prisma.weightReading.update({ where: { readingId: reading.readingId }, data: { stable: false } });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'READING_INELIGIBLE' });
+  await prisma.weightReading.update({ where: { readingId: reading.readingId }, data: { stable: true } });
   await prisma.section.update({ where: { sectionId: local }, data: {
     baselineWeightGrams: null, baselineVerifiedAt: null, baselineReadingId: null, requiresReconciliation: true,
   } });
@@ -275,14 +431,18 @@ test('invalid configuration, baseline, registration, reading order and insignifi
   await prisma.registrationSession.delete({ where: { registrationId: registration.registrationId } });
   await prisma.weightReading.update({ where: { readingId: reading.readingId }, data: { weightGrams: 1496 } });
   await assertNoWrite(reading, { outcome: 'blocked', reason: 'NO_MEANINGFUL_CHANGE' });
+  await assertQuiet(t, stream);
 });
 
-test('inconsistent inventory and valid unique matches are not recorded as unresolved candidates', async () => {
+test('inconsistent inventory and valid unique matches are not recorded as unresolved candidates', async (t) => {
   const copy = await addCopy(20, 350);
   const reading = await addReading(local, 11, 1150);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   await assertNoWrite(reading, { outcome: 'deferred', reason: 'UNIQUE_MATCH_REQUIRES_RESOLUTION' });
   await prisma.bookCopy.update({ where: { copyId: copy.copyId }, data: { status: 'borrowed' } });
   await assertNoWrite(reading, { outcome: 'blocked', reason: 'INVENTORY_INCONSISTENT' });
+  await assertQuiet(t, stream);
 });
 
 test('future-skewed measurement defers until server time can record it', async (t) => {
@@ -296,8 +456,10 @@ test('future-skewed measurement defers until server time can record it', async (
   assert.deepEqual(event.detectedAt, reading.measuredAt);
 });
 
-test('advisory lock contention defers safely', async () => {
+test('advisory lock contention defers safely', async (t) => {
   const reading = await addReading(local, 11, 1350);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   const client = await connectClient(testUrlString);
   try {
     await client.query('BEGIN');
@@ -307,10 +469,13 @@ test('advisory lock contention defers safely', async () => {
     await client.query('ROLLBACK');
     await client.end();
   }
+  await assertQuiet(t, stream);
 });
 
-test('a late reading update failure rolls back the newly created unresolved event', async () => {
+test('a late reading update failure rolls back the unresolved event without publishing and permits retry', async (t) => {
   const reading = await addReading(local, 11, 1350);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   const before = await snapshotApplicationRows(guard);
   const client = await connectClient(testUrlString);
   try {
@@ -327,5 +492,20 @@ test('a late reading update failure rolls back the newly created unresolved even
   } finally {
     await client.end();
   }
-  assert.equal((await record(reading)).outcome, 'recorded');
+  await assertQuiet(t, stream);
+  const event = await verifyEvent(reading, await record(reading), {
+    direction: 'removal', status: 'unmatched', delta: '-150', candidates: [],
+  }, before);
+  await assertCommittedFrame(t, stream, event);
+});
+
+test('the unresolved-event publisher rejects invalid IDs, directions and status combinations', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
+  const valid = { weightEventId: id(90), sectionId: local, direction: 'removal', resolutionStatus: 'awaiting_candidate_selection' };
+  for (const invalid of [{ weightEventId: 'invalid' }, { sectionId: null }, { direction: 'other' },
+    { direction: 'return' }, { resolutionStatus: 'resolved' }]) {
+    publishWeightEventResolutionRequired({ ...valid, ...invalid });
+  }
+  await assertQuiet(t, stream);
 });

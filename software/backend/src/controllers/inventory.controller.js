@@ -1,5 +1,6 @@
 import { sendError } from '../middleware/error-handler.js';
 import { queueLocate } from '../services/device-command.service.js';
+import { queryIssue } from './query-validation.js';
 import {
   bookcasesCursorScope, bookCopiesCursorScope, copiesCursorScope, decodeCursor, findBook,
   findBookcase, findCopy, findCopyLocation, findSection, isInventoryId, listBookcases, listBookCopies,
@@ -21,22 +22,6 @@ const locateErrors = {
 
 function invalidParameter(response, field, issue, message = 'Invalid inventory parameter.') {
   return sendError(response, 400, 'VALIDATION_ERROR', message, [{ field, issue }]);
-}
-
-function queryIssue(query, parameters) {
-  for (const [field, value] of Object.entries(query)) {
-    if (!parameters.has(field)) {
-      return [field, 'is not a supported query parameter'];
-    }
-    if (typeof value !== 'string') {
-      return [field, 'must be supplied as a single string'];
-    }
-  }
-
-  if (query.limit !== undefined && (!/^[1-9]\d{0,2}$/.test(query.limit) || Number(query.limit) > 100)) {
-    return ['limit', 'must be an integer from 1 to 100'];
-  }
-  return null;
 }
 
 function sendBookResult(response, book) {

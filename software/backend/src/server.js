@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { app } from './app.js';
+import { closeEventStreams } from './services/event-stream.service.js';
 
 const port = Number(process.env.PORT) || 3000;
 
@@ -19,6 +20,7 @@ async function shutdown() {
     process.exit(1);
   }, 10000);
   try {
+    closeEventStreams();
     await new Promise((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
     });
