@@ -216,6 +216,12 @@ test('registration and unresolved events block normal queued detection', async (
   assert.deepEqual(await snapshotApplicationRows(guard), before);
 });
 
+test('review-required baseline needs completed registration evidence even when no session references the reading', async () => {
+  await prisma.weightReading.update({ where: { readingId: baselineId }, data: { processingStatus: 'review_required' } });
+  const input = await addReading(11, '400');
+  await assertBlocked(input, 'BASELINE_PROVENANCE');
+});
+
 test('a verified completed-registration after-reading can be the baseline, but linked queued readings stay blocked', async () => {
   const beforeRegistration = await addReading(9, '400', { processingStatus: 'processed' });
   await prisma.weightReading.update({ where: { readingId: baselineId }, data: { processingStatus: 'review_required' } });

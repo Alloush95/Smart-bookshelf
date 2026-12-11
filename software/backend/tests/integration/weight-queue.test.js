@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { processWeightQueue } from '../../src/services/weight-queue.service.js';
-import { resolveUniqueRemoval } from '../../src/services/weight-resolution.service.js';
+import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn } from '../../src/services/weight-resolution.service.js';
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
@@ -233,6 +233,10 @@ test('replays only after controlled resolution establishes a fresh verified anch
     resolutionStatus: 'resolved', resolvedAt: new Date(),
   } });
   await assertStop('UNSAFE_QUEUE_REPLAY');
+  await prisma.section.update({ where: { sectionId: local }, data: {
+    baselineWeightGrams: 1050, baselineReadingId: ambiguous.readingId, baselineVerifiedAt: new Date(),
+  } });
+  await assertStop('BASELINE_PROVENANCE');
   // Simulate the atomic result of a future operator-confirmed removal.
   await prisma.$transaction(async (tx) => {
     const event = await tx.weightEvent.findUniqueOrThrow({ where: { readingId: ambiguous.readingId } });
@@ -249,6 +253,20 @@ test('replays only after controlled resolution establishes a fresh verified anch
   assert.equal((await run()).processed[0].outcome, 'no_change');
   assert.equal(await readingStatus(next), 'processed');
   assert.equal((await sectionState()).baselineReadingId, ambiguous.readingId);
+});
+
+test('direct event writers also reject replay once unresolved evidence is deleted', async () => {
+  await addCopy(20, 350);
+  const unknown = await addReading(local, 41, 1369);
+  const returnToBaseline = await run();
+  assert.equal(returnToBaseline.processed[0].resolutionStatus, 'unmatched');
+  const next = await addReading(local, 42, 1050);
+  await prisma.weightEvent.delete({ where: { readingId: unknown.readingId } });
+  const before = await snapshotApplicationRows(guard);
+  for (const resolve of [resolveUniqueRemoval, resolveUniqueReturn, recordUnresolvedWeightEvent]) {
+    assert.deepEqual(await resolve(options(next)), { outcome: 'blocked', reason: 'UNSAFE_QUEUE_REPLAY' });
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
 });
 
 test('blocks a missing baseline, registration, unsafe review evidence and invalid configuration', async () => {
@@ -284,6 +302,9 @@ test('stops at a queued reading from a replaced sensor', async () => {
   const result = await assertStop('QUEUED_SENSOR_MISMATCH');
   assert.equal(result.readingId, earlier.readingId);
   assert.equal(await readingStatus(later), 'queued');
+  const before = await snapshotApplicationRows(guard);
+  assert.deepEqual(await resolveUniqueRemoval(options(later)), { outcome: 'blocked', reason: 'QUEUED_SENSOR_MISMATCH' });
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
 });
 
 test('resolves a pair removal and returns a confirmed loan', async () => {
@@ -340,6 +361,24 @@ async function queueLocalReturn() {
   await remove(local, 1050);
   return addReading(local, 42, 1400);
 }
+
+test('direct return defers on foreign queued evidence and populated sections without an active sensor', async () => {
+  const returned = await queueLocalReturn();
+  const pending = await addReading(foreign, 41, 1050);
+  const before = await snapshotApplicationRows(guard);
+  assert.deepEqual(await resolveUniqueReturn(options(returned)),
+    { outcome: 'deferred', reason: 'FOREIGN_READING_PENDING' });
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+
+  await prisma.weightReading.delete({ where: { readingId: pending.readingId } });
+  await addCopy(21, 350, foreign);
+  await prisma.device.update({ where: { deviceId: id(6) }, data: { retiredAt: new Date() } });
+  await assertStop('FOREIGN_SECTION_UNSAFE');
+  const uninstrumented = await snapshotApplicationRows(guard);
+  assert.deepEqual(await resolveUniqueReturn(options(returned)),
+    { outcome: 'deferred', reason: 'FOREIGN_SECTION_UNSAFE' });
+  assert.deepEqual(await snapshotApplicationRows(guard), uninstrumented);
+});
 
 test('considers clock-uncertain foreign readings, unresolved removals and unsafe foreign baselines', async () => {
   const returned = await queueLocalReturn();

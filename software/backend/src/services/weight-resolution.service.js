@@ -1,7 +1,7 @@
 import { Prisma } from '../generated/prisma/client.ts';
 import { matchQueuedWeightReading } from './weight-matching.service.js';
 import { isInventoryId } from './inventory.service.js';
-import { baselineBlockReason, baselineRegistrationBlockReason, activeRegistrationStates } from './weight-detection.service.js';
+import { baselineBlockReason, baselineEvidenceBlockReason, activeRegistrationStates } from './weight-detection.service.js';
 
 const ExactDecimal = Prisma.Decimal.clone({ precision: 70 });
 const openBorrowing = {
@@ -171,6 +171,17 @@ export function recordUnresolvedWeightEvent(options) {
   return resolveWeightChange('unresolved', options);
 }
 
+function findQueuedForOtherAssignment(transaction, sectionId, sensor) {
+  return transaction.weightReading.findFirst({
+    where: {
+      sectionId, processingStatus: 'queued',
+      NOT: { deviceId: sensor.deviceId, sensorId: sensor.sensorId },
+    },
+    orderBy: [{ sequence: 'asc' }, { readingId: 'asc' }],
+    select: { readingId: true },
+  });
+}
+
 async function selectQueuedReading(transaction, sectionId, sensor) {
   const where = { sectionId, processingStatus: 'queued' };
   const reading = await transaction.weightReading.findFirst({
@@ -178,10 +189,7 @@ async function selectQueuedReading(transaction, sectionId, sensor) {
   });
   if (!reading) return { outcome: 'idle' };
   if (!sensor?.sensorId?.trim()) return { outcome: 'blocked', reason: 'SENSOR_NOT_CONFIGURED' };
-  const replacementEvidence = await transaction.weightReading.findFirst({
-    where: { ...where, NOT: { deviceId: sensor.deviceId, sensorId: sensor.sensorId } },
-    select: { readingId: true },
-  });
+  const replacementEvidence = await findQueuedForOtherAssignment(transaction, sectionId, sensor);
   if (replacementEvidence) return { outcome: 'blocked', reason: 'QUEUED_SENSOR_MISMATCH', ...replacementEvidence };
   return reading;
 }
@@ -230,19 +238,24 @@ async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGr
   const sections = await transaction.section.findMany({
     where: {
       sectionId: { not: sectionId },
-      OR: [{ devices: { some: activeSensor } }, { baselineReadingId: { not: null } }],
+      OR: [
+        { devices: { some: activeSensor } }, { baselineReadingId: { not: null } },
+        { copies: { some: { archivedAt: null } } },
+      ],
     },
     include: {
       devices: { where: activeSensor, select: { deviceId: true, sensorId: true } },
       baselineReading: true,
       registrationSessions: { where: { state: { in: activeRegistrationStates } }, take: 1 },
+      copies: { where: { archivedAt: null }, take: 1, select: { copyId: true } },
     },
   });
   for (const section of sections) {
     const [sensor] = section.devices;
-    if ((sensor && (section.requiresReconciliation || section.registrationSessions.length ||
+    if ((!sensor && section.copies.length) ||
+        (sensor && (section.requiresReconciliation || section.registrationSessions.length ||
         !sensor.sensorId?.trim() || baselineBlockReason(section, section.baselineReading, sensor) ||
-        await baselineRegistrationBlockReason(transaction, section, section.baselineReading))) ||
+        await baselineEvidenceBlockReason(transaction, section, section.baselineReading))) ||
         await hasUnanchoredProcessedReading(transaction, section.sectionId, noiseToleranceGrams)) {
       return 'FOREIGN_SECTION_UNSAFE';
     }
@@ -316,6 +329,10 @@ async function resolveWeightChange(mode, {
         return existingResolutionResult(mode, existing, reading);
       }
 
+      if (!queue && sensor?.sensorId?.trim() && await findQueuedForOtherAssignment(transaction, sectionId, sensor)) {
+        return { outcome: 'blocked', reason: 'QUEUED_SENSOR_MISMATCH' };
+      }
+
       // Locate locks a copy before creating a command that references this section.
       // Fail without waiting for inventory locks to avoid a lock cycle with Locate.
       await transaction.$queryRaw`
@@ -333,14 +350,13 @@ async function resolveWeightChange(mode, {
         sectionId, readingId, noiseToleranceGrams, matchingToleranceGrams,
       });
       const noChange = match.reason === 'NO_MEANINGFUL_CHANGE';
-      if (queue && (match.outcome !== 'blocked' || noChange)) {
-        if (await hasUnanchoredProcessedReading(transaction, sectionId, noiseToleranceGrams)) {
-          return { outcome: 'blocked', reason: 'UNSAFE_QUEUE_REPLAY' };
-        }
-        if (noChange) {
-          await markReadingProcessed(transaction, sectionId, readingId);
-          return { outcome: 'no_change' };
-        }
+      if ((match.outcome !== 'blocked' || (queue && noChange)) &&
+          await hasUnanchoredProcessedReading(transaction, sectionId, noiseToleranceGrams)) {
+        return { outcome: 'blocked', reason: 'UNSAFE_QUEUE_REPLAY' };
+      }
+      if (queue && noChange) {
+        await markReadingProcessed(transaction, sectionId, readingId);
+        return { outcome: 'no_change' };
       }
       const resolutionStatus = unresolvedStatus(match);
       if (mode === 'unresolved' || (queue && resolutionStatus)) {
@@ -375,7 +391,7 @@ async function resolveWeightChange(mode, {
       if (isReturn && match.disposition !== 'possible_correct_section_return') {
         return { outcome: 'deferred', reason: 'WRONG_SECTION_RETURN' };
       }
-      if (queue && isReturn) {
+      if (isReturn) {
         contentionReason = 'FOREIGN_SECTION_LOCK_BUSY';
         const reason = await foreignReturnBlockReason(transaction, sectionId, noiseToleranceGrams);
         if (reason) return { outcome: 'deferred', reason };

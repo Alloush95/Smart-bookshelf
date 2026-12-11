@@ -41,20 +41,42 @@ function classifyDelta(baseline, measured, tolerance) {
   return { classification, deltaWeightGrams: delta.toFixed() };
 }
 
-export async function baselineRegistrationBlockReason(transaction, section, baseline) {
+export async function baselineEvidenceBlockReason(transaction, section, baseline) {
   const registrations = await transaction.registrationSession.findMany({
     where: { OR: registrationReadingFields.map((field) => ({ [field]: baseline.readingId })) },
     select: { sectionId: true, state: true, afterReadingId: true, afterWeightGrams: true, completedAt: true },
   });
-  const needsProof = registrations.some(
-    ({ afterReadingId }) => afterReadingId === baseline.readingId || baseline.processingStatus === 'review_required',
-  );
+  const needsProof = baseline.processingStatus === 'review_required' ||
+    registrations.some(({ afterReadingId }) => afterReadingId === baseline.readingId);
   if (needsProof && !registrations.some((registration) =>
     registration.sectionId === section.sectionId && registration.state === 'completed' &&
     registration.afterReadingId === baseline.readingId &&
     registration.afterWeightGrams?.eq(baseline.weightGrams) &&
     registration.completedAt <= section.baselineVerifiedAt)) {
     return 'BASELINE_PROVENANCE';
+  }
+  const event = await transaction.weightEvent.findUnique({
+    where: { readingId: baseline.readingId },
+    select: {
+      sectionId: true, direction: true, resolutionStatus: true, currentWeightGrams: true,
+      resolvedAt: true, copies: { select: { copyId: true } },
+      removalBorrowings: { select: { copyId: true, removedAt: true } },
+      returnBorrowings: { select: { copyId: true, returnedAt: true } },
+    },
+  });
+  if (event) {
+    const removal = event.direction === 'removal';
+    const loans = removal ? event.removalBorrowings : event.returnBorrowings;
+    const unexpectedLoans = removal ? event.returnBorrowings : event.removalBorrowings;
+    const copyIds = new Set(event.copies.map(({ copyId }) => copyId));
+    if (event.sectionId !== section.sectionId || event.resolutionStatus !== 'resolved' ||
+        !event.currentWeightGrams.eq(baseline.weightGrams) ||
+        !event.resolvedAt || event.resolvedAt > section.baselineVerifiedAt ||
+        !copyIds.size || loans.length !== copyIds.size || unexpectedLoans.length ||
+        loans.some(({ copyId, removedAt, returnedAt }) =>
+          !copyIds.has(copyId) || (removal ? removedAt : returnedAt)?.getTime() !== baseline.measuredAt.getTime())) {
+      return 'BASELINE_PROVENANCE';
+    }
   }
   return null;
 }
@@ -98,8 +120,8 @@ export async function classifyQueuedWeightReading(transaction, {
   });
   if (unresolvedEvent) return blocked('WEIGHT_EVENT_UNRESOLVED');
 
-  const registrationProblem = await baselineRegistrationBlockReason(transaction, section, baseline);
-  if (registrationProblem) return blocked(registrationProblem);
+  const evidenceProblem = await baselineEvidenceBlockReason(transaction, section, baseline);
+  if (evidenceProblem) return blocked(evidenceProblem);
 
   const reading = await transaction.weightReading.findUnique({ where: { readingId } });
   if (!reading) return blocked('READING_NOT_FOUND');

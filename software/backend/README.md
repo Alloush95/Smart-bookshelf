@@ -209,7 +209,7 @@ The matching tolerance is controlled separately by `SMART_BOOKSHELF_WEIGHT_MATCH
 
 The provisional limits are 24 candidates, 100,000 explored states, and 64 retained matches. A search exceeding a limit reports `search_limit_exceeded`; retained matches are partial. Complete unmatched and ambiguous results are distinct. These settings, the calibrated matching tolerance, and the installation-wide return comparison policy require team confirmation. See the [matching contract](../../docs/API_CONTRACT.md#phase-4-internal-candidate-matching).
 
-Matching holds the detecting section and sensor locks via classification. Candidate lookup is a single PostgreSQL read across sections with no foreign-section locks. A later write path must revalidate the candidate universe, affected copies and loans inside the atomic transaction. Use a consistent snapshot with bounded serialization retries for cross-section comparisons. If a future operation needs multiple section locks, acquire them in UUID order before the sensor, copies, and borrowings. Scope any write to the verified original section. No live event or borrowing workflows use this matcher yet.
+Matching holds the detecting section and sensor locks via classification. The write paths serialize candidate-changing resolutions with the shared advisory lock, recheck affected copies and loans, and scope writes to the original section. Direct and queue-driven returns also lock foreign sections without waiting before checking known foreign evidence. Live ingestion leaves matching and resolution to explicitly invoked processing.
 
 ### Internal atomic removal resolution
 
@@ -252,7 +252,7 @@ Database constraints do **not** implement these workflows or invariants:
 - Enforcing exactly two sections per shelf. Unique position/side constraints do not prevent a shelf from having fewer sections.
 - Validate that the selected baseline reading is stable, fresh, from the correct section and sensor, and agrees with the stored baseline weight. Validate reading, event, section, and copy associations in the same transaction that changes inventory or advances the baseline.
 - Section-level transactional locking for matching, registration, and reconciliation.
-- Weight matching, candidate ambiguity resolution, queued-reading processing, and return detection.
+- Live integration of the existing matcher and queue, user-facing candidate selection in Phase 5, and reconciliation in Phase 6.
 - Borrowing creation, mandatory-name confirmation, return/cancellation processing, and copy-status transitions.
 - Registration lifecycle and baseline initialization/advancement; reconciliation procedures.
 - Confirm device and sensor identity and the scope of sequence numbers across device restarts and replacement. Test freshness, ordering, and replay handling using the agreed rules. The database deduplicates a repeated message ID for one device; equal sequences with distinct message IDs are possible.

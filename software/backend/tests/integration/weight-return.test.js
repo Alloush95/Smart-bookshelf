@@ -303,7 +303,7 @@ test('missing original associations and impossible confirmation chronology canno
   await confirm(copy.copyId, new Date(reading.measuredAt.getTime() + 1));
   await assertNoWrite(reading, { outcome: 'blocked', reason: 'RETURN_CHRONOLOGY_INVALID' });
   await prisma.weightEventCopy.deleteMany({ where: { weightEventId: removal.weightEventId } });
-  await assertNoWrite(reading, { outcome: 'blocked', reason: 'INVENTORY_INCONSISTENT' });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'BASELINE_PROVENANCE' });
 });
 
 test('registration, missing baseline and unresolved events block a plausible return', async () => {
