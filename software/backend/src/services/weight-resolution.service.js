@@ -2,6 +2,9 @@ import { Prisma } from '../generated/prisma/client.ts';
 import { matchQueuedWeightReading } from './weight-matching.service.js';
 import { isInventoryId } from './inventory.service.js';
 import { baselineBlockReason, baselineEvidenceBlockReason, activeRegistrationStates } from './weight-detection.service.js';
+import {
+  isResolutionLockBusy, lockResolutionSection, lockSectionInventory, lockSectionWeightSensor, lockWeightResolution,
+} from './resolution-locks.js';
 
 const ExactDecimal = Prisma.Decimal.clone({ precision: 70 });
 const openBorrowing = {
@@ -194,7 +197,7 @@ async function selectQueuedReading(transaction, sectionId, sensor) {
   return reading;
 }
 
-async function hasUnanchoredProcessedReading(transaction, sectionId, noiseToleranceGrams) {
+export async function hasUnanchoredProcessedReading(transaction, sectionId, noiseToleranceGrams) {
   const [unanchored] = await transaction.$queryRaw`
     SELECT reading.reading_id
     FROM sections AS section
@@ -277,19 +280,11 @@ async function resolveWeightChange(mode, {
   try {
     const result = await prisma.$transaction(async (transaction) => {
       // Across sections a new removal can change a return's plausible candidate set.
-      await transaction.$queryRaw`SELECT set_config('lock_timeout', '2s', true)`;
-      await transaction.$queryRaw`SELECT pg_advisory_xact_lock(170024, 5)::text`;
+      await lockWeightResolution(transaction);
       contentionReason = 'INVENTORY_LOCK_BUSY';
-      const [section] = await transaction.$queryRaw`
-        SELECT baseline_weight_g AS "baselineWeightGrams"
-        FROM sections WHERE section_id = ${sectionId}::uuid FOR UPDATE
-      `;
+      const section = await lockResolutionSection(transaction, sectionId);
       if (!section) return { outcome: 'blocked', reason: 'SECTION_NOT_FOUND' };
-      const [sensor] = await transaction.$queryRaw`
-        SELECT device_id AS "deviceId", sensor_id AS "sensorId" FROM devices
-        WHERE section_id = ${sectionId}::uuid AND retired_at IS NULL AND type = 'weight_sensor'
-        FOR UPDATE
-      `;
+      const sensor = await lockSectionWeightSensor(transaction, sectionId);
       if (queue) {
         const selected = await selectQueuedReading(transaction, sectionId, sensor);
         readingId = selected.readingId;
@@ -333,18 +328,7 @@ async function resolveWeightChange(mode, {
         return { outcome: 'blocked', reason: 'QUEUED_SENSOR_MISMATCH' };
       }
 
-      // Locate locks a copy before creating a command that references this section.
-      // Fail without waiting for inventory locks to avoid a lock cycle with Locate.
-      await transaction.$queryRaw`
-        SELECT copy_id FROM book_copies WHERE section_id = ${sectionId}::uuid
-        ORDER BY copy_id FOR UPDATE NOWAIT
-      `;
-      await transaction.$queryRaw`
-        SELECT loan.borrowing_id FROM borrowings AS loan
-        JOIN book_copies AS copy ON copy.copy_id = loan.copy_id
-        WHERE copy.section_id = ${sectionId}::uuid
-        ORDER BY loan.borrowing_id FOR UPDATE OF loan NOWAIT
-      `;
+      await lockSectionInventory(transaction, sectionId);
 
       const match = await matchQueuedWeightReading(transaction, {
         sectionId, readingId, noiseToleranceGrams, matchingToleranceGrams,
@@ -475,7 +459,7 @@ async function resolveWeightChange(mode, {
     }, { isolationLevel: 'ReadCommitted' });
     return queue ? { ...result, sectionId, ...(readingId ? { readingId } : {}) } : result;
   } catch (error) {
-    if (error.code === 'P2010' && error.meta?.driverAdapterError?.cause?.originalCode === '55P03') {
+    if (isResolutionLockBusy(error)) {
       return { outcome: 'deferred', reason: contentionReason, ...(queue ? { sectionId, readingId } : {}) };
     }
     throw error;

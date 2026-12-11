@@ -167,6 +167,12 @@ Filter by physical copy UUID with `copyId`, or by `removedAt` with inclusive `fr
 
 Example request and response are in the [API contract](../../docs/API_CONTRACT.md#public-borrowing-history). Run the history tests with the pending and detail tests from `software/backend` using `node --test --test-concurrency=1 tests/integration/pending-borrowings.test.js` on disposable PostgreSQL.
 
+### Borrower name confirmation
+
+`POST /api/v1/borrowings/{borrowingId}/confirm` accepts `{"borrowerName":"Alex Morgan"}` as JSON with no query parameters. The backend trims surrounding whitespace and accepts Unicode names. The provisional limit is 120 Unicode code points. A blank name, disallowed controls, extra fields, or malformed ID returns `400 VALIDATION_ERROR`. The server sets `confirmedAt` and changes the existing borrowing and copy to `borrowed` in one transaction. Success returns `200` with `Cache-Control: no-store`. An identical retry with the trimmed name preserves the original timestamp while the loan remains open.
+
+Confirmation uses the shared resolution locks. Queued or unsafe evidence can return `409 CONFIRMATION_DEFERRED` until the section is processed or reviewed. A terminal borrowing, a different name, or inconsistent provenance also returns a conflict. Lock contention returns retryable `503 BORROWING_LOCK_BUSY`. After success, refresh pending removals, borrowing details or history, and inventory. Borrower names are self-reported. Public deployment requires privacy approval. See the [confirmation contract](../../docs/API_CONTRACT.md#confirm-an-existing-pending-borrowing-public) for the exact response and error codes.
+
 ## Model responsibilities
 
 The schema defines 14 models:

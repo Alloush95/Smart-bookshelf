@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client.ts';
 import { isInventoryId } from './inventory.service.js';
-import { consistentEventReading, validUnresolvedCandidates } from './weight-resolution.service.js';
+import { consistentEventReading, hasUnanchoredProcessedReading, validUnresolvedCandidates } from './weight-resolution.service.js';
+import {
+  activeRegistrationStates, baselineBlockReason, baselineEvidenceBlockReason, isWeightNoiseTolerance,
+} from './weight-detection.service.js';
+import {
+  isResolutionLockBusy, lockResolutionSection, lockSectionInventory, lockSectionWeightSensor, lockWeightResolution,
+} from './resolution-locks.js';
 
 const cursorScope = 'pending-borrowings-v1';
 const historyCursorScope = 'borrowing-history-v1';
@@ -19,6 +25,10 @@ const borrowingWithBook = Prisma.sql`
   JOIN book_copies AS copy ON copy.copy_id = loan.copy_id
   JOIN books AS book ON book.book_id = copy.book_id
 `;
+const confirmationFields = {
+  borrowingId: true, copyId: true, removedAt: true, borrowerName: true,
+  confirmedAt: true, returnedAt: true, lifecycleStatus: true,
+};
 
 function serializeBorrowing(row) {
   return {
@@ -35,6 +45,98 @@ export async function findBorrowing(borrowingId) {
     WHERE loan.borrowing_id = ${borrowingId}::uuid
   `;
   return row ? serializeBorrowing(row) : null;
+}
+
+async function confirmationEvidenceIsUnsafe(transaction, sectionId, sensor) {
+  const section = await transaction.section.findUniqueOrThrow({
+    where: { sectionId }, include: { baselineReading: true },
+  });
+  if (section.requiresReconciliation || !sensor?.sensorId?.trim() ||
+      baselineBlockReason(section, section.baselineReading, sensor) ||
+      await baselineEvidenceBlockReason(transaction, section, section.baselineReading)) return true;
+
+  const activeRegistration = await transaction.registrationSession.findFirst({
+    where: { sectionId, state: { in: activeRegistrationStates } }, select: { registrationId: true },
+  });
+  if (activeRegistration) return true;
+  const unresolvedEvent = await transaction.weightEvent.findFirst({
+    where: { sectionId, resolutionStatus: { notIn: ['resolved', 'dismissed'] } }, select: { weightEventId: true },
+  });
+  if (unresolvedEvent) return true;
+  const pendingReading = await transaction.weightReading.findFirst({
+    where: {
+      sectionId, readingId: { not: section.baselineReadingId },
+      processingStatus: { in: ['queued', 'review_required'] },
+    },
+    select: { readingId: true },
+  });
+  if (pendingReading) return true;
+  const noise = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5';
+  return !isWeightNoiseTolerance(noise) || await hasUnanchoredProcessedReading(transaction, sectionId, noise);
+}
+
+export async function confirmBorrowing(borrowingId, borrowerName) {
+  const { prisma } = await import('../config/database.js');
+  try {
+    return await prisma.$transaction(async (transaction) => {
+      await lockWeightResolution(transaction);
+      const target = await transaction.borrowing.findUnique({
+        where: { borrowingId }, select: { removalEvent: { select: { sectionId: true } } },
+      });
+      if (!target) return { error: 'BORROWING_NOT_FOUND' };
+      const { sectionId } = target.removalEvent;
+      if (!await lockResolutionSection(transaction, sectionId)) return { error: 'BORROWING_INCONSISTENT' };
+      const sensor = await lockSectionWeightSensor(transaction, sectionId);
+      await lockSectionInventory(transaction, sectionId);
+      const borrowing = await transaction.borrowing.findUnique({
+        where: { borrowingId },
+        include: {
+          copy: { select: { sectionId: true, status: true, archivedAt: true } },
+          removalEvent: { include: { reading: true, copies: { select: { copyId: true } } } },
+        },
+      });
+      if (!borrowing) return { error: 'BORROWING_NOT_FOUND' };
+      const { copyId, copy, removalEvent, lifecycleStatus } = borrowing;
+      if (!['awaiting_borrower_name', 'borrowed'].includes(lifecycleStatus)) {
+        return { error: 'BORROWING_NOT_CONFIRMABLE' };
+      }
+      if (copy.sectionId !== sectionId || removalEvent.sectionId !== sectionId || copy.archivedAt ||
+          copy.status !== lifecycleStatus || borrowing.returnedAt || borrowing.returnEventId || borrowing.cancelledAt ||
+          removalEvent.direction !== 'removal' || removalEvent.resolutionStatus !== 'resolved' ||
+          !removalEvent.resolvedAt || !removalEvent.copies.some((entry) => entry.copyId === copyId) ||
+          !consistentEventReading(removalEvent, removalEvent.reading) ||
+          borrowing.removedAt.getTime() !== removalEvent.reading.measuredAt.getTime()) {
+        return { error: 'BORROWING_INCONSISTENT' };
+      }
+      if (lifecycleStatus === 'borrowed') {
+        if (borrowing.borrowerName !== borrowerName) return { error: 'BORROWER_NAME_CONFLICT' };
+        return { borrowing: await transaction.borrowing.findUniqueOrThrow({ where: { borrowingId }, select: confirmationFields }) };
+      }
+      if (borrowing.borrowerName !== null || borrowing.confirmedAt !== null) return { error: 'BORROWING_INCONSISTENT' };
+
+      // Ingestion shares the section lock. Resolve known potentially earlier evidence before setting a server timestamp.
+      if (await confirmationEvidenceIsUnsafe(transaction, sectionId, sensor)) return { error: 'CONFIRMATION_DEFERRED' };
+      const confirmedAt = new Date();
+      if (confirmedAt < removalEvent.resolvedAt) return { error: 'CONFIRMATION_DEFERRED' };
+      const loanUpdate = await transaction.borrowing.updateMany({
+        where: {
+          borrowingId, copyId, removalEventId: borrowing.removalEventId, lifecycleStatus,
+          borrowerName: null, confirmedAt: null, returnedAt: null, returnEventId: null, cancelledAt: null,
+        },
+        data: { borrowerName, confirmedAt, lifecycleStatus: 'borrowed' },
+      });
+      if (loanUpdate.count !== 1) return { error: 'BORROWING_INCONSISTENT' };
+      const copyUpdate = await transaction.bookCopy.updateMany({
+        where: { copyId, sectionId, status: lifecycleStatus, archivedAt: null },
+        data: { status: 'borrowed' },
+      });
+      if (copyUpdate.count !== 1) throw new Error('Borrowing confirmation could not update the copy.');
+      return { borrowing: await transaction.borrowing.findUniqueOrThrow({ where: { borrowingId }, select: confirmationFields }) };
+    }, { isolationLevel: 'ReadCommitted' });
+  } catch (error) {
+    if (isResolutionLockBusy(error)) return { error: 'BORROWING_LOCK_BUSY' };
+    throw error;
+  }
 }
 
 export function parseHistoryTime(value) {

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn } from '../../src/services/weight-resolution.service.js';
 import {
-  countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
+  connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
 
 const guard = await verifyTestDatabase();
@@ -464,4 +465,254 @@ test('history rejects malformed filters, ranges, limits, and repeated or unsuppo
     assert.equal(response.body.error.code, 'VALIDATION_ERROR', query);
     assert.equal(response.body.error.details.length, 1, query);
   }
+});
+
+async function createPendingLoan() {
+  const { copyId } = await addCopy(20, 350);
+  const removal = await resolve(41, 1050);
+  assert.equal(removal.outcome, 'resolved');
+  return prisma.borrowing.findFirstOrThrow({ where: { copyId } });
+}
+
+async function confirmation(borrowingId, payload, { search = '', type = 'application/json' } = {}) {
+  const response = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/borrowings/${borrowingId}/confirm${search}`, {
+    method: 'POST', headers: { 'Content-Type': type }, body: JSON.stringify(payload),
+  });
+  return { status: response.status, cache: response.headers.get('cache-control'), body: await response.json() };
+}
+
+function assertConfirmationError(response, status, code) {
+  assert.equal(response.status, status);
+  assert.equal(response.cache, 'no-store');
+  assert.equal(response.body.error.code, code);
+}
+
+test('confirmation atomically updates the existing loan and copy and supports a later automatic return', async (t) => {
+  const loan = await createPendingLoan();
+  const copyBefore = await prisma.bookCopy.findUniqueOrThrow({ where: { copyId: loan.copyId } });
+  const before = await snapshotApplicationRows(guard);
+  const borrowerName = 'Łucja 王 فاطمة';
+  const request = { borrowerName: `  ${borrowerName}  ` };
+  const response = await confirmation(loan.borrowingId, request);
+  assert.equal(response.status, 200);
+  assert.equal(response.cache, 'no-store');
+  const confirmedAt = new Date(response.body.confirmedAt);
+  assert.ok(confirmedAt >= loan.removedAt && confirmedAt <= new Date());
+  assert.deepEqual(response.body, {
+    borrowingId: loan.borrowingId, copyId: loan.copyId, removedAt: loan.removedAt.toISOString(),
+    borrowerName, confirmedAt: confirmedAt.toISOString(), returnedAt: null, lifecycleStatus: 'borrowed',
+  });
+  const loanAfter = await prisma.borrowing.findUniqueOrThrow({ where: { borrowingId: loan.borrowingId } });
+  const copyAfter = await prisma.bookCopy.findUniqueOrThrow({ where: { copyId: loan.copyId } });
+  assert.deepEqual(loanAfter, { ...loan, borrowerName, confirmedAt, lifecycleStatus: 'borrowed' });
+  assert.deepEqual(copyAfter, { ...copyBefore, status: 'borrowed' });
+  const after = await snapshotApplicationRows(guard);
+  assert.deepEqual({ ...after, borrowings: undefined, book_copies: undefined },
+    { ...before, borrowings: undefined, book_copies: undefined });
+  assert.equal(await prisma.borrowing.count(), 1);
+  assert.deepEqual(await confirmation(loan.borrowingId, { borrowerName }), response);
+  assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'Different name' }), 409, 'BORROWER_NAME_CONFLICT');
+  assert.deepEqual(await snapshotApplicationRows(guard), after);
+  assert.deepEqual(await page(), { items: [], nextCursor: null });
+  const detail = await details(loan.borrowingId);
+  assert.equal(detail.body.borrowerName, borrowerName);
+  assert.equal(detail.body.lifecycleStatus, 'borrowed');
+  assert.deepEqual((await history()).items, [detail.body]);
+  const copyUrl = `http://127.0.0.1:${http.address().port}/api/v1/copies/${loan.copyId}`;
+  const inventory = await fetch(copyUrl);
+  assert.equal(inventory.status, 200);
+  assert.equal((await inventory.json()).status, 'borrowed');
+  const locate = await fetch(copyUrl + '/locate', { method: 'POST' });
+  assert.equal(locate.status, 409);
+  assert.equal((await locate.json()).error.code, 'COPY_UNAVAILABLE');
+  assert.equal((await resolve(42, 1400, resolveUniqueReturn, new Date())).outcome, 'resolved');
+  const returned = await details(loan.borrowingId);
+  assert.equal(returned.body.lifecycleStatus, 'returned');
+  assert.equal(returned.body.confirmedAt, response.body.confirmedAt);
+  assert.equal(returned.body.borrowerName, borrowerName);
+  t.diagnostic(JSON.stringify({ confirmationEvidence: {
+    request, response,
+    before: { lifecycle: loan.lifecycleStatus, copy: copyBefore.status, confirmedAt: loan.confirmedAt },
+    after: { lifecycle: loanAfter.lifecycleStatus, copy: copyAfter.status, confirmedAt: loanAfter.confirmedAt },
+    returned: returned.body.lifecycleStatus,
+  } }));
+});
+
+test('confirmation validates the UUID, JSON shape, Unicode length, controls and query parameters', async () => {
+  const loan = await createPendingLoan();
+  const before = await snapshotApplicationRows(guard);
+  for (const payload of [undefined, [], {}, { borrowerName: 42 }, { borrowerName: '' }, { borrowerName: '   ' },
+    { borrowerName: 'x'.repeat(121) }, { borrowerName: '𐐀'.repeat(121) }, { borrowerName: 'A\u0000B' },
+    { borrowerName: 'A\u202eB' }, { borrowerName: '\u200d' }, { borrowerName: 'A', copyId: id(20) }]) {
+    assertConfirmationError(await confirmation(loan.borrowingId, payload), 400, 'VALIDATION_ERROR');
+  }
+  for (const options of [{ type: 'text/plain' }, { search: '?x=1&x=2' }]) {
+    assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'Alex' }, options), 400, 'VALIDATION_ERROR');
+  }
+  assertConfirmationError(await confirmation('bad-id', { borrowerName: 'Alex' }), 400, 'VALIDATION_ERROR');
+  assertConfirmationError(await confirmation(id(99), { borrowerName: 'Alex' }), 404, 'BORROWING_NOT_FOUND');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('concurrent identical confirmations are idempotent and conflicting names have one winner', async () => {
+  await addCopy(20, 350);
+  await addCopy(21, 450);
+  assert.equal((await resolve(41, 600)).outcome, 'resolved');
+  const [first, second] = await prisma.borrowing.findMany({ orderBy: { copyId: 'asc' } });
+  const identical = await Promise.all([' Léa ', 'Léa', 'Léa'].map((borrowerName) =>
+    confirmation(first.borrowingId, { borrowerName })));
+  assert.equal(identical[0].status, 200);
+  assert.ok(identical[0].body.confirmedAt);
+  assert.deepEqual(identical, Array(3).fill(identical[0]));
+  const competing = await Promise.all(['Alex', 'Morgan'].map((borrowerName) =>
+    confirmation(second.borrowingId, { borrowerName })));
+  const winner = competing.find((item) => item.status === 200);
+  assert.ok(winner);
+  assertConfirmationError(competing.find((item) => item !== winner), 409, 'BORROWER_NAME_CONFLICT');
+  assert.equal((await details(second.borrowingId)).body.borrowerName, winner.body.borrowerName);
+  assert.equal(await prisma.borrowing.count(), 2);
+});
+
+test('confirmation rejects terminal history and leaves a new loan for the same copy untouched', async () => {
+  const old = await createPendingLoan();
+  assert.equal((await resolve(42, 1400, resolveUniqueReturn, new Date())).outcome, 'resolved');
+  const returned = await details(old.borrowingId);
+  assert.equal(returned.body.lifecycleStatus, 'returned_unconfirmed');
+  assert.equal((await resolve(43, 1050, resolveUniqueRemoval, new Date())).outcome, 'resolved');
+  const current = await prisma.borrowing.findFirstOrThrow({ where: { copyId: old.copyId, returnedAt: null } });
+  const before = await snapshotApplicationRows(guard);
+  assertConfirmationError(await confirmation(old.borrowingId, { borrowerName: 'Old name' }), 409, 'BORROWING_NOT_CONFIRMABLE');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  assert.equal((await confirmation(current.borrowingId, { borrowerName: 'New name' })).status, 200);
+  assert.equal((await resolve(44, 1400, resolveUniqueReturn, new Date())).outcome, 'resolved');
+  assert.equal((await details(current.borrowingId)).body.lifecycleStatus, 'returned');
+  assert.equal((await resolve(45, 1050, resolveUniqueRemoval, new Date())).outcome, 'resolved');
+  const pending = await prisma.borrowing.findFirstOrThrow({ where: { copyId: old.copyId, returnedAt: null } });
+  await prisma.$transaction([
+    prisma.borrowing.update({ where: { borrowingId: pending.borrowingId }, data: {
+      lifecycleStatus: 'cancelled', cancelledAt: new Date(),
+    } }),
+    prisma.bookCopy.update({ where: { copyId: old.copyId }, data: { status: 'available' } }),
+  ]);
+  const terminal = await snapshotApplicationRows(guard);
+  for (const loan of [current, pending]) {
+    assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'New name' }), 409, 'BORROWING_NOT_CONFIRMABLE');
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), terminal);
+});
+
+test('confirmation rejects inconsistent copy state, original assignment and removal associations', async () => {
+  const loan = await createPendingLoan();
+  async function check() {
+    const before = await snapshotApplicationRows(guard);
+    assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'Alex' }), 409, 'BORROWING_INCONSISTENT');
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  }
+  await prisma.bookCopy.update({ where: { copyId: loan.copyId }, data: { status: 'available' } });
+  await check();
+  await prisma.bookCopy.update({ where: { copyId: loan.copyId }, data: { status: 'awaiting_borrower_name', sectionId: spareId } });
+  await check();
+  await prisma.bookCopy.update({ where: { copyId: loan.copyId }, data: { sectionId } });
+  await prisma.weightEventCopy.deleteMany({ where: { weightEventId: loan.removalEventId } });
+  await check();
+});
+
+test('known earlier and unsafe section evidence blocks confirmation without writes', async () => {
+  const loan = await createPendingLoan();
+  async function deferred() {
+    const before = await snapshotApplicationRows(guard);
+    assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'Alex' }), 409, 'CONFIRMATION_DEFERRED');
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  }
+  const queued = await prisma.weightReading.create({ data: reading(42, 1400) });
+  await deferred();
+  await prisma.weightReading.update({ where: { readingId: queued.readingId }, data: { processingStatus: 'review_required' } });
+  await deferred();
+  await prisma.weightReading.delete({ where: { readingId: queued.readingId } });
+  const unresolved = await event(60, { direction: 'return', resolutionStatus: 'unmatched' });
+  await deferred();
+  await prisma.weightEvent.delete({ where: { weightEventId: unresolved.weightEventId } });
+  await deferred(); // The processed significant source reading still exists.
+  await prisma.weightReading.delete({ where: { readingId: unresolved.readingId } });
+  await prisma.section.update({ where: { sectionId }, data: { requiresReconciliation: true } });
+  await deferred();
+});
+
+test('automatic return wins an actual database lock race against confirmation', async () => {
+  const loan = await createPendingLoan();
+  const client = await connectClient(testUrlString);
+  let returning, confirming;
+  async function advisoryLockObserved(granted) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const { rows } = await client.query(`SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
+        AND classid = 170024 AND objid = 5 AND granted = $1 AND database =
+        (SELECT oid FROM pg_database WHERE datname = current_database())) AS observed`, [granted]);
+      if (rows[0].observed) return true;
+      await delay(10);
+    }
+    return false;
+  }
+  try {
+    const { readingId } = await prisma.weightReading.create({ data: reading(42, 1400) });
+    await client.query('BEGIN');
+    await client.query('SELECT section_id FROM sections WHERE section_id = $1 FOR UPDATE', [sectionId]);
+    returning = resolveUniqueReturn({ sectionId, readingId });
+    assert.ok(await advisoryLockObserved(true), 'return must hold the shared lock before confirmation competes');
+    confirming = confirmation(loan.borrowingId, { borrowerName: 'Alex' });
+    assert.ok(await advisoryLockObserved(false), 'confirmation must be waiting on the same lock');
+  } finally {
+    try { await client.query('ROLLBACK'); } finally { await client.end(); }
+  }
+  assert.equal((await returning).outcome, 'resolved');
+  assertConfirmationError(await confirming, 409, 'BORROWING_NOT_CONFIRMABLE');
+  assert.equal((await details(loan.borrowingId)).body.lifecycleStatus, 'returned_unconfirmed');
+});
+
+test('confirmation lock contention is retryable without changing any record', async () => {
+  const loan = await createPendingLoan();
+  const client = await connectClient(testUrlString);
+  const before = await snapshotApplicationRows(guard);
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(170024, 5)');
+    assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'Alex' }), 503, 'BORROWING_LOCK_BUSY');
+    await client.query('ROLLBACK');
+    await client.query('BEGIN');
+    await client.query('SELECT copy_id FROM book_copies WHERE copy_id = $1 FOR SHARE', [loan.copyId]);
+    assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'Alex' }), 503, 'BORROWING_LOCK_BUSY');
+  } finally {
+    try { await client.query('ROLLBACK'); } finally { await client.end(); }
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  assert.equal((await confirmation(loan.borrowingId, { borrowerName: 'Alex' })).status, 200);
+});
+
+test('a late database error rolls back both confirmation writes and permits retry', async () => {
+  const loan = await createPendingLoan();
+  const client = await connectClient(testUrlString);
+  const before = await snapshotApplicationRows(guard);
+  try {
+    await client.query(`
+      CREATE FUNCTION fail_confirmation_copy() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.status = 'borrowed' AND EXISTS (
+          SELECT FROM borrowings WHERE copy_id = OLD.copy_id AND lifecycle_status = 'borrowed'
+        ) THEN
+          RAISE EXCEPTION 'fixture failure after loan update';
+        END IF;
+        RETURN NEW;
+      END; $$;
+      CREATE TRIGGER fail_confirmation_copy BEFORE UPDATE ON book_copies
+      FOR EACH ROW EXECUTE FUNCTION fail_confirmation_copy();
+    `);
+    const failed = await confirmation(loan.borrowingId, { borrowerName: 'Alex' });
+    assertConfirmationError(failed, 500, 'INTERNAL_ERROR');
+    assert.ok(!JSON.stringify(failed.body).includes('fixture failure'));
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  } finally {
+    try {
+      await client.query('DROP TRIGGER IF EXISTS fail_confirmation_copy ON book_copies; DROP FUNCTION IF EXISTS fail_confirmation_copy();');
+    } finally { await client.end(); }
+  }
+  assert.equal((await confirmation(loan.borrowingId, { borrowerName: 'Alex' })).status, 200);
 });

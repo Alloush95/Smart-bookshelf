@@ -8,6 +8,10 @@ export const activeRegistrationStates = ['awaiting_baseline', 'awaiting_book', '
 const registrationReadingFields = ['beforeReadingId', 'afterReadingId'];
 const blocked = (reason) => ({ classification: 'blocked', reason });
 
+export function isWeightNoiseTolerance(value) {
+  return typeof value === 'string' && noiseLiteral.test(value);
+}
+
 function validWeight(weight) {
   return weight?.isFinite() && weight.gte(0);
 }
@@ -85,7 +89,7 @@ export async function baselineEvidenceBlockReason(transaction, section, baseline
 export async function classifyQueuedWeightReading(transaction, {
   sectionId, readingId, noiseToleranceGrams = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5',
 }) {
-  if (typeof noiseToleranceGrams !== 'string' || !noiseLiteral.test(noiseToleranceGrams)) {
+  if (!isWeightNoiseTolerance(noiseToleranceGrams)) {
     return blocked('NOISE_TOLERANCE_INVALID');
   }
   const [lockedSection] = await transaction.$queryRaw`

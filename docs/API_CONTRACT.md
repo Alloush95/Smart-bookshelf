@@ -201,6 +201,10 @@ Weight events have a separate `resolutionStatus`: `awaiting_candidate_selection`
 
 For a uniquely matched removal combination, create one pending borrowing record per detected physical copy, all linked to the same `weightEventId` and `removedAt`; change each copy's status to `awaiting_borrower_name`. For an ambiguous removal, the public selects one matching combination; resolving the event then creates one pending borrowing record per selected copy. Each copy can have only one open borrowing at a time. Confirmation requires a non-empty `borrowerName`, updates the existing record, sets `confirmedAt`, and changes that copy's status to `borrowed`. It must not create another borrowing.
 
+`POST /borrowings/{borrowingId}/confirm` is implemented as a public write. Supply a borrowing UUID, no query parameters, and an `application/json` object containing only `borrowerName`. Surrounding whitespace is trimmed. Unicode names are supported. Blank names, control characters, bidi formatting controls, and names above the provisional limit of 120 Unicode code points are rejected with `400 VALIDATION_ERROR`. The development name is self-reported, and public deployment requires privacy approval.
+
+Confirmation takes the same transaction-scoped advisory lock as weight resolution, then the section and sensor locks and deterministic inventory locks. The transaction verifies the original resolved removal and copy association, and commits the server timestamp, name, and both status changes together. A fresh confirmation defers while queued readings, unresolved events, unsafe sensor evidence, active registration, or reconciliation make the ordering uncertain. A return that commits first closes the pending loan as usual. A later valid return closes a confirmed loan as `returned`. The database can enforce ordering against persisted evidence. Readings that have yet to arrive remain a live hardware integration limitation.
+
 Automatically process a return only if the matching copy (or uniquely matched combination of copies) is unambiguous **and** the weight increase is detected in each copy's original assigned section. If a copy appears to return in another section, flag the event for review, leave the borrowing open, and do not change the copy status or assigned `sectionId`. Ambiguous or unmatched returns also require review and must not automatically change copy status.
 
 If a uniquely matched copy returns to its original section before the borrower name is supplied, the backend automatically closes the existing pending borrowing, preserves `removedAt`, leaves `confirmedAt` null, sets `returnedAt`, and changes the copy status to `available`. The lifecycle value for that record is `returned_unconfirmed`. For a confirmed loan, a matching return in the original section sets `returnedAt`, closes the borrowing, and changes the copy to `available`; its `sectionId` remains unchanged. Borrowing lifecycle values are not BookCopy statuses.
@@ -830,7 +834,17 @@ Each selected copy becomes `awaiting_borrower_name` and receives its own pending
 }
 ```
 
-An empty or whitespace-only name returns `400`. Repeating a confirmation for the same record must not create a duplicate borrowing.
+This response uses `Cache-Control: no-store`. Repeating the same trimmed name for an open confirmed loan returns `200` with its original `confirmedAt`. Refresh the pending feed, borrowing detail or history, and affected inventory after success. These retry and conflict conventions remain provisional for team review.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid UUID, query parameters, or JSON payload. |
+| 404 | `BORROWING_NOT_FOUND` | A valid UUID does not identify a borrowing. |
+| 409 | `BORROWER_NAME_CONFLICT` | The open confirmed loan already has a different name. |
+| 409 | `BORROWING_NOT_CONFIRMABLE` | The borrowing has already been returned or cancelled. |
+| 409 | `BORROWING_INCONSISTENT` | The borrowing, original removal, or copy is inconsistent. |
+| 409 | `CONFIRMATION_DEFERRED` | Section evidence needs processing or review before confirmation can safely commit. |
+| 503 | `BORROWING_LOCK_BUSY` | A required lock is busy. Retry the same request. |
 
 ### Return before name confirmation / return after confirmation
 

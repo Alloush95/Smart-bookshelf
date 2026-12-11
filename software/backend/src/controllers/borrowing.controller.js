@@ -1,6 +1,7 @@
 import { sendError } from '../middleware/error-handler.js';
 import {
-  decodeHistoryCursor, decodePendingCursor, findBorrowing, listBorrowingHistory, listPendingBorrowings, parseHistoryTime,
+  confirmBorrowing, decodeHistoryCursor, decodePendingCursor, findBorrowing,
+  listBorrowingHistory, listPendingBorrowings, parseHistoryTime,
 } from '../services/borrowing.service.js';
 import { isInventoryId } from '../services/inventory.service.js';
 import { queryIssue } from './query-validation.js';
@@ -8,6 +9,50 @@ import { queryIssue } from './query-validation.js';
 const parameters = new Set(['limit', 'cursor']);
 const detailParameters = new Set();
 const historyParameters = new Set([...parameters, 'copyId', 'from', 'to']);
+const confirmationErrors = {
+  BORROWING_NOT_FOUND: [404, 'Borrowing not found.'],
+  BORROWING_NOT_CONFIRMABLE: [409, 'This borrowing can no longer be confirmed.'],
+  BORROWING_INCONSISTENT: [409, 'The borrowing or its copy has inconsistent state.'],
+  BORROWER_NAME_CONFLICT: [409, 'This borrowing already has a different name.'],
+  CONFIRMATION_DEFERRED: [409, 'Resolve pending or unsafe section evidence before confirming.'],
+  BORROWING_LOCK_BUSY: [503, 'Borrowing confirmation is temporarily busy. Retry the request.'],
+};
+
+function confirmationIssue(request) {
+  if (!isInventoryId(request.params.borrowingId)) return ['borrowingId', 'must be a UUID'];
+  const queryError = queryIssue(request.query, detailParameters);
+  if (queryError) return queryError;
+  const body = request.body;
+  if (!request.is('application/json') || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return ['body', 'must be an application/json object'];
+  }
+  if (Object.keys(body).some((field) => field !== 'borrowerName')) {
+    return ['body', 'may only contain borrowerName'];
+  }
+  if (typeof body.borrowerName !== 'string' || /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(body.borrowerName)) {
+    return ['borrowerName', 'must be a string without control characters'];
+  }
+  const name = body.borrowerName.trim();
+  if (!name || [...name].length > 120 || !/[^\p{Cf}\s]/u.test(name)) {
+    return ['borrowerName', 'must contain a nonblank name of at most 120 characters'];
+  }
+  return null;
+}
+
+export async function postBorrowingConfirmation(request, response) {
+  response.set('Cache-Control', 'no-store');
+  const issue = confirmationIssue(request);
+  if (issue) {
+    const [field, reason] = issue;
+    return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid borrowing confirmation.', [{ field, issue: reason }]);
+  }
+  const result = await confirmBorrowing(request.params.borrowingId, request.body.borrowerName.trim());
+  if (result.error) {
+    const [status, message] = confirmationErrors[result.error];
+    return sendError(response, status, result.error, message);
+  }
+  return response.status(200).json(result.borrowing);
+}
 
 function invalidHistoryQuery(response, [field, issue]) {
   return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid borrowing history query.', [{ field, issue }]);
