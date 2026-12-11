@@ -58,3 +58,11 @@ export async function readReturnedFrame(stream, { borrowingId, copyId }, section
   assert.equal(frame, `event: copy.returned\ndata: ${JSON.stringify({ borrowingId, copyId, sectionId })}`);
   return frame;
 }
+
+export async function readResolutionRequiredFrame(stream, { weightEventId, sectionId, direction, resolutionStatus }) {
+  const frame = await stream.read();
+  assert.equal(frame, `event: weight-event.resolution-required\ndata: ${JSON.stringify({
+    weightEventId, sectionId, direction, resolutionStatus,
+  })}`);
+  return frame;
+}

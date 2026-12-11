@@ -76,6 +76,17 @@ export function publishCopyReturned({ borrowingId, copyId, sectionId }) {
   if (Buffer.byteLength(frame) <= maxFrameBytes) broadcast(frame);
 }
 
+export function publishWeightEventResolutionRequired({ weightEventId, sectionId, direction, resolutionStatus }) {
+  if ([weightEventId, sectionId].some((id) => typeof id !== 'string' || !isInventoryId(id))) return;
+  if (direction !== 'removal' && direction !== 'return') return;
+  if (resolutionStatus !== 'unmatched' && resolutionStatus !== 'awaiting_admin_resolution' &&
+      !(direction === 'removal' && resolutionStatus === 'awaiting_candidate_selection')) return;
+  const frame = `event: weight-event.resolution-required\ndata: ${JSON.stringify({
+    weightEventId, sectionId, direction, resolutionStatus,
+  })}\n\n`;
+  if (Buffer.byteLength(frame) <= maxFrameBytes) broadcast(frame);
+}
+
 export function closeEventStreams() {
   shuttingDown = true;
   for (const response of subscribers) {

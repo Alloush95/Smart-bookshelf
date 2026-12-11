@@ -533,10 +533,15 @@ For the implemented REST workflow, refresh pending borrowings, details or histor
 | `borrowing.pending` | Implemented. One notification per newly created pending borrowing after an automatically resolved unique removal or a fresh public candidate selection commits. | `borrowingId`, `copyId`, `weightEventId` |
 | `borrowing.confirmed` | Implemented. One notification after borrower confirmation commits the transition from `awaiting_borrower_name` to `borrowed`. | `borrowingId`, `copyId` |
 | `copy.returned` | Implemented. One notification per closed borrowing after an automatic return commits. Multiple-copy returns emit frames in copy ID order. | `borrowingId`, `copyId`, `sectionId` |
+| `weight-event.resolution-required` | Implemented. One notification after a new unresolved event and its source reading's processed status commit. | `weightEventId`, `sectionId`, `direction`, `resolutionStatus` |
 
-On `borrowing.pending`, refresh pending borrowings and relevant inventory. On `borrowing.confirmed` and `copy.returned`, refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Treat the notifications as invalidation hints and read the current state from REST. `copy.returned` carries the original borrowing ID, copy ID, and validated return section ID. It covers both `returned` and `returned_unconfirmed`, including mixed multi-copy returns. Historical retries, duplicate reading deliveries, rejected or rolled-back operations, unresolved outcomes, and no-change readings remain silent.
+On `borrowing.pending`, refresh pending borrowings and relevant inventory. On `borrowing.confirmed` and `copy.returned`, refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Treat the notifications as invalidation hints and read the current state from REST. `copy.returned` carries the original borrowing ID, copy ID, and validated return section ID. It covers both `returned` and `returned_unconfirmed`, including mixed multi-copy returns.
 
-Later notification proposals include `removal.detected`, `weight-event.resolution-required`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
+`weight-event.resolution-required` supports `removal` and `return` with `unmatched` or `awaiting_admin_resolution`, and `removal` with `awaiting_candidate_selection`. Administrator review includes ambiguous returns, suspected wrong-section returns, and incomplete searches. Historical retries, duplicate reading deliveries, rolled-back operations, and operations that stop before recording an event stay silent. A candidate selection that commits emits `borrowing.pending` for the newly created loans.
+
+On an unresolved removal notification, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Get offered combinations from that pending response and enable selection only when it supplies an eligible choice. SSE carries no candidate evidence. On an unresolved return notification, clients can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrative retrieval and resolution of unresolved events belong to Phase 6.
+
+Later notification proposals include `removal.detected`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
 
 Example SSE frames
 
@@ -555,6 +560,12 @@ data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
 ```text
 event: copy.returned
 data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-uuid"}
+
+```
+
+```text
+event: weight-event.resolution-required
+data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction":"removal","resolutionStatus":"awaiting_candidate_selection"}
 
 ```
 

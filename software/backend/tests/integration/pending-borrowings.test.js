@@ -8,7 +8,9 @@ import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn 
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
-import { assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent, readReturnedFrame } from './event-stream.js';
+import {
+  assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent, readResolutionRequiredFrame, readReturnedFrame,
+} from './event-stream.js';
 
 const guard = await verifyTestDatabase();
 process.env.DATABASE_URL = testUrlString;
@@ -885,6 +887,7 @@ test('single-copy selection publishes once and historical retries remain silent 
   assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
   // The next equal-weight removal is a distinct event and loan for the same copy.
   const next = await resolve(43, 350, recordUnresolvedWeightEvent, new Date());
+  await readResolutionRequiredFrame(stream, { ...next, sectionId, direction: 'removal' });
   const reborrow = await select(next.weightEventId, [id(20)]);
   assert.equal(reborrow.status, 201);
   assert.deepEqual(await readPendingEvent(stream), selectionNotifications(reborrow.body)[0]);
@@ -1239,19 +1242,34 @@ test('SSE keeps committed removal and return notifications when a later queue tr
   assert.deepEqual(recovered.processed.map(({ direction }) => direction), ['removal']);
 });
 
-test('SSE stays silent for no-change and unresolved readings', async (t) => {
+test('only the committed unresolved event publishes before candidate selection releases the queue', async (t) => {
   await addCopy(20, 350);
   await addCopy(21, 350);
   await prisma.weightReading.createMany({ data: [reading(41, 1398), reading(42, 1050)] });
+  const later = await prisma.weightReading.create({ data: reading(43, 1400) });
   t.mock.timers.enable({ apis: ['setInterval'] });
   const stream = await subscribe(t);
   const run = await processWeightQueue({ sectionIds: [sectionId] });
   assert.deepEqual(run.processed.map(({ outcome }) => outcome), ['no_change', 'recorded']);
   assert.equal(run.processed[1].resolutionStatus, 'awaiting_candidate_selection');
-  assert.equal((await page()).items[0].type, 'weight_event');
+  const [item] = (await page()).items;
+  assert.equal(item.type, 'weight_event');
+  assert.equal(item.weightEventId, run.processed[1].weightEventId);
+  assert.deepEqual(item.candidateCombinations.map((set) => set.map(({ copyId }) => copyId)), [[id(20)], [id(21)]]);
+  await readResolutionRequiredFrame(stream, item);
   assert.equal(await prisma.borrowing.count(), 0);
-  t.mock.timers.tick(15_000);
-  assert.equal(await stream.read(), ': keep-alive');
+  assert.equal((await prisma.weightReading.findUniqueOrThrow({ where: { readingId: later.readingId } }))
+    .processingStatus, 'queued');
+  assert.equal(run.stops[0].reason, 'WEIGHT_EVENT_UNRESOLVED');
+  await assertStreamQuiet(t, stream);
+  const chosen = await select(item.weightEventId, [id(20)]);
+  assert.equal(chosen.status, 201);
+  assert.deepEqual(await readPendingEvent(stream), selectionNotifications(chosen.body)[0]);
+  await assertStreamQuiet(t, stream);
+  const resumed = await processWeightQueue({ sectionIds: [sectionId] });
+  assert.deepEqual(resumed.processed.map(({ readingId, direction }) => [readingId, direction]), [[later.readingId, 'return']]);
+  await readReturnedFrame(stream, chosen.body.borrowings[0], sectionId);
+  await assertStreamQuiet(t, stream);
 });
 
 test('SSE isolates delivery failures and disconnects a backpressured client', async (t) => {

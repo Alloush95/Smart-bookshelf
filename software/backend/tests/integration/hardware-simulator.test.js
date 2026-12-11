@@ -7,7 +7,9 @@ import { afterEach, test } from 'node:test';
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testDatabase, testUrlString, verifyTestDatabase,
 } from './test-database.js';
-import { assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent, readReturnedFrame } from './event-stream.js';
+import {
+  assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent, readResolutionRequiredFrame, readReturnedFrame,
+} from './event-stream.js';
 
 const script = new URL('../../scripts/hardware-simulator.js', import.meta.url);
 const empty = async (client) => assert.ok(Object.values(await countApplicationRows(client)).every((count) => count === 0));
@@ -627,9 +629,16 @@ for (const [command, options, resolutionStatus] of [
   ['weight 1369', {}, 'unmatched'],
 ]) {
   test(`an interactive ${resolutionStatus} event holds subsequent readings`, { timeout: 20_000 }, async (t) => {
-    const { cli } = await started(t, options);
+    const { cli, fixture } = await started(t, options);
+    const stream = await openEventStream(fixture.origin, { Origin: loopbackVite });
+    t.after(() => stream.close());
+    await assertEventHandshake(stream);
     const review = await change(cli, command);
     assert.equal(review.queue.processed[0].resolutionStatus, resolutionStatus);
+    await readResolutionRequiredFrame(stream, {
+      weightEventId: review.queue.processed[0].weightEventId, sectionId: fixture.sectionId,
+      direction: 'removal', resolutionStatus,
+    });
     assert.ok(review.state.copies.every(({ status }) => status === 'available'));
     if (resolutionStatus === 'awaiting_candidate_selection') assert.deepEqual(review.state.physicalPresent, ['A', 'C']);
     const held = await change(cli, 'weight 950');

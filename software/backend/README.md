@@ -486,6 +486,7 @@ stream.addEventListener('open', refresh);
 stream.addEventListener('borrowing.pending', refresh);
 stream.addEventListener('borrowing.confirmed', refresh);
 stream.addEventListener('copy.returned', refresh);
+stream.addEventListener('weight-event.resolution-required', refresh);
 stream.addEventListener('error', () => markDataStale());
 
 function dispose() {
@@ -512,7 +513,19 @@ data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-
 
 ```
 
-Use the confirmation and return events as invalidation hints to refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Read the loan's current lifecycle from REST. PostgreSQL and REST remain authoritative. Retries, duplicate readings, rejected or unresolved returns, and rolled-back transactions are silent. Notifications are best effort and offer no replay. Unresolved-event, inventory, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
+Use the confirmation and return events as invalidation hints to refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Read the loan's current lifecycle from REST.
+
+A newly recorded unresolved event emits one `weight-event.resolution-required` frame after the event and processed source reading commit. The payload contains the persisted event ID, section ID, direction, and resolution status. Both `removal` and `return` support `unmatched` and `awaiting_admin_resolution`. Public `awaiting_candidate_selection` applies to removals.
+
+```text
+event: weight-event.resolution-required
+data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction":"removal","resolutionStatus":"awaiting_candidate_selection"}
+
+```
+
+For unresolved removals, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Use only the candidate combinations offered by the pending response. For unresolved returns, a connected client can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrative retrieval and resolution of unresolved events belong to Phase 6.
+
+PostgreSQL and REST remain authoritative. Retries, duplicate readings, rolled-back transactions, and operations that stop before recording an event stay silent. A successful candidate selection emits `borrowing.pending` for newly created loans. Notifications are best effort and offer no replay. Inventory, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
 
 Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
 

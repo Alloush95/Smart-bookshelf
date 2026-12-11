@@ -1,7 +1,9 @@
 import { Prisma } from '../generated/prisma/client.ts';
 import { matchAmbiguousRemoval, matchQueuedWeightReading, matchingLimits } from './weight-matching.service.js';
 import { isInventoryId } from './inventory.service.js';
-import { publishBorrowingPending, publishCopyReturned } from './event-stream.service.js';
+import {
+  publishBorrowingPending, publishCopyReturned, publishWeightEventResolutionRequired,
+} from './event-stream.service.js';
 import { baselineBlockReason, baselineEvidenceBlockReason, activeRegistrationStates } from './weight-detection.service.js';
 import {
   isResolutionLockBusy, lockResolutionSection, lockSectionInventory, lockSectionWeightSensor, lockWeightResolution,
@@ -507,16 +509,19 @@ async function resolveWeightChange(mode, {
         }
         const candidateCombinations = await loadCandidateEvidence(transaction, match);
         if (!candidateCombinations) return { outcome: 'blocked', reason: 'CANDIDATE_EVIDENCE_CHANGED' };
-        const { weightEventId } = await transaction.weightEvent.create({
+        const unresolvedEvent = await transaction.weightEvent.create({
           data: {
             readingId, sectionId, previousWeightGrams: section.baselineWeightGrams,
             currentWeightGrams: reading.weightGrams, deltaWeightGrams: match.deltaWeightGrams,
             direction: match.direction, resolutionStatus, candidateCombinations, detectedAt, resolvedAt: null,
           },
-          select: { weightEventId: true },
+          select: { weightEventId: true, sectionId: true, direction: true, resolutionStatus: true },
         });
         await markReadingProcessed(transaction, sectionId, readingId);
-        return { outcome: 'recorded', weightEventId, resolutionStatus };
+        return {
+          outcome: 'recorded', weightEventId: unresolvedEvent.weightEventId,
+          resolutionStatus: unresolvedEvent.resolutionStatus, unresolvedEvent,
+        };
       }
       const direction = queue ? match.direction : mode;
       const isReturn = direction === 'return';
@@ -609,10 +614,11 @@ async function resolveWeightChange(mode, {
     }
     throw error;
   }
-  const { newPendingBorrowings, closedBorrowings, ...result } = committed;
+  const { newPendingBorrowings, closedBorrowings, unresolvedEvent, ...result } = committed;
   for (const { borrowingId, copyId } of newPendingBorrowings ?? []) {
     publishBorrowingPending({ borrowingId, copyId, weightEventId: result.weightEventId });
   }
   for (const borrowing of closedBorrowings ?? []) publishCopyReturned(borrowing);
+  if (unresolvedEvent) publishWeightEventResolutionRequired(unresolvedEvent);
   return queue ? { ...result, sectionId, ...(readingId ? { readingId } : {}) } : result;
 }
