@@ -541,6 +541,21 @@ On `borrowing.pending`, refresh pending borrowings and relevant inventory. On `b
 
 On an unresolved removal notification, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Get offered combinations from that pending response and enable selection only when it supplies an eligible choice. SSE carries no candidate evidence. On an unresolved return notification, clients can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrative retrieval and resolution of unresolved events belong to Phase 6.
 
+### Phase 5 frontend refresh matrix
+
+Phase 5 retains the four implemented events. `inventory.updated` is deferred until a separate inventory invalidation requirement is demonstrated. `removal.detected` is outside the Phase 5 implementation.
+
+| Event | Pending feed | Borrowing detail | Borrowing history | Book catalog | Copy details and lists | Section inventory | Bookcase inventory |
+|---|---|---|---|---|---|---|---|
+| `borrowing.pending` | Refresh | Invalidate the affected loan | Invalidate relevant history | Refresh availability and copy summaries | Refresh affected copy and status-filtered lists | Refresh affected section | Invalidate affected hierarchy |
+| `borrowing.confirmed` | Refresh | Refresh affected loan | Invalidate relevant history | Refresh displayed copy status | Refresh affected copy and status-filtered lists | Refresh displayed copy status | Invalidate displayed copy summaries |
+| `copy.returned` | Refresh | Refresh the original loan | Invalidate relevant history | Refresh availability and copy summaries | Refresh affected copy and status-filtered lists | Refresh the supplied section | Invalidate affected hierarchy |
+| `weight-event.resolution-required` | Refresh for removal. A return can show a generic notice. | No loan invalidation | No loan invalidation | No availability invalidation | Refresh when showing the section measurement | Refresh the supplied section | Invalidate if showing the section measurement |
+
+Use one application-scoped `EventSource`. Attach handlers before taking the REST snapshot on `open`, and repeat that snapshot on reconnect. If the UI fetched before `open`, reconcile again on `open`. Treat each frame as resource invalidation and refresh affected resources after successful REST mutations as well. Deduplicate resource keys within a multi-copy burst, permit one fetch in flight per key, and run a trailing fetch if that key was invalidated during its request. Restart affected paginated collections at page one. Mark disconnected or failed reads as potentially stale. The single-process stream is best effort, and a missed frame during an uninterrupted connection has no guaranteed immediate recovery.
+
+Stable ingestion can update `currentWeightGrams` and `weightMeasuredAt` before resolution, including insignificant changes and readings queued behind an unresolved event. Heartbeats can update recorded device `status` and `lastSeenAt`. Section REST derives `effectiveStatus` at read time, so elapsed time alone can make a device offline. These telemetry changes emit no Phase 5 SSE. A healthy stream can therefore coexist with stale telemetry. Browser EventSource integration and rendering are separate verification work.
+
 Later notification proposals include `removal.detected`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
 
 Example SSE frames

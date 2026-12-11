@@ -147,6 +147,28 @@ async function assertNoConcurrentOpenLoans(client) {
   assert.deepEqual(rows, []);
 }
 
+async function observe(t, fixture, origin = loopbackVite) {
+  const stream = await openEventStream(fixture.origin, { Origin: origin });
+  t.after(() => stream.close());
+  await assertEventHandshake(stream);
+  return stream;
+}
+
+async function assertInventory(fixture, copyId, status) {
+  const { body: copy } = await api(fixture, `/copies/${copyId}`);
+  assert.equal(copy.status, status);
+  const { body: catalog } = await api(fixture, '/books');
+  const book = catalog.items.find(({ bookId }) => bookId === copy.bookId);
+  assert.deepEqual(book.availability, { activeCopies: 1, availableCopies: status === 'available' ? 1 : 0 });
+  assert.equal(book.copies.find((item) => item.copyId === copyId).status, status);
+  const { body: section } = await api(fixture, `/sections/${fixture.sectionId}`);
+  assert.equal(section.copies.find((item) => item.copyId === copyId).status, status);
+  const { body: bookcase } = await api(fixture, `/bookcases/${section.bookcase.bookcaseId}`);
+  const nested = bookcase.shelves.flatMap(({ sections }) => sections).find(({ sectionId }) => sectionId === fixture.sectionId);
+  assert.equal(nested.copies.find((item) => item.copyId === copyId).status, status);
+  return { copyStatus: copy.status, availability: book.availability, sectionStatus: status, bookcaseStatus: status };
+}
+
 test('simulator delivers SSE to both Vite origins and quits with live streams before cleaning its database',
   { timeout: 20_000 }, async (t) => {
     const { cli, fixture } = await started(t);
@@ -179,20 +201,29 @@ test('simulator delivers SSE to both Vite origins and quits with live streams be
     // The existing afterEach guard verifies all fixture tables are empty.
   });
 
-test('simulator remove, HTTP confirm and simulator return complete the same persisted loan',
+test('two continuous simulator streams observe the committed removal, confirmation and return of the same loan',
   { timeout: 25_000 }, async (t) => {
     const { cli, fixture, initial } = await started(t);
     const { copyId } = fixture.copies.find(({ label }) => label === 'A');
+    const subscribers = await Promise.all([observe(t, fixture, localhostVite), observe(t, fixture)]);
     const client = await connectClient(testUrlString);
     try {
       assert.equal(initial.verifiedBaselineGrams, '1400');
       assert.deepEqual(await borrowingRows(client), []);
-      const removal = await change(cli, 'remove A');
+      await assertInventory(fixture, copyId, 'available');
+      assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items, []);
+      assert.deepEqual((await api(fixture, '/borrowings/history')).body.items, []);
+      const removing = change(cli, 'remove A');
+      const observedPending = await Promise.all(subscribers.map(readPendingEvent));
+      const before = await borrowingRows(client);
+      assert.equal(before.length, 1);
+      const expectedPending = { borrowingId: before[0].borrowing_id, copyId, weightEventId: before[0].removal_event_id };
+      assert.deepEqual(observedPending, [expectedPending, expectedPending]);
+      const removedInventory = await assertInventory(fixture, copyId, 'awaiting_borrower_name');
+      const removal = await removing;
       assert.equal(removal.receipt.status, 201);
       assert.equal(removal.receipt.processingStatus, 'queued');
       assert.equal(removal.state.verifiedBaselineGrams, '1050');
-      const before = await borrowingRows(client);
-      assert.equal(before.length, 1);
       assert.equal(before[0].copy_id, copyId);
       assert.equal(before[0].status, 'awaiting_borrower_name');
       const pending = (await api(fixture, '/borrowings/pending')).body;
@@ -200,6 +231,9 @@ test('simulator remove, HTTP confirm and simulator return complete the same pers
       assert.deepEqual(pending.items.map(({ borrowingId, weightEventId }) => [borrowingId, weightEventId]),
         [[before[0].borrowing_id, removal.queue.processed[0].weightEventId]]);
       const path = `/borrowings/${before[0].borrowing_id}`;
+      const { body: removedDetail } = await api(fixture, path);
+      assertReadMatchesLoan(removedDetail, before[0]);
+      assert.deepEqual((await api(fixture, '/borrowings/history')).body.items, [removedDetail]);
 
       const snapshot = await snapshotApplicationRows(client);
       for (const origin of [localhostVite, loopbackVite]) await preflight(fixture, path + '/confirm', { origin });
@@ -211,7 +245,10 @@ test('simulator remove, HTTP confirm and simulator return complete the same pers
       assert.deepEqual(await snapshotApplicationRows(client), snapshot);
 
       const payload = { borrowerName: 'Alex Fixture' };
-      const confirmed = await frontendPost(fixture, path + '/confirm', payload, 200, loopbackVite);
+      const confirming = frontendPost(fixture, path + '/confirm', payload, 200, loopbackVite);
+      const [confirmedFrame] = await Promise.all(subscribers.map((stream) => readConfirmedFrame(stream, expectedPending)));
+      const confirmedInventory = await assertInventory(fixture, copyId, 'borrowed');
+      const confirmed = await confirming;
       const committed = await snapshotApplicationRows(client);
       assert.deepEqual(await frontendPost(fixture, path + '/confirm', payload, 200), confirmed);
       assert.equal((await frontendPost(fixture, path + '/confirm', { borrowerName: 'Different name' }, 409)).error.code,
@@ -222,12 +259,17 @@ test('simulator remove, HTTP confirm and simulator return complete the same pers
       assert.equal(confirmedRows[0].status, 'borrowed');
       const detail = (await api(fixture, path)).body;
       assertReadMatchesLoan(detail, confirmedRows[0]);
+      assert.deepEqual((await api(fixture, '/borrowings/history')).body.items, [detail]);
       assert.equal(detail.confirmedAt, confirmed.confirmedAt);
       assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items, []);
       assert.equal((await api(fixture, `/copies/${copyId}`)).body.status, 'borrowed');
       await assertNoConcurrentOpenLoans(client);
 
-      const returned = await change(cli, 'return A');
+      const returning = change(cli, 'return A');
+      const [returnedFrame] = await Promise.all(subscribers.map((stream) =>
+        readReturnedFrame(stream, expectedPending, fixture.sectionId)));
+      const returnedInventory = await assertInventory(fixture, copyId, 'available');
+      const returned = await returning;
       assert.equal(returned.receipt.status, 201);
       assert.equal(returned.state.verifiedBaselineGrams, '1400');
       const [after] = await borrowingRows(client);
@@ -239,6 +281,7 @@ test('simulator remove, HTTP confirm and simulator return complete the same pers
       assert.equal(ledger.items.length, 1);
       assertReadMatchesLoan(ledger.items[0], after);
       assert.deepEqual((await api(fixture, path)).body, ledger.items[0]);
+      assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items, []);
       assert.equal((await api(fixture, `/copies/${copyId}`)).body.status, 'available');
       assert.equal(after.section_id, fixture.sectionId);
       const { rows: [section] } = await client.query(
@@ -254,6 +297,11 @@ test('simulator remove, HTTP confirm and simulator return complete the same pers
         remove: removal.receipt, pending: pending.items[0], confirm: confirmed, detail,
         return: returned.receipt, history: ledger.items[0], before: before[0], after, baseline: section,
       } }));
+      t.diagnostic(JSON.stringify({ lifecycleSseEvidence: {
+        frames: [`event: borrowing.pending\ndata: ${JSON.stringify(observedPending[0])}`, confirmedFrame, returnedFrame],
+        rest: [[removedDetail.lifecycleStatus, removedInventory], [detail.lifecycleStatus, confirmedInventory],
+          [ledger.items[0].lifecycleStatus, returnedInventory]],
+      } }));
       await quit(cli);
     } finally { await client.end(); }
   });
@@ -261,9 +309,11 @@ test('simulator remove, HTTP confirm and simulator return complete the same pers
 test('simulator process resumes a queued return after HTTP candidate selection commits',
   { timeout: 25_000 }, async (t) => {
     const { cli, fixture } = await started(t, { SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS: '100' });
+    const stream = await observe(t, fixture);
     const removed = await change(cli, 'remove B');
     const ambiguous = removed.queue.processed[0];
     assert.equal(ambiguous.resolutionStatus, 'awaiting_candidate_selection');
+    await readResolutionRequiredFrame(stream, { ...ambiguous, sectionId: fixture.sectionId, direction: 'removal' });
     const queued = await change(cli, 'return B');
     assert.equal(queued.queue.stops[0].reason, 'WEIGHT_EVENT_UNRESOLVED');
     const expectedCopy = fixture.copies.find(({ label }) => label === 'B').copyId;
@@ -293,6 +343,9 @@ test('simulator process resumes a queued return after HTTP candidate selection c
       assert.deepEqual(chosen.copyIds, [expectedCopy]);
       assert.equal(chosen.borrowings.length, 1);
       assert.equal(chosen.borrowings[0].lifecycleStatus, 'awaiting_borrower_name');
+      assert.deepEqual(await readPendingEvent(stream), {
+        borrowingId: chosen.borrowings[0].borrowingId, copyId: expectedCopy, weightEventId: ambiguous.weightEventId,
+      });
       const { rows } = await client.query(
         'SELECT candidate_combinations, resolution_status FROM weight_events WHERE weight_event_id = $1',
         [ambiguous.weightEventId],
@@ -309,6 +362,7 @@ test('simulator process resumes a queued return after HTTP candidate selection c
       assert.equal(weights.last_read_at.toISOString(), weights.pending_measured_at.toISOString());
       assert.equal(weights.processing_status, 'queued');
       assert.equal((await api(fixture, '/borrowings/pending')).body.items[0].borrowingId, chosen.borrowings[0].borrowingId);
+      assert.ok((await api(fixture, '/borrowings/pending')).body.items.every(({ type }) => type === 'borrowing'));
       await assertNoConcurrentOpenLoans(client);
       const selectionSnapshot = await snapshotApplicationRows(client);
       assert.deepEqual(await frontendPost(fixture, selectionPath, { copyIds: [expectedCopy] }, 200), chosen);
@@ -343,6 +397,7 @@ test('simulator process resumes a queued return after HTTP candidate selection c
       [[queued.receipt.readingId, 'return', [expectedCopy]]]);
     const state = await json(cli, 'State');
     assert.equal(state.verifiedBaselineGrams, '1400');
+    await readReturnedFrame(stream, chosen.borrowings[0], fixture.sectionId);
     const detail = await fetch(`${fixture.origin}/api/v1/borrowings/${chosen.borrowings[0].borrowingId}`);
     assert.equal(detail.status, 200);
     assert.equal((await detail.json()).lifecycleStatus, 'returned_unconfirmed');
@@ -543,37 +598,52 @@ test('interactive lifecycle uses authenticated HTTP, retries an identical lost r
     } finally { await client.end(); }
   });
 
-test('both copies from one simulated removal can be confirmed independently through HTTP',
+test('one multi-copy simulator removal supports independent confirmations and a mixed return',
   { timeout: 25_000 }, async (t) => {
     const { cli, fixture } = await started(t);
-    const removed = await change(cli, 'remove B C');
+    const stream = await observe(t, fixture);
+    const removed = await change(cli, 'remove A B C');
     assert.equal(removed.receipt.status, 201);
-    assert.equal(removed.state.verifiedBaselineGrams, '350');
-    const { items } = (await api(fixture, '/borrowings/pending')).body;
-    assert.equal(items.length, 2);
+    assert.equal(removed.state.verifiedBaselineGrams, '0');
+    const items = (await api(fixture, '/borrowings/pending')).body.items.sort((a, b) => a.copyId.localeCompare(b.copyId));
+    assert.equal(items.length, 3);
+    for (const { borrowingId, copyId, weightEventId } of items) {
+      assert.equal(weightEventId, removed.queue.processed[0].weightEventId);
+      assert.deepEqual(await readPendingEvent(stream), { borrowingId, copyId, weightEventId });
+    }
     const names = ['First Fixture', 'Second Fixture'];
-    for (const [index, item] of items.entries()) {
-      assert.equal(item.weightEventId, removed.queue.processed[0].weightEventId);
+    for (const [index, item] of items.slice(0, names.length).entries()) {
       const { lifecycleStatus } = await frontendPost(fixture, `/borrowings/${item.borrowingId}/confirm`,
         { borrowerName: names[index] }, 200);
       assert.equal(lifecycleStatus, 'borrowed');
-      assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items, items.slice(index + 1));
+      await readConfirmedFrame(stream, item);
+      assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items.map(({ borrowingId }) => borrowingId).sort(),
+        items.slice(index + 1).map(({ borrowingId }) => borrowingId).sort());
     }
-    const returned = await change(cli, 'return B C');
+    const returned = await change(cli, 'return A B C');
     assert.equal(returned.queue.processed[0].direction, 'return');
     assert.equal(returned.state.verifiedBaselineGrams, '1400');
     const client = await connectClient(testUrlString);
     try {
       const loans = await borrowingRows(client);
-      assert.equal(loans.length, 2);
+      assert.equal(loans.length, 3);
+      const { body: ledger } = await api(fixture, '/borrowings/history');
+      assert.equal(ledger.items.length, 3);
       for (const [index, item] of items.entries()) {
+        await readReturnedFrame(stream, item, fixture.sectionId);
         const row = loans.find(({ borrowing_id }) => borrowing_id === item.borrowingId);
-        assert.equal(row.borrower_name, names[index]);
-        assert.equal(row.lifecycle_status, 'returned');
+        assert.equal(row.borrower_name, names[index] ?? null);
+        assert.equal(row.lifecycle_status, index < names.length ? 'returned' : 'returned_unconfirmed');
         assert.equal(row.return_event_id, returned.queue.processed[0].weightEventId);
+        assertReadMatchesLoan(ledger.items.find(({ borrowingId }) => borrowingId === item.borrowingId), row);
+        await assertInventory(fixture, item.copyId, 'available');
+        assert.equal((await frontendPost(fixture, `/borrowings/${item.borrowingId}/confirm`,
+          { borrowerName: 'Late Fixture' }, 409)).error.code, 'BORROWING_NOT_CONFIRMABLE');
       }
+      assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items, []);
+      assert.deepEqual(await borrowingRows(client), loans);
       assert.equal((await client.query('SELECT count(*)::int AS count FROM weight_events')).rows[0].count, 2);
-      assert.equal((await client.query('SELECT count(*)::int AS count FROM weight_event_copies')).rows[0].count, 4);
+      assert.equal((await client.query('SELECT count(*)::int AS count FROM weight_event_copies')).rows[0].count, 6);
       await quit(cli);
     } finally { await client.end(); }
   });

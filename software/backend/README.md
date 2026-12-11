@@ -458,7 +458,7 @@ Refresh pending, detail or history, and affected inventory after a mutation or r
 
 Open `GET /api/v1/events` and enter `remove A` in the simulator. The stream returns `200` with `text/event-stream; charset=utf-8` and `Cache-Control: no-store, no-transform`. It starts with a connection comment and `retry: 3000`, then sends a keep-alive comment every 15 seconds. A new unique removal emits one `borrowing.pending` frame per new loan, after commit, with only `borrowingId`, `copyId`, and `weightEventId`. These settings are initial tuning values. Streams share one heartbeat timer and are capped at 32 per process. Busy streams return `429`; backpressured clients are disconnected. The backend and simulator close subscriptions on shutdown before draining HTTP and disconnecting Prisma.
 
-For browser integration, use one application-scoped subscription. Have `refreshFromRest` fetch the pending feed, affected borrowing details or history, and relevant inventory. Call `refresh()` after successful mutations as well.
+For browser integration, use one application-scoped subscription. The [event-to-resource matrix](../../docs/API_CONTRACT.md#phase-5-frontend-refresh-matrix) identifies which REST views to refresh. The example below groups active views into one refresh. For targeted refreshes, keep the same dirty and in-flight state per resource key, combine keys from multi-copy bursts, and run a trailing fetch for keys invalidated during an active request. Restart affected paginated collections at page one. Refresh on initial connection, reconnect, and successful REST mutations. Keep stale data marked when disconnected or when a read fails. The current React shell has no verified EventSource integration.
 
 ```js
 const stream = new EventSource('http://127.0.0.1:3000/api/v1/events');
@@ -524,6 +524,8 @@ data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction
 ```
 
 For unresolved removals, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Use only the candidate combinations offered by the pending response. For unresolved returns, a connected client can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrative retrieval and resolution of unresolved events belong to Phase 6.
+
+Phase 5 retains the four documented SSE events. Inventory-wide and raw removal notifications are outside this workflow. A healthy stream can coexist with stale telemetry. Stable readings can update currentWeightGrams and weightMeasuredAt without a notification. Heartbeats update device status and lastSeenAt, while effectiveStatus can change on a REST read as contact ages. These changes have no Phase 5 SSE trigger.
 
 PostgreSQL and REST remain authoritative. Retries, duplicate readings, rolled-back transactions, and operations that stop before recording an event stay silent. A successful candidate selection emits `borrowing.pending` for newly created loans. Notifications are best effort and offer no replay. Inventory, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
 

@@ -1323,3 +1323,74 @@ test('reconnected SSE clients recover a missed loan through REST without notific
   t.mock.timers.tick(15_000);
   assert.equal(await connected.read(), ': keep-alive');
 });
+
+test('a continuous subscriber sees what a reconnecting client recovers through REST', async (t) => {
+  await addCopy(20, 350);
+  await addCopy(21, 450);
+  await addCopy(22, 450);
+  assert.equal((await resolve(41, 1050)).outcome, 'resolved');
+  const [loan] = (await page()).items;
+  const continuous = await subscribeWithMockHeartbeat(t);
+  const reconnect = () => subscribe(t, { 'Last-Event-ID': 'not-a-replay-cursor' });
+  let reconnecting = await reconnect();
+
+  async function recoverInventory(loan, lifecycleStatus, copyStatus) {
+    const detail = await details(loan.borrowingId);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.lifecycleStatus, lifecycleStatus);
+    assert.deepEqual((await history()).items.find((item) => item.borrowingId === loan.borrowingId), detail.body);
+    const copy = await fetch(`${eventOrigin()}/api/v1/copies/${loan.copyId}`);
+    assert.equal(copy.status, 200);
+    assert.equal((await copy.json()).status, copyStatus);
+  }
+
+  reconnecting.close();
+  assert.equal((await confirmation(loan.borrowingId, { borrowerName: 'Reconnect fixture' })).status, 200);
+  await readConfirmedFrame(continuous, loan);
+  reconnecting = await reconnect();
+  assert.deepEqual((await page()).items, []);
+  await recoverInventory(loan, 'borrowed', 'borrowed');
+  await assertStreamQuiet(t, continuous, reconnecting);
+
+  reconnecting.close();
+  assert.equal((await resolve(42, 1400, resolveUniqueReturn, new Date())).outcome, 'resolved');
+  await readReturnedFrame(continuous, loan, sectionId);
+  reconnecting = await reconnect();
+  assert.deepEqual((await page()).items, []);
+  await recoverInventory(loan, 'returned', 'available');
+  await assertStreamQuiet(t, continuous, reconnecting);
+
+  reconnecting.close();
+  const ambiguity = await resolve(43, 950, recordUnresolvedWeightEvent, new Date());
+  await readResolutionRequiredFrame(continuous, { ...ambiguity, sectionId, direction: 'removal' });
+  reconnecting = await reconnect();
+  const [review] = (await page()).items;
+  assert.equal(review.weightEventId, ambiguity.weightEventId);
+  assert.equal(review.resolutionStatus, 'awaiting_candidate_selection');
+  assert.deepEqual(review.candidateCombinations.map((set) => set.map(({ copyId }) => copyId)), [[id(21)], [id(22)]]);
+  await assertStreamQuiet(t, continuous, reconnecting);
+
+  reconnecting.close();
+  const chosen = await select(review.weightEventId, [id(21)]);
+  assert.equal(chosen.status, 201);
+  assert.deepEqual(await readPendingEvent(continuous), selectionNotifications(chosen.body)[0]);
+  reconnecting = await reconnect();
+  const [selectedLoan] = chosen.body.borrowings;
+  assert.deepEqual((await page()).items.map(({ type, borrowingId }) => [type, borrowingId]),
+    [['borrowing', selectedLoan.borrowingId]]);
+  await recoverInventory(selectedLoan, 'awaiting_borrower_name', 'awaiting_borrower_name');
+  await assertStreamQuiet(t, continuous, reconnecting);
+
+  reconnecting.close();
+  const unresolvedReturn = await resolve(44, 1050, recordUnresolvedWeightEvent, new Date());
+  assert.equal(unresolvedReturn.resolutionStatus, 'unmatched');
+  const frame = await readResolutionRequiredFrame(continuous, { ...unresolvedReturn, sectionId, direction: 'return' });
+  reconnecting = await reconnect();
+  assert.deepEqual((await page()).items.map(({ weightEventId }) => weightEventId), [review.weightEventId]);
+  await recoverInventory(selectedLoan, 'awaiting_borrower_name', 'awaiting_borrower_name');
+  await assertStreamQuiet(t, continuous, reconnecting);
+  t.diagnostic(JSON.stringify({ recoverySseEvidence: {
+    confirmation: 'borrowed', automaticReturn: 'returned', unresolvedRemoval: review.weightEventId,
+    selection: selectedLoan.borrowingId, unresolvedReturnFrame: frame,
+  } }));
+});
