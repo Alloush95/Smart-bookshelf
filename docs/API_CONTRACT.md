@@ -1,8 +1,8 @@
 # Smart Bookshelf API Contract
 
-**Status:** Proposed API contract for the Smart Bookshelf V4.2 design. The public inventory reads in sections 2 through 4 are implemented using provisional decisions pending team confirmation. The other proposed routes are for parallel development.
+**Status:** Phase 6 Step 2.5. The backend implements 24 versioned routes plus the unversioned health check. The implemented inventory, Locate, device HTTP, borrowing, event-stream, and administrator authentication routes are listed below. Administrator business operations remain proposed. Each future route will receive an exact contract in its implementation step.
 
-Implemented Phase 3 functionality includes effective device connectivity in section detail, public copy Locate, and controller authentication, heartbeat, command polling, and acknowledgement. These interfaces remain provisional. `GET /api/health` reports process liveness outside the versioned API.
+Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
 The PoC starts with one section and the MVP exercises at least one full shelf. The inventory reads currently include complete nested summaries. A collection page limits the number of parent resources, while response size also depends on the number of nested records. Keep complete summaries for the current scope and measure larger fixtures before proposing a different response shape or an index. A provisional search limit of 256 characters after trimming would cover typical title, author, and ISBN fragments. Enforcing the limit with a JSON `400 VALIDATION_ERROR` requires team confirmation.
 
@@ -13,12 +13,54 @@ The current section detail rejects query parameters. Book, copy, bookcase, and c
 The React frontend and Arduino Nano RP2040 Connect use one Node.js/Express backend and one shared database. Hardware does not access the database directly. The backend is the source of truth for book metadata, physical copies, sections, weight events, and borrowings.
 
 - Proposed local base URL: `http://localhost:3000/api/v1`; deployments use their HTTPS origin with the same `/api/v1` prefix.
-- Existing backend health check: `GET /api/health` (outside this proposed contract).
-- Requests and responses are JSON. Timestamps are ISO 8601 UTC strings.
-- IDs are opaque strings; UUIDs are proposed.
-- Only administrators authenticate. Public book browsing, pending removals, candidate selection, borrowing confirmation, history, and locate requests do not require a reader account.
-- The Parallel Development Plan sketches `/api/books`, `/api/borrowings/...`, `/api/admin/...`, hardware routes under `/api/hardware/...`, snake_case fields (for example `copy_id`, `borrower_name`, and `weight_g`), a `books` response envelope, and Socket.IO event names such as `weight_event.review_required`. This contract instead uses `/api/v1/...`, camelCase fields, paginated `items` envelopes, device-scoped routes, and the event names listed below. These path, payload, envelope, and event-name differences are **proposals requiring team approval** before implementation; neither naming convention is frozen.
-- The database schema, weight calibration/tolerance, device authentication, and device provisioning remain unresolved.
+- Implemented process health check: `GET /api/health`.
+- Requests with a JSON body send `Content-Type: application/json`. Responses with JSON use that media type. The event stream uses `text/event-stream; charset=utf-8`; successful logout uses `204 No Content` with an empty body. Timestamps are ISO 8601 UTC strings.
+- Resource IDs are UUID strings unless a field explicitly uses another format (for example a device-generated reading message ID). Braced path parameters and angle-bracketed credentials or values must be substituted. Literal UUIDs in these examples are synthetic fixtures. A request using one succeeds only when the matching fixture exists and its prerequisites are met.
+- Administrator and device routes use separate Bearer credentials. Public REST routes and the SSE stream require neither credential.
+- The Parallel Development Plan sketches unversioned paths, snake_case fields, a `books` envelope, and Socket.IO. The implemented interface uses versioned paths, camelCase fields, paginated `items` envelopes, device-scoped routes, and the SSE event names in section 8. Team agreement on provisional interface details is still pending.
+- PostgreSQL schema and migrations, controller Bearer authentication, and operator-managed logical device scope are implemented. Physical calibration, live provisioning and credential distribution, and production transport and retry policy still require agreement.
+
+### Implemented route reference
+
+Every row is implemented. Public routes have no required authentication header. **Controller** requires one provisioned controller Bearer credential for the path device. **Admin** requires one administrator session Bearer credential. JSON bodies require `Content-Type: application/json`. A dash means omit the body or query. **Ignored** means clients should omit query parameters and the handler currently ignores them. Path placeholders identify required UUIDs. All paginated responses return `items` and a nullable string `nextCursor`. Omit `cursor` on page one. For later requests, use the cursor from the same collection and same filters. Optional `limit` is an integer from 1 to 100 and defaults to 20. Supported query parameters are single-valued.
+
+The table lists route-specific outcomes. The shared parser and unexpected failure responses are described in [section 10](#10-http-status-codes-and-error-responses). Sections 2–9 supply example payloads and side effects.
+
+| Method and complete path | Access | Query | Body | Success and route-specific errors |
+|---|---|---|---|---|
+| `GET /api/health` | Public | Ignored | — | 200 health object below. Process liveness only. |
+| `GET /api/v1/books` | Public | `q, limit, cursor` | — | 200 catalog page. 400 `VALIDATION_ERROR`. |
+| `GET /api/v1/books/{bookId}` | Public | Ignored | — | 200 book metadata. 400 `VALIDATION_ERROR`, 404 `BOOK_NOT_FOUND`. |
+| `GET /api/v1/books/{bookId}/copies` | Public | `limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`, 404 `BOOK_NOT_FOUND`. |
+| `GET /api/v1/copies` | Public | `bookId, sectionId, status, limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`. |
+| `GET /api/v1/copies/{copyId}` | Public | Ignored | — | 200 single copy item. 400 `VALIDATION_ERROR`, 404 `COPY_NOT_FOUND`. |
+| `GET /api/v1/bookcases` | Public | `limit, cursor` | — | 200 bookcase page. 400 `VALIDATION_ERROR`. |
+| `GET /api/v1/bookcases/{bookcaseId}` | Public | Ignored | — | 200 single bookcase hierarchy. 400 `VALIDATION_ERROR`, 404 `BOOKCASE_NOT_FOUND`. |
+| `GET /api/v1/sections/{sectionId}` | Public | — | — | 200 section detail. 400 `VALIDATION_ERROR`, 404 `SECTION_NOT_FOUND`. |
+| `GET /api/v1/sections/{sectionId}/copies` | Public | `limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`, 404 `SECTION_NOT_FOUND`. |
+| `GET /api/v1/copies/{copyId}/location` | Public | Ignored | — | 200 assigned location, section 4. 400 `VALIDATION_ERROR`, 404 `COPY_NOT_FOUND`. |
+| `POST /api/v1/copies/{copyId}/locate` | Public | Ignored | — | 202 command receipt and command enqueue or reuse. Errors in section 4. |
+| `GET /api/v1/borrowings/pending` | Public | `limit, cursor` | — | 200 pending page. 400 `VALIDATION_ERROR`. |
+| `GET /api/v1/borrowings/{borrowingId}` | Public | — | — | 200 borrowing detail. 400 `VALIDATION_ERROR`, 404 `BORROWING_NOT_FOUND`. |
+| `GET /api/v1/borrowings/history` | Public | `copyId, from, to, limit, cursor` | — | 200 history page. 400 `VALIDATION_ERROR`. |
+| `POST /api/v1/borrowings/{borrowingId}/confirm` | Public | — | Required JSON | 200 borrowing confirmation. A new confirmation emits `borrowing.confirmed` after commit. Errors in section 9. |
+| `POST /api/v1/weight-events/{weightEventId}/select-copies` | Public | — | Required JSON | 201 fresh selection or 200 retry. A fresh selection emits `borrowing.pending` per new borrowing after commit. Errors in section 9. |
+| `POST /api/v1/devices/{deviceId}/heartbeat` | Controller | Ignored | Required JSON | 200 heartbeat receipt and recorded contact update. Errors in section 6. |
+| `POST /api/v1/devices/{deviceId}/readings` | Controller | Ignored | Required JSON | 201 persisted reading or 200 retry. Ingestion emits no SSE. Errors in section 6. |
+| `GET /api/v1/devices/{deviceId}/commands` | Controller | — | — | 200 command list. Polling leaves command state unchanged. Errors in section 6. |
+| `POST /api/v1/devices/{deviceId}/commands/{commandId}/ack` | Controller | Ignored | Required JSON | 200 acknowledgement. A valid transition updates the stored command. Errors in section 6. |
+| `GET /api/v1/events` | Public | — | — | 200 SSE stream. 400 `VALIDATION_ERROR`, 403 `EVENT_STREAM_ORIGIN_FORBIDDEN`, 405 `METHOD_NOT_ALLOWED` for HEAD, 429 `EVENT_STREAM_FULL`, 503 `EVENT_STREAM_UNAVAILABLE`. |
+| `POST /api/v1/admin/auth/login` | Public | — | Required JSON | 200 login and new session. Errors in section 7. |
+| `GET /api/v1/admin/me` | Admin | — | — | 200 administrator profile. Errors in section 7. |
+| `POST /api/v1/admin/auth/logout` | Admin | — | — | 204, revokes the current session. Errors in section 7. |
+
+`GET /api/health` returns the following response without checking PostgreSQL.
+
+```json
+{ "status": "ok", "message": "Backend is running" }
+```
+
+Public REST reads do not emit SSE. Locate, heartbeat, polling, acknowledgement, login, profile and logout also emit no SSE.
 
 ### Resource identity and status vocabulary
 
@@ -26,7 +68,7 @@ The React frontend and Arduino Nano RP2040 Connect use one Node.js/Express backe
 
 ```json
 {
-  "bookId": "book-uuid",
+  "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
   "title": "The Left Hand of Darkness",
   "author": "Ursula K. Le Guin",
   "isbn": "9780441478125"
@@ -35,9 +77,9 @@ The React frontend and Arduino Nano RP2040 Connect use one Node.js/Express backe
 
 ```json
 {
-  "copyId": "copy-uuid",
-  "bookId": "book-uuid",
-  "sectionId": "section-a-uuid",
+  "copyId": "11111111-1111-4111-8111-111111111111",
+  "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
+  "sectionId": "44444444-4444-4444-8444-444444444444",
   "registeredWeight": 312.4,
   "status": "available",
   "archive": {
@@ -50,7 +92,7 @@ The React frontend and Arduino Nano RP2040 Connect use one Node.js/Express backe
 
 `BookCopy.status` has exactly these values: `available`, `awaiting_borrower_name`, `borrowed`, `archived`. An ambiguous or unmatched reading is a **weight event resolution status**, never a book-copy status. `sectionId` is the copy's original assigned section. A return is automatic only when the match is unambiguous and detected in that same section. A return detected in a different section is flagged for review; the system does not automatically change the assigned `sectionId`.
 
-Each bookcase may contain multiple shelves with unique shelf numbers within that bookcase. Every shelf has exactly two sections (`position` 1 and `position` 2), with distinct sides (`left` and `right`) unique within that shelf. Each section has exactly one weight sensor and one overhead LED, and may contain multiple copies.
+The design calls for shelves numbered uniquely within their bookcase, two sections per shelf (`position` 1 and 2, sides `left` and `right`), and one weight sensor and overhead LED per section. The implemented reads report recorded shelves, sections, copies and any qualifying device assignments, including incomplete fixtures.
 
 ## 2. Books and BookCopies API
 
@@ -88,7 +130,7 @@ The standalone public list applies supplied `bookId`, `sectionId`, and `status` 
 | `GET /sections/{sectionId}/copies` | Public | List copies currently known in the section. |
 | `PATCH /sections/{sectionId}` | Admin | Make an audited section/device-assignment correction. |
 
-The backend rejects shelf changes that would leave other than exactly two sections. A section cannot have a second weight sensor or overhead LED. A missing or stale weight reading is not proof that a section is empty.
+The proposed shelf-management workflow must preserve the two-section design and prevent a second weight sensor or overhead LED in the same section. A missing or stale weight reading cannot establish that the section is empty.
 
 The public bookcase list uses the hierarchy in section 9 with `items` and `nextCursor`. It provisionally accepts `limit` (default 20, maximum 100) and a cursor issued for the bookcase list. Bookcases sort by ascending `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and non-archived copy summaries by `copyId`. Bookcase detail provisionally returns a single item in the same shape. An existing empty bookcase returns `200` with `shelves: []`. Malformed identifiers return `400 VALIDATION_ERROR`, and a well-formed UUID with no bookcase returns `404 BOOKCASE_NOT_FOUND`. Confirm the list pagination and detail shape with the frontend team.
 
@@ -125,26 +167,26 @@ Section copies provisionally uses the public copy-list item shape in section 9 w
 | `POST /copies/{copyId}/locate` | Public | Request the overhead LED for that copy's section. |
 | `POST /sections/{sectionId}/led` | Admin | Set/cancel the section LED for maintenance. |
 
-Location and LED requests use `copyId`, not `bookId`, because a title may have multiple physical copies in different sections. Locate enqueues a command; acceptance does not mean the LED has already illuminated. A copy with no known current section cannot be located.
+Location and LED requests use `copyId` because a title may have physical copies in different sections. Locate enqueues a command for the recorded assignment. Its receipt confirms queue acceptance only.
 
 For the provisional location read, `sectionId` is the recorded assigned section for every visible copy status, including `borrowed` and `awaiting_borrower_name`. A returned assignment does not establish physical presence. `lastVerifiedAt` requires trustworthy copy-specific verification. The current implementation has no such record, so this field is null. Section measurements and device heartbeats do not verify individual copies. Malformed copy IDs return `400 VALIDATION_ERROR`, and missing or archived copies return `404 COPY_NOT_FOUND`.
 
 ```json
 {
-  "copyId": "copy-uuid",
+  "copyId": "11111111-1111-4111-8111-111111111111",
   "book": {
-    "bookId": "book-uuid",
+    "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
     "title": "The Left Hand of Darkness",
     "author": "Ursula K. Le Guin",
     "isbn": "9780441478125"
   },
-  "sectionId": "section-a-uuid",
+  "sectionId": "44444444-4444-4444-8444-444444444444",
   "status": "available",
   "lastVerifiedAt": null
 }
 ```
 
-`POST /copies/{copyId}/locate` returns `202 Accepted` with `{ "commandId": "command-uuid", "status": "queued" }`.
+`POST /copies/{copyId}/locate` returns `202 Accepted` with `{ "commandId": "33333333-3333-4333-8333-333333333333", "status": "queued" }`.
 
 ### Phase 3 Locate implementation
 
@@ -227,20 +269,22 @@ History sorts by `removedAt` descending, then `borrowingId` ascending. Continue 
 
 ## 6. Hardware weight readings and device commands
 
-Hardware messages go through the shared backend. **HTTP and MQTT over TLS are proposed alternatives for hardware communication; the choice is unresolved and requires team approval.** Broker, topic names, payload authentication, retry strategy, device provisioning, and device credentials also need approval. Devices never connect directly to the database.
+Hardware messages go through the shared backend. The implemented HTTP interface authenticates provisioned controller credentials. The production transport choice, live retry policy, and credential provisioning and rotation require team approval. MQTT remains a proposal. Devices never connect directly to the database.
 
-| Proposed operation | Access | Purpose |
+| Implemented operation | Access | Purpose |
 |---|---|---|
 | `POST /devices/{deviceId}/readings` | Device-authenticated | Persist a weight-sensor submission and report its processing disposition. |
 | `POST /devices/{deviceId}/heartbeat` | Device-authenticated | Report device liveness and firmware/device health. |
 | `GET /devices/{deviceId}/commands` | Device-authenticated | Poll pending commands if required by the selected transport. |
 | `POST /devices/{deviceId}/commands/{commandId}/ack` | Device-authenticated | Acknowledge command result when using HTTP. |
 
+`POST /api/v1/devices/22222222-2222-4222-8222-222222222222/readings` with the controller Bearer credential and `Content-Type: application/json`. The path device in this fixture is a weight sensor. Substitute actual provisioned UUIDs, IDs, and a fresh timestamp when sending a reading.
+
 ```json
 {
   "readingId": "device-01-1042",
-  "deviceId": "device-01",
-  "sectionId": "section-a-uuid",
+  "deviceId": "22222222-2222-4222-8222-222222222222",
+  "sectionId": "44444444-4444-4444-8444-444444444444",
   "sensorId": "sensor-a",
   "weightGrams": 846.2,
   "stable": true,
@@ -387,9 +431,9 @@ Weight-reading delivery over HTTP or MQTT is unresolved; both are proposed alter
 
 ```json
 {
-  "commandId": "command-uuid",
-  "deviceId": "device-01",
-  "sectionId": "section-a-uuid",
+  "commandId": "33333333-3333-4333-8333-333333333333",
+  "deviceId": "22222222-2222-4222-8222-222222222222",
+  "sectionId": "44444444-4444-4444-8444-444444444444",
   "type": "set_led",
   "payload": { "state": "on", "durationMs": 10000 },
   "issuedAt": "2026-12-10T12:00:01Z",
@@ -401,7 +445,7 @@ Commands should be idempotent and expire. Device command acknowledgement states 
 
 ### Phase 3 command polling implementation
 
-The HTTP polling envelope and delivery policy are provisional pending hardware-team confirmation. Send the logical LED UUID and the bearer credential of its provisioned controller. The endpoint accepts no query parameters.
+The HTTP polling envelope and delivery policy are provisional pending hardware-team confirmation. Send the logical LED UUID and the bearer credential of its provisioned controller. The endpoint accepts no query parameters. The polling and acknowledgement examples use a separate LED fixture from the reading example.
 
 ```http
 GET /api/v1/devices/22222222-2222-4222-8222-222222222222/commands
@@ -493,6 +537,8 @@ The workflow is online heartbeat → public Locate → authenticated poll → su
 
 Only the administrator signs in. Readers do not need accounts.
 
+The three rows explicitly marked implemented are available. Every other administrative operation in sections 2–5 and 7, including registration, is proposed and currently has no handler.
+
 | Method and path | Access | Purpose |
 |---|---|---|
 | `POST /admin/auth/login` | Public | Implemented. Exchange admin credentials for a new opaque access token. |
@@ -519,7 +565,7 @@ The CLI stores versioned hashes in the canonical format `scrypt$1$131072$8$1$<32
 
 `POST /api/v1/admin/auth/login` accepts an uncompressed UTF-8 JSON object containing exactly `email` and `password`, both strings, with no query parameters. The login-specific parser limits the request body to 4,096 bytes. Email normalization and verification input bounds follow the operator policies above. Verification preserves the original password representation and permits safe existing credentials below the 15-code-point creation minimum. Every login response uses `Cache-Control: no-store`, including parser errors.
 
-Success returns `200 OK` after the session commits. The response includes `accessToken`, `tokenType: "Bearer"`, `expiresIn: 3600`, persisted UTC `expiresAt`, and `admin: {adminId, email, isActive}`. Each token is 32 cryptographically random bytes encoded as 43 unpadded base64url characters. PostgreSQL stores only the SHA-256 digest of that encoded token, as lowercase hex. Issuance uses the PostgreSQL clock once, sets expiry 3,600 seconds later, and starts with null revocation. Login preserves other sessions and account credentials.
+Success returns `200 OK` after the session commits. The response includes `accessToken`, `tokenType: "Bearer"`, `expiresIn: 3600`, persisted UTC `expiresAt`, and `admin: {adminId, email, isActive}`. Each token is 32 cryptographically random bytes encoded as 43 unpadded base64url characters. PostgreSQL stores only the SHA-256 digest of that encoded token, as lowercase hex. Issuance uses the PostgreSQL clock truncated to milliseconds, sets expiry exactly 3,600 seconds later, and starts with null revocation. Login preserves other sessions and account credentials. Valid sessions can survive a backend restart because authorization uses persisted state. Expired and revoked sessions stay invalid when the process restarts.
 
 Password verification runs outside the transaction. Login locks the same administrator row as reset and deactivation, rechecks canonical identity, activity, and the exact verified hash, then inserts the session. A reset or deactivation that wins the row lock can prevent issuance. A reset or deactivation that follows issuance can revoke the committed session before the client receives or uses the token. Expiry is an absolute upper bound and does not guarantee validity for the full hour.
 
@@ -561,7 +607,14 @@ For future administrative writes, authenticate through middleware, then acquire 
 
 Keep the administrator lock before session writes. Deactivation acquires its separate advisory lock before taking the administrator lock. For future administrative mutations that also affect inventory or detection, the proposed order is **administrator/session authorization → shared weight-resolution advisory lock → section, sensor, and inventory locks in their existing order**. Existing weight or device flows must not take the administrator lock while holding those domain locks. No administrative business endpoints or audit recording are added by this foundation.
 
-#### Physical-copy registration
+#### Frontend authentication sequence
+
+1. Send `POST /api/v1/admin/auth/login` with `Content-Type: application/json` and the email and password JSON from section 9. On `200`, retain the returned `accessToken` for administrator calls and use `expiresAt` as the expiry hint.
+2. Verify the session with `GET /api/v1/admin/me`, using `Authorization: Bearer <accessToken>`. Send that same header on protected administrative calls. Use the existing public access rules for inventory, borrowing, Locate, and SSE.
+3. On login `401 INVALID_CREDENTIALS`, show a generic sign-in failure. On protected `401 ADMIN_AUTH_REQUIRED`, discard the token and return to login. On `429 LOGIN_RATE_LIMITED` or `503 AUTHENTICATION_BUSY`, wait at least the number of seconds in `Retry-After` before retrying. For `503 SERVICE_UNAVAILABLE`, use bounded backoff when retrying, honoring `Retry-After` if present. Avoid concurrent duplicate submissions.
+4. Send `POST /api/v1/admin/auth/logout` with the Bearer header and an empty body. On `204`, discard the local token. Also discard it on `401`, or if the user leaves an unsuccessful logout flow. A network failure or `503` leaves server-side revocation unconfirmed. Keep tokens out of URLs and logs. Deployed browser integration requires HTTPS and an agreed origin or reverse-proxy setup.
+
+#### Proposed physical-copy registration
 
 Registration is admin-only and a separate operating mode from automatic return detection:
 
@@ -616,25 +669,25 @@ Example SSE frames
 
 ```text
 event: borrowing.pending
-data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","weightEventId":"weight-event-uuid"}
+data: {"borrowingId":"78fa9201-6a66-45a9-ae55-000000000013","copyId":"11111111-1111-4111-8111-111111111111","weightEventId":"78fa9201-6a66-45a9-ae55-000000000017"}
 
 ```
 
 ```text
 event: borrowing.confirmed
-data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
+data: {"borrowingId":"78fa9201-6a66-45a9-ae55-000000000013","copyId":"11111111-1111-4111-8111-111111111111"}
 
 ```
 
 ```text
 event: copy.returned
-data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-uuid"}
+data: {"borrowingId":"78fa9201-6a66-45a9-ae55-000000000013","copyId":"11111111-1111-4111-8111-111111111111","sectionId":"78fa9201-6a66-45a9-ae55-000000000010"}
 
 ```
 
 ```text
 event: weight-event.resolution-required
-data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction":"removal","resolutionStatus":"awaiting_candidate_selection"}
+data: {"weightEventId":"78fa9201-6a66-45a9-ae55-000000000017","sectionId":"78fa9201-6a66-45a9-ae55-000000000010","direction":"removal","resolutionStatus":"awaiting_candidate_selection"}
 
 ```
 
@@ -644,30 +697,30 @@ In the simulator, `EventSource` can open `http://127.0.0.1:3000/api/v1/events` f
 
 ### Public catalog and inventory responses
 
-`GET /books?limit=2`
+`GET /api/v1/books?limit=2`
 
 ```json
 {
   "items": [
     {
-      "bookId": "book-uuid",
+      "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
       "title": "The Left Hand of Darkness",
       "author": "Ursula K. Le Guin",
       "isbn": "9780441478125",
       "availability": { "availableCopies": 1, "activeCopies": 2 },
       "copies": [
-        { "copyId": "copy-uuid", "sectionId": "section-a-uuid", "status": "available" },
-        { "copyId": "copy-2", "sectionId": "section-b-uuid", "status": "borrowed" }
+        { "copyId": "11111111-1111-4111-8111-111111111111", "sectionId": "44444444-4444-4444-8444-444444444444", "status": "available" },
+        { "copyId": "78fa9201-6a66-45a9-ae55-000000000005", "sectionId": "78fa9201-6a66-45a9-ae55-000000000008", "status": "borrowed" }
       ]
     },
     {
-      "bookId": "book-2",
+      "bookId": "78fa9201-6a66-45a9-ae55-000000000002",
       "title": "A Wizard of Earthsea",
       "author": "Ursula K. Le Guin",
       "isbn": "9780547773742",
       "availability": { "availableCopies": 1, "activeCopies": 1 },
       "copies": [
-        { "copyId": "copy-3", "sectionId": "section-c-uuid", "status": "available" }
+        { "copyId": "78fa9201-6a66-45a9-ae55-000000000006", "sectionId": "78fa9201-6a66-45a9-ae55-000000000009", "status": "available" }
       ]
     }
   ],
@@ -677,21 +730,23 @@ In the simulator, `EventSource` can open `http://127.0.0.1:3000/api/v1/events` f
 
 `availability.availableCopies` counts copies whose status is `available`; `activeCopies` excludes archived copies. Each listed copy includes its physical ID and assigned section. For complete section details and current measured section weight, use `GET /copies` or `GET /bookcases`.
 
-`GET /copies?limit=2`
+The optional `q` string is trimmed and matched as a literal, case-insensitive substring of title, author or ISBN. A missing or blank value lists the catalog. A NUL character is invalid. The current backend applies no dedicated search length limit. Results sort by ascending `bookId`. `GET /api/v1/books/{bookId}` returns the metadata object in section 1, with `isbn` either a string or null. Copy summaries and availability appear only in the catalog list.
+
+`GET /api/v1/copies?limit=2`
 
 ```json
 {
   "items": [
     {
-      "copyId": "copy-uuid",
-      "bookId": "book-uuid",
+      "copyId": "11111111-1111-4111-8111-111111111111",
+      "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
       "book": { "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
-      "sectionId": "section-a-uuid",
+      "sectionId": "44444444-4444-4444-8444-444444444444",
       "registeredWeight": 312.4,
       "status": "available",
       "archive": { "archivedAt": null, "archivedByAdminId": null, "reason": null },
       "section": {
-        "bookcaseId": "case-uuid",
+        "bookcaseId": "eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9",
         "bookcaseName": "Bookcase A",
         "shelfNumber": 1,
         "side": "left",
@@ -700,15 +755,15 @@ In the simulator, `EventSource` can open `http://127.0.0.1:3000/api/v1/events` f
       }
     },
     {
-      "copyId": "copy-2",
-      "bookId": "book-uuid",
+      "copyId": "78fa9201-6a66-45a9-ae55-000000000005",
+      "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
       "book": { "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
-      "sectionId": "section-b-uuid",
+      "sectionId": "78fa9201-6a66-45a9-ae55-000000000008",
       "registeredWeight": 315.0,
       "status": "borrowed",
       "archive": { "archivedAt": null, "archivedByAdminId": null, "reason": null },
       "section": {
-        "bookcaseId": "case-uuid",
+        "bookcaseId": "eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9",
         "bookcaseName": "Bookcase A",
         "shelfNumber": 1,
         "side": "right",
@@ -721,37 +776,37 @@ In the simulator, `EventSource` can open `http://127.0.0.1:3000/api/v1/events` f
 }
 ```
 
-`GET /bookcases`
+`GET /api/v1/bookcases`
 
 ```json
 {
   "items": [
     {
-      "bookcaseId": "case-uuid",
+      "bookcaseId": "eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9",
       "name": "Bookcase A",
       "shelves": [
         {
-          "shelfId": "shelf-uuid",
+          "shelfId": "99d462a7-6c8c-478e-a902-7e64b20a7804",
           "shelfNumber": 1,
           "sections": [
             {
-              "sectionId": "section-a-uuid",
+              "sectionId": "44444444-4444-4444-8444-444444444444",
               "position": 1,
               "side": "left",
               "currentWeightGrams": 846.2,
               "weightMeasuredAt": "2026-12-10T12:00:00Z",
               "copies": [
-                { "copyId": "copy-uuid", "bookId": "book-uuid", "title": "The Left Hand of Darkness", "status": "available" }
+                { "copyId": "11111111-1111-4111-8111-111111111111", "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b", "title": "The Left Hand of Darkness", "status": "available" }
               ]
             },
             {
-              "sectionId": "section-b-uuid",
+              "sectionId": "78fa9201-6a66-45a9-ae55-000000000008",
               "position": 2,
               "side": "right",
               "currentWeightGrams": 503.7,
               "weightMeasuredAt": "2026-12-10T12:00:00Z",
               "copies": [
-                { "copyId": "copy-2", "bookId": "book-uuid", "title": "The Left Hand of Darkness", "status": "borrowed" }
+                { "copyId": "78fa9201-6a66-45a9-ae55-000000000005", "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b", "title": "The Left Hand of Darkness", "status": "borrowed" }
               ]
             }
           ]
@@ -765,9 +820,48 @@ In the simulator, `EventSource` can open `http://127.0.0.1:3000/api/v1/events` f
 
 The example shows the two designed section sides. The read returns the sections and assigned copies recorded in the database, along with the latest measured section weight and timestamp when available. Unknown measurements stay null.
 
-### Register a physical copy by measured weight (admin)
+These requests reuse the complete examples above.
 
-`POST /admin/sections/section-a-uuid/registrations` for new metadata:
+| Request | Successful example projection |
+|---|---|
+| `GET /api/v1/books/ab66047c-6e25-41a6-a2ed-9f4fbd76e48b` | Section 1 book metadata object. |
+| `GET /api/v1/books/ab66047c-6e25-41a6-a2ed-9f4fbd76e48b/copies?limit=2` | Copy page above. Both displayed copies belong to this book. |
+| `GET /api/v1/copies/11111111-1111-4111-8111-111111111111` | First copy page item as the entire response object. |
+| `GET /api/v1/bookcases/eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9` | First bookcase page item as the entire response object. |
+| `GET /api/v1/sections/44444444-4444-4444-8444-444444444444/copies` | Copy page envelope containing only the first copy from the copy example, with `nextCursor: null` for this fixture. |
+| `GET /api/v1/copies/11111111-1111-4111-8111-111111111111/location` | Section 4 location object. |
+
+Unknown filter UUIDs on the standalone copy list yield an empty result. Inventory titles, authors, names, sides, and statuses are strings. An ISBN can be null. Shelf number, position, and availability counts are integers. Weight values are JSON numbers. Measurement timestamps are UTC strings. Unknown measurements and timestamps are null. The public active-copy archive object always contains three null fields. The location response always contains `lastVerifiedAt: null` at this phase.
+
+`GET /api/v1/sections/44444444-4444-4444-8444-444444444444` returns the following projection. Either device can independently be null.
+
+```json
+{
+  "sectionId": "44444444-4444-4444-8444-444444444444",
+  "position": 1,
+  "side": "left",
+  "currentWeightGrams": null,
+  "weightMeasuredAt": null,
+  "copies": [
+    {
+      "copyId": "11111111-1111-4111-8111-111111111111",
+      "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
+      "title": "The Left Hand of Darkness",
+      "status": "available"
+    }
+  ],
+  "bookcase": { "bookcaseId": "eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9", "name": "Bookcase A" },
+  "shelf": { "shelfId": "99d462a7-6c8c-478e-a902-7e64b20a7804", "shelfNumber": 1 },
+  "devices": {
+    "weightSensor": { "status": "online", "effectiveStatus": "offline", "lastSeenAt": "2026-12-10T12:00:29.000Z" },
+    "led": null
+  }
+}
+```
+
+### Proposed physical-copy registration example
+
+`POST /admin/sections/44444444-4444-4444-8444-444444444444/registrations` for new metadata:
 
 ```json
 {
@@ -779,14 +873,14 @@ The example shows the two designed section sides. The read returns the sections 
 }
 ```
 
-For another physical copy of existing metadata, supply `{ "bookId": "book-uuid" }` instead of `book`.
+For another physical copy of existing metadata, supply `{ "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b" }` instead of `book`.
 
 `201 Created` after a stable pre-add reading:
 
 ```json
 {
-  "registrationId": "registration-uuid",
-  "sectionId": "section-a-uuid",
+  "registrationId": "78fa9201-6a66-45a9-ae55-000000000016",
+  "sectionId": "44444444-4444-4444-8444-444444444444",
   "state": "awaiting_book",
   "beforeWeightGrams": 846.2,
   "instruction": "Add one physical copy, then complete this registration."
@@ -795,25 +889,25 @@ For another physical copy of existing metadata, supply `{ "bookId": "book-uuid" 
 
 After adding one book:
 
-`POST /admin/registrations/registration-uuid/complete`
+`POST /admin/registrations/78fa9201-6a66-45a9-ae55-000000000016/complete`
 
 ```json
 {}
 ```
 
-`202 Accepted`; the backend waits for the next stable reading. `GET /admin/registrations/registration-uuid` returns the completed result:
+`202 Accepted`; the backend waits for the next stable reading. `GET /admin/registrations/78fa9201-6a66-45a9-ae55-000000000016` returns the completed result:
 
 ```json
 {
-  "registrationId": "registration-uuid",
-  "sectionId": "section-a-uuid",
+  "registrationId": "78fa9201-6a66-45a9-ae55-000000000016",
+  "sectionId": "44444444-4444-4444-8444-444444444444",
   "state": "completed",
   "beforeWeightGrams": 846.2,
   "afterWeightGrams": 1158.6,
   "copy": {
-    "copyId": "copy-uuid",
-    "bookId": "book-uuid",
-    "sectionId": "section-a-uuid",
+    "copyId": "11111111-1111-4111-8111-111111111111",
+    "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
+    "sectionId": "44444444-4444-4444-8444-444444444444",
     "registeredWeight": 312.4,
     "status": "available",
     "archive": {
@@ -827,17 +921,19 @@ After adding one book:
 
 ### Retrieve pending removals after page load/reconnect (public)
 
-`GET /borrowings/pending`
+`GET /api/v1/borrowings/pending`
+
+The pending and selection examples below use a separate fixture from the inventory examples above.
 
 ```json
 {
   "items": [
     {
       "type": "borrowing",
-      "borrowingId": "borrowing-uuid",
-      "copyId": "copy-uuid",
-      "weightEventId": "resolved-removal-uuid",
-      "book": { "bookId": "book-uuid", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
+      "borrowingId": "78fa9201-6a66-45a9-ae55-000000000013",
+      "copyId": "11111111-1111-4111-8111-111111111111",
+      "weightEventId": "78fa9201-6a66-45a9-ae55-000000000019",
+      "book": { "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
       "removedAt": "2026-12-10T12:01:02.000Z",
       "confirmedAt": null,
       "returnedAt": null,
@@ -845,17 +941,18 @@ After adding one book:
     },
     {
       "type": "weight_event",
-      "weightEventId": "weight-event-uuid",
-      "sectionId": "section-b-uuid",
+      "weightEventId": "78fa9201-6a66-45a9-ae55-000000000017",
+      "sectionId": "78fa9201-6a66-45a9-ae55-000000000008",
       "direction": "removal",
       "removedAt": "2026-12-10T12:01:00.000Z",
       "resolutionStatus": "awaiting_candidate_selection",
       "candidateCombinations": [
         [
-          { "copyId": "copy-2", "bookId": "book-2", "title": "Example Title" }
+          { "copyId": "78fa9201-6a66-45a9-ae55-000000000005", "bookId": "78fa9201-6a66-45a9-ae55-000000000002", "title": "Example Title" },
+          { "copyId": "78fa9201-6a66-45a9-ae55-000000000006", "bookId": "78fa9201-6a66-45a9-ae55-000000000003", "title": "Another Title" }
         ],
         [
-          { "copyId": "copy-3", "bookId": "book-3", "title": "Another Title" }
+          { "copyId": "78fa9201-6a66-45a9-ae55-000000000023", "bookId": "78fa9201-6a66-45a9-ae55-000000000024", "title": "A heavier title" }
         ]
       ]
     }
@@ -868,35 +965,35 @@ The response above illustrates the item fields. With no outstanding records the 
 
 ### Select a candidate copy for an ambiguous removal (public)
 
-`POST /weight-events/weight-event-uuid/select-copies`
+`POST /api/v1/weight-events/78fa9201-6a66-45a9-ae55-000000000017/select-copies` with `Content-Type: application/json`.
 
 Supply an event UUID, no query parameters, and an `application/json` object containing only `copyIds`. The array accepts 1–24 UUIDs, up to the existing matching candidate cap. IDs are compared case-insensitively as an unordered set, and duplicates are invalid.
 
 ```json
-{ "copyIds": ["copy-2", "copy-3"] }
+{ "copyIds": ["78fa9201-6a66-45a9-ae55-000000000005", "78fa9201-6a66-45a9-ae55-000000000006"] }
 ```
 
 `201 Created` after validating that the selected set is one of the offered candidate combinations:
 
 ```json
 {
-  "weightEventId": "weight-event-uuid",
+  "weightEventId": "78fa9201-6a66-45a9-ae55-000000000017",
   "resolutionStatus": "resolved",
-  "copyIds": ["copy-2", "copy-3"],
+  "copyIds": ["78fa9201-6a66-45a9-ae55-000000000005", "78fa9201-6a66-45a9-ae55-000000000006"],
   "borrowings": [
     {
-      "borrowingId": "borrowing-2",
-      "weightEventId": "weight-event-uuid",
-      "copyId": "copy-2",
+      "borrowingId": "78fa9201-6a66-45a9-ae55-000000000014",
+      "weightEventId": "78fa9201-6a66-45a9-ae55-000000000017",
+      "copyId": "78fa9201-6a66-45a9-ae55-000000000005",
       "removedAt": "2026-12-10T12:01:00Z",
       "confirmedAt": null,
       "returnedAt": null,
       "lifecycleStatus": "awaiting_borrower_name"
     },
     {
-      "borrowingId": "borrowing-3",
-      "weightEventId": "weight-event-uuid",
-      "copyId": "copy-3",
+      "borrowingId": "78fa9201-6a66-45a9-ae55-000000000015",
+      "weightEventId": "78fa9201-6a66-45a9-ae55-000000000017",
+      "copyId": "78fa9201-6a66-45a9-ae55-000000000006",
       "removedAt": "2026-12-10T12:01:00Z",
       "confirmedAt": null,
       "returnedAt": null,
@@ -928,7 +1025,7 @@ After success, refresh the pending feed, borrowing details or history, and affec
 
 ### Confirm an existing pending borrowing (public)
 
-`POST /borrowings/borrowing-uuid/confirm`
+`POST /api/v1/borrowings/78fa9201-6a66-45a9-ae55-000000000013/confirm` with `Content-Type: application/json`.
 
 ```json
 { "borrowerName": "Alex Morgan" }
@@ -938,8 +1035,8 @@ After success, refresh the pending feed, borrowing details or history, and affec
 
 ```json
 {
-  "borrowingId": "borrowing-uuid",
-  "copyId": "copy-uuid",
+  "borrowingId": "78fa9201-6a66-45a9-ae55-000000000013",
+  "copyId": "11111111-1111-4111-8111-111111111111",
   "removedAt": "2026-12-10T12:00:02Z",
   "borrowerName": "Alex Morgan",
   "confirmedAt": "2026-12-10T12:05:00Z",
@@ -962,42 +1059,25 @@ This response uses `Cache-Control: no-store`. Repeating the same trimmed name fo
 
 ### Return before name confirmation / return after confirmation
 
-No public request is required for a hardware-detected return. If the unique matching copy returns before confirmation, the automatic response/event and stored record are:
+No public request is required for an automatically resolved return. After a successful queue transaction, the stream emits this frame. The final blank line terminates it.
 
-```json
-{
-  "borrowingId": "borrowing-uuid",
-  "copyId": "copy-uuid",
-  "removedAt": "2026-12-10T12:00:02Z",
-  "borrowerName": null,
-  "confirmedAt": null,
-  "returnedAt": "2026-12-10T12:10:00Z",
-  "lifecycleStatus": "returned_unconfirmed",
-  "copyStatus": "available",
-  "sectionId": "section-a-uuid",
-  "originalSectionId": "section-a-uuid",
-  "detectedSectionId": "section-a-uuid"
-}
+```text
+event: copy.returned
+data: {"borrowingId":"264f2817-cc39-4ee5-803f-28dff35d4c95","copyId":"11111111-1111-4111-8111-111111111111","sectionId":"44444444-4444-4444-8444-444444444444"}
+
 ```
 
-For a confirmed borrowing, an unambiguous return in the original section likewise fills `returnedAt`, closes the borrowing, sets `copyStatus` to `available`, and leaves `sectionId` unchanged. If a copy is detected in another section, create a weight event with `resolutionStatus: "awaiting_admin_resolution"` and do not close the borrowing or alter the copy's assigned section automatically.
+The REST borrowing detail below illustrates a return before name confirmation. A previously confirmed loan instead ends as `returned`. An unambiguous original-section return sets the copy to `available` and preserves its assigned section. A suspected wrong-section return leaves the loan open and the assignment unchanged. If processing records the corresponding unresolved event, the SSE payload has the detecting section and no candidate identities.
 
-Example cross-section review event:
+```text
+event: weight-event.resolution-required
+data: {"weightEventId":"9e26064e-27b2-43fa-9801-eec7836a1a46","sectionId":"44444444-4444-4444-8444-444444444444","direction":"return","resolutionStatus":"awaiting_admin_resolution"}
 
-```json
-{
-  "weightEventId": "return-event-uuid",
-  "direction": "return",
-  "copyIds": ["copy-uuid"],
-  "originalSectionId": "section-a-uuid",
-  "detectedSectionId": "section-b-uuid",
-  "resolutionStatus": "awaiting_admin_resolution"
-}
 ```
 
 ### Public borrowing details
 
-`GET /borrowings/264f2817-cc39-4ee5-803f-28dff35d4c95`
+`GET /api/v1/borrowings/264f2817-cc39-4ee5-803f-28dff35d4c95`
 
 ```json
 {
@@ -1020,16 +1100,16 @@ Example cross-section review event:
 
 ### Public borrowing history
 
-`GET /borrowings/history?copyId=ec47e078-bc22-4bf8-a0ee-436579a2b331&from=2026-12-10T00:00:00Z&to=2026-12-11T00:00:00Z&limit=1`
+`GET /api/v1/borrowings/history?copyId=ec47e078-bc22-4bf8-a0ee-436579a2b331&from=2026-12-10T00:00:00Z&to=2026-12-11T00:00:00Z&limit=1`
 
 ```json
 {
   "items": [
     {
-      "borrowingId": "borrowing-uuid",
+      "borrowingId": "78fa9201-6a66-45a9-ae55-000000000013",
       "copyId": "ec47e078-bc22-4bf8-a0ee-436579a2b331",
-      "weightEventId": "removal-event-uuid",
-      "book": { "bookId": "book-uuid", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
+      "weightEventId": "78fa9201-6a66-45a9-ae55-000000000020",
+      "book": { "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
       "borrowerName": "Alex Morgan",
       "removedAt": "2026-12-10T12:00:02.000Z",
       "confirmedAt": "2026-12-10T12:05:00.000Z",
@@ -1043,7 +1123,7 @@ Example cross-section review event:
 
 ### Admin authentication
 
-`POST /admin/auth/login`
+`POST /api/v1/admin/auth/login` with `Content-Type: application/json`.
 
 ```json
 { "email": "admin@example.test", "password": "<secret>" }
@@ -1055,7 +1135,7 @@ Example cross-section review event:
   "tokenType": "Bearer",
   "expiresIn": 3600,
   "expiresAt": "2026-12-11T19:00:00.000Z",
-  "admin": { "adminId": "admin-uuid", "email": "admin@example.test", "isActive": true }
+  "admin": { "adminId": "78fa9201-6a66-45a9-ae55-000000000021", "email": "admin@example.test", "isActive": true }
 }
 ```
 
@@ -1066,21 +1146,21 @@ This example shows the implemented login response with placeholders. Never inclu
 | Code | Meaning |
 |---|---|
 | `200 OK` | Successful read or update, including confirmation of an existing borrowing. |
-| `201 Created` | Resource/registration session/pending borrowing created. |
-| `202 Accepted` | Reading, registration completion, or LED command accepted for asynchronous processing. |
+| `201 Created` | New device reading persisted or candidate selection creates pending borrowings. |
+| `202 Accepted` | Locate command stored or equivalent queued command reused. |
 | `204 No Content` | Successful operation with no response body. |
 | `400 Bad Request` | Invalid JSON, missing borrower name, or malformed parameters. |
 | `401 Unauthorized` | Missing/invalid admin or device credentials. |
-| `403 Forbidden` | Caller lacks admin/device permissions. |
+| `403 Forbidden` | Device outside controller scope, unsupported device type, or disallowed SSE origin. |
 | `404 Not Found` | Resource does not exist, or the method and path do not match an implemented `/api/v1` route (`ROUTE_NOT_FOUND`). |
-| `409 Conflict` | Duplicate/incompatible operation, invalid transition, non-candidate copy selection, or registration/return mode conflict. |
+| `405 Method Not Allowed` | HEAD on the GET-only SSE stream. |
+| `409 Conflict` | Domain conflict. See the endpoint error table for the code. |
 | `413 Content Too Large` | The JSON request body exceeded the parser limit (`PAYLOAD_TOO_LARGE`). |
-| `422 Unprocessable Entity` | Well-formed request violates a domain rule, such as an invalid shelf hierarchy. |
 | `429 Too Many Requests` | Rate limit exceeded. |
 | `500 Internal Server Error` | Unexpected backend failure. |
 | `503 Service Unavailable` | Database or required service temporarily unavailable. |
 
-All errors use a consistent JSON shape; `details` is optional and contains no secrets:
+API errors before response headers are sent use the JSON envelope below. On versioned routes, malformed URL parameter encoding or malformed JSON can yield `400 VALIDATION_ERROR`. JSON parsing outside login uses the shared Express limit of 100 KiB and can return `413 PAYLOAD_TOO_LARGE` before the route handler. Unexpected errors return `500 INTERNAL_ERROR` and recognized temporary database failures return `503 SERVICE_UNAVAILABLE`. After an SSE connection opens, transport failure closes the connection. In the envelope, `details` is optional and `requestId` is a UUID.
 
 ```json
 {
@@ -1090,7 +1170,7 @@ All errors use a consistent JSON shape; `details` is optional and contains no se
     "details": [
       { "field": "borrowerName", "issue": "must be a non-empty string" }
     ],
-    "requestId": "request-uuid"
+    "requestId": "78fa9201-6a66-45a9-ae55-000000000022"
   }
 }
 ```

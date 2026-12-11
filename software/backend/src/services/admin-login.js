@@ -26,7 +26,7 @@ export async function logInAdmin(prisma, email, password) {
       const current = await transaction.admin.findUniqueOrThrow({ where: { adminId }, select: { passwordHash: true } });
       if (current.passwordHash !== verifiedHash) return null;
 
-      const [{ issuedAt }] = await transaction.$queryRaw`SELECT clock_timestamp()::timestamptz(3) AS "issuedAt"`;
+      const [{ issuedAt }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS "issuedAt"`;
       const { expiresAt } = await transaction.adminSession.create({
         data: { adminId, tokenHash, issuedAt, expiresAt: new Date(issuedAt.getTime() + expiresIn * 1000), revokedAt: null },
         select: { expiresAt: true },

@@ -93,7 +93,7 @@ export async function lockAdmin(transaction, adminId, email) {
 
 async function revokeSessions(transaction, adminId) {
   // Use one database clock instant for both the issuance check and the update.
-  const [{ revokedAt }] = await transaction.$queryRaw`SELECT clock_timestamp()::timestamptz(3) AS "revokedAt"`;
+  const [{ revokedAt }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS "revokedAt"`;
   const unrevoked = { adminId, revokedAt: null };
   const future = await transaction.adminSession.findFirst({
     where: { ...unrevoked, issuedAt: { gt: revokedAt } }, select: { sessionId: true },

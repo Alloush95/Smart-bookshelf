@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { once } from 'node:events';
 import { request } from 'node:http';
@@ -30,10 +31,12 @@ const authPath = '/api/v1/admin/auth';
 const mePath = '/api/v1/admin/me';
 let http;
 
-before(async () => {
+async function startHttp() {
   http = app.listen(0, '127.0.0.1');
   await once(http, 'listening');
-});
+}
+
+before(startHttp);
 
 afterEach(async () => {
   await prisma.$transaction([
@@ -440,6 +443,51 @@ test('login, profile, selective logout, reset and deactivation form the implemen
   unauthorized(await me(last.body.accessToken));
   assertError(await login(email, replacement), 401, 'INVALID_CREDENTIALS');
   assert.equal(await prisma.adminSession.count(), 3);
+});
+
+test('a fresh backend process accepts a persisted live session and rejects expired and revoked sessions', async () => {
+  const restartEmail = 'restart-session-fixture@example.invalid';
+  const admin = await provisionAdmin(prisma, restartEmail, password);
+  const live = await login(restartEmail);
+  const revoked = await login(restartEmail);
+  assert.equal(live.status, 200);
+  assert.equal(revoked.status, 200);
+  noContent(await logout(revoked.body.accessToken));
+  const now = await clock();
+  const expired = await fixtureSession(admin, { issuedAt: at(now, -3_600_001), expiresAt: at(now, -1) });
+  unauthorized(await me(expired.token));
+  const before = await snapshotApplicationRows(guard);
+  await new Promise((resolve) => http.close(resolve));
+
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { app } from './src/app.js';
+    const server = app.listen(0, '127.0.0.1', () => process.send(server.address().port));
+  `], { env: { ...process.env, DATABASE_URL: testUrlString }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+  const closed = once(child, 'close');
+  const deadline = setTimeout(() => child.kill(), 12_000);
+  try {
+    const port = await Promise.race([
+      once(child, 'message').then(([value]) => value),
+      closed.then(() => assert.fail('Fresh backend process exited before listening.')),
+    ]);
+    const profile = async (token) => fetch(`http://127.0.0.1:${port}${mePath}`, {
+      headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000),
+    });
+    const current = await profile(live.body.accessToken);
+    assert.equal(current.status, 200);
+    assert.deepEqual(await current.json(), admin);
+    for (const token of [revoked.body.accessToken, expired.token]) {
+      const rejected = await profile(token);
+      assert.equal(rejected.status, 401);
+      assert.equal((await rejected.json()).error.code, 'ADMIN_AUTH_REQUIRED');
+    }
+    await assertUnchanged(before);
+  } finally {
+    clearTimeout(deadline);
+    child.kill();
+    await closed;
+    await startHttp();
+  }
 });
 
 test('hardware and administrator credentials remain isolated and public APIs stay public', async () => {
