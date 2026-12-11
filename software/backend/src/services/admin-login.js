@@ -1,5 +1,5 @@
-import crypto from 'node:crypto';
-import { AdminAccountError, findAdminCredential, lockAdmin } from './admin-accounts.js';
+import { AdminAccountError, findAdminCredential, isAdminIdentityError, lockAdmin } from './admin-accounts.js';
+import { createAdminToken, digestAdminToken } from './admin-token.js';
 import { verifyPassword } from './password-security.js';
 import { isResolutionLockBusy } from './resolution-locks.js';
 
@@ -15,8 +15,8 @@ export async function logInAdmin(prisma, email, password) {
   const verifiedHash = credential?.isActive ? credential.passwordHash : undefined;
   if (!await verifyPassword(password, verifiedHash, { useDummy: true })) return null;
 
-  const accessToken = crypto.randomBytes(32).toString('base64url');
-  const tokenHash = crypto.createHash('sha256').update(accessToken).digest('hex');
+  const accessToken = createAdminToken();
+  const tokenHash = digestAdminToken(accessToken);
   try {
     const committed = await prisma.$transaction(async (transaction) => {
       await transaction.$queryRaw`SELECT set_config('lock_timeout', '2s', true)`;
@@ -37,8 +37,7 @@ export async function logInAdmin(prisma, email, password) {
     const { admin: { adminId, email: canonicalEmail, isActive }, expiresAt } = committed;
     return { accessToken, tokenType: 'Bearer', expiresIn, expiresAt, admin: { adminId, email: canonicalEmail, isActive } };
   } catch (error) {
-    if (error instanceof AdminAccountError &&
-        ['ADMIN_IDENTITY_CHANGED', 'ADMIN_NOT_FOUND', 'ADMIN_EMAIL_REQUIRES_REVIEW'].includes(error.code)) return null;
+    if (isAdminIdentityError(error)) return null;
     if (isResolutionLockBusy(error) || ['P2028', 'P2034'].includes(error.code)) return { unavailable: true };
     throw error;
   }

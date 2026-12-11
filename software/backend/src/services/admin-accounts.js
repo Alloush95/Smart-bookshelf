@@ -11,6 +11,11 @@ export class AdminAccountError extends Error {
   }
 }
 
+export function isAdminIdentityError(error) {
+  return error instanceof AdminAccountError &&
+    ['ADMIN_IDENTITY_CHANGED', 'ADMIN_NOT_FOUND', 'ADMIN_EMAIL_REQUIRES_REVIEW'].includes(error.code);
+}
+
 export function normalizeAdminEmail(input) {
   if (typeof input !== 'string') throw new AdminAccountError('ADMIN_EMAIL_INVALID');
   const trimmed = input.trim();
@@ -24,13 +29,17 @@ export function normalizeAdminEmail(input) {
   return email;
 }
 
-async function findCanonicalAdmin(client, email) {
-  const admins = await client.admin.findMany({ select: safeAdmin });
-  const matches = admins.filter((admin) => admin.email.trim().toLowerCase() === email);
-  if (matches.length > 1 || (matches.length === 1 && matches[0].email !== email)) {
+export function assertUnambiguousAdminEmail(emails, email) {
+  const matches = emails.filter((stored) => stored.trim().toLowerCase() === email);
+  if (matches.length > 1 || (matches.length === 1 && matches[0] !== email)) {
     throw new AdminAccountError('ADMIN_EMAIL_REQUIRES_REVIEW');
   }
-  return matches[0];
+}
+
+async function findCanonicalAdmin(client, email) {
+  const admins = await client.admin.findMany({ select: safeAdmin });
+  assertUnambiguousAdminEmail(admins.map((admin) => admin.email), email);
+  return admins.find((admin) => admin.email === email);
 }
 
 async function requireAdmin(client, email) {

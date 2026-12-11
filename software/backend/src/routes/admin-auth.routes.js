@@ -1,11 +1,13 @@
 import express from 'express';
 import { postAdminLogin } from '../controllers/admin-login.controller.js';
+import { getAdminProfile, postAdminLogout, requireEmptyAdminRequest } from '../controllers/admin-session.controller.js';
+import { authenticateAdmin } from '../middleware/admin-auth.js';
 import { sendError } from '../middleware/error-handler.js';
 
 const router = express.Router();
 const parseLogin = express.json({ limit: 4096, inflate: false });
 
-router.post('/login', (request, response, next) => {
+router.post('/auth/login', (request, response, next) => {
   response.set('Cache-Control', 'no-store');
   parseLogin(request, response, (error) => {
     if (error?.status === 415) {
@@ -14,5 +16,8 @@ router.post('/login', (request, response, next) => {
     return next(error);
   });
 }, postAdminLogin);
+
+router.get('/me', authenticateAdmin, requireEmptyAdminRequest, getAdminProfile);
+router.post('/auth/logout', authenticateAdmin, requireEmptyAdminRequest, postAdminLogout);
 
 export default router;

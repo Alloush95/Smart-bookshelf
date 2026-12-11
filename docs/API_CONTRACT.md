@@ -496,8 +496,8 @@ Only the administrator signs in. Readers do not need accounts.
 | Method and path | Access | Purpose |
 |---|---|---|
 | `POST /admin/auth/login` | Public | Implemented. Exchange admin credentials for a new opaque access token. |
-| `GET /admin/me` | Admin token | Planned. Return the authenticated admin profile. |
-| `POST /admin/auth/logout` | Admin token | Planned. Revoke the current session. |
+| `GET /admin/me` | Admin token | Implemented. Return the authenticated admin profile. |
+| `POST /admin/auth/logout` | Admin token | Implemented. Revoke the current session. |
 | `GET /admin/dashboard` | Admin token | Return inventory, device health, and borrowing summaries. |
 | `GET /admin/devices` | Admin token | List registered devices and health/last-seen status. |
 | `POST /admin/devices` | Admin token | Register a device and associate it with a section. |
@@ -511,7 +511,7 @@ Only the administrator signs in. Readers do not need accounts.
 
 The approved admin authentication design uses individual email and password credentials, asynchronous Node.js scrypt password hashing, and high-entropy opaque tokens intended for `Authorization: Bearer <token>`. Login issues independent sessions with a 60-minute absolute lifetime. The design has no refresh tokens or reader accounts. Operator-only provisioning, password reset, and deactivation are implemented through the backend CLI. Reset and deactivation revoke existing unrevoked sessions for the affected account in the same transaction. Admin authentication stays separate from device authentication.
 
-Each `AdminSession` belongs to one `Admin` and stores a unique canonical lowercase 64-character hexadecimal SHA-256 token digest, issuance and expiry timestamps, and a nullable revocation timestamp. PostgreSQL requires expiry after issuance and revocation at or after issuance, including revocation after expiry. Session validation will combine expiry, revocation, and administrator activity. The migration adds the session table and indexes without changing existing administrator rows.
+Each `AdminSession` belongs to one `Admin` and stores a unique canonical lowercase 64-character hexadecimal SHA-256 token digest, issuance and expiry timestamps, and a nullable revocation timestamp. PostgreSQL requires expiry after issuance and revocation at or after issuance, including revocation after expiry. Session validation combines expiry, revocation, and administrator activity. The migration adds the session table and indexes without changing existing administrator rows.
 
 The CLI stores versioned hashes in the canonical format `scrypt$1$131072$8$1$<32 lowercase hex salt characters>$<128 lowercase hex key characters>`. It uses new random 16-byte salts, 64-byte derived keys, a 256 MiB `maxmem` bound per derivation, and at most two asynchronous derivations per process. Password creation accepts 15–128 Unicode code points and at most 512 UTF-8 bytes. Supported passwords preserve spaces and exact Unicode representation. Malformed Unicode, control characters, bidi controls, and Unicode line and paragraph separators are rejected. Email addresses use trimmed, lowercase ASCII dot-atom local parts and dotted DNS-style domains, at most 254 characters overall and 64 for the local part.
 
@@ -519,7 +519,7 @@ The CLI stores versioned hashes in the canonical format `scrypt$1$131072$8$1$<32
 
 `POST /api/v1/admin/auth/login` accepts an uncompressed UTF-8 JSON object containing exactly `email` and `password`, both strings, with no query parameters. The login-specific parser limits the request body to 4,096 bytes. Email normalization and verification input bounds follow the operator policies above. Verification preserves the original password representation and permits safe existing credentials below the 15-code-point creation minimum. Every login response uses `Cache-Control: no-store`, including parser errors.
 
-Success returns `200 OK` after the session commits. The response includes `accessToken`, `tokenType: "Bearer"`, `expiresIn: 3600`, persisted UTC `expiresAt`, and `admin: {adminId, email, isActive}`. Each token is 32 cryptographically random bytes encoded as 43 unpadded base64url characters. PostgreSQL stores only the SHA-256 digest of that encoded token, as lowercase hex. Issuance uses the PostgreSQL clock once, sets expiry 3,600 seconds later, and starts with null revocation. Login preserves other sessions and account credentials. Authentication middleware, administrator profile, and logout are planned.
+Success returns `200 OK` after the session commits. The response includes `accessToken`, `tokenType: "Bearer"`, `expiresIn: 3600`, persisted UTC `expiresAt`, and `admin: {adminId, email, isActive}`. Each token is 32 cryptographically random bytes encoded as 43 unpadded base64url characters. PostgreSQL stores only the SHA-256 digest of that encoded token, as lowercase hex. Issuance uses the PostgreSQL clock once, sets expiry 3,600 seconds later, and starts with null revocation. Login preserves other sessions and account credentials.
 
 Password verification runs outside the transaction. Login locks the same administrator row as reset and deactivation, rechecks canonical identity, activity, and the exact verified hash, then inserts the session. A reset or deactivation that wins the row lock can prevent issuance. A reset or deactivation that follows issuance can revoke the committed session before the client receives or uses the token. Expiry is an absolute upper bound and does not guarantee validity for the full hour.
 
@@ -536,6 +536,32 @@ Password verification runs outside the transaction. Login locks the same adminis
 The provisional rolling limits are five admitted attempts per normalized email and 30 per socket peer IP per 15 minutes. A success still counts. Unknown accounts are counted, and blocked attempts do not extend the window. Each dimension tracks at most 4,096 keys. Live entries stay tracked at capacity, so new identities may have to wait for an expiry. Windows are process-local and reset on restart. A shared IP or NAT can throttle several administrators, and someone who knows an email can temporarily consume its allowance. Forwarding headers are ignored. Deployment behind a reverse proxy needs an approved trusted-source configuration or equivalent edge protection. Revisit these controls before using multiple processes or instances.
 
 The server uses a dummy derivation when invalid credentials would otherwise skip scrypt. This uses the same process-wide capacity of two and does not guarantee equal timings. Use HTTPS for the entire deployed administrative session. No authentication activity is written to the administrator-actor `AuditLog` in this step. Future security-event logging needs verified attribution where possible and must exclude credentials and request bodies.
+
+#### Administrator profile and logout
+
+Send exactly one `Authorization: Bearer <accessToken>` header. The scheme is case-insensitive. The token must use its original canonical 43-character unpadded base64url encoding for 32 bytes. Duplicate headers, alternative credential locations, and device credentials are rejected. Each request looks up the token digest in PostgreSQL and checks canonical account identity, active status, null revocation, and `issuedAt <= now < expiresAt`. Time comes from PostgreSQL, truncated to millisecond precision. Expiry is exclusive, and future-issued sessions fail closed. Reads neither renew nor delete sessions.
+
+```http
+GET /api/v1/admin/me
+Authorization: Bearer <accessToken>
+```
+
+`200 OK` returns only `{"adminId":"<uuid>","email":"admin@example.invalid","isActive":true}`. Express's implicit `HEAD` applies the same authentication and validation and returns no payload. Both methods are read-only.
+
+```http
+POST /api/v1/admin/auth/logout
+Authorization: Bearer <accessToken>
+```
+
+Logout returns `204 No Content` after committing revocation of the authenticated session only. It preserves issuance, expiry, an existing revocation timestamp, and unrelated sessions. Both endpoints require an empty body and no query parameters. Authentication precedes request-shape validation. All responses are `Cache-Control: no-store`. Invalid credentials return `401 ADMIN_AUTH_REQUIRED` with `WWW-Authenticate: Bearer` and the generic message `Valid administrator authentication is required.` Authenticated requests with unexpected input return `400 VALIDATION_ERROR`. Temporary database and transaction failures return `503 SERVICE_UNAVAILABLE`. Unexpected failures return a sanitized `500 INTERNAL_ERROR`.
+
+A fresh request with a revoked token returns `401`. Overlapping logout requests can return one `204` and one `401` when the first revokes the session before the second authorizes the operation. Neither repetition nor overlap overwrites the original revocation. Password reset and administrator deactivation are enforced on subsequent authenticated requests without restarting the server. Clients should discard the local token on logout and return to login when authentication is rejected. An uncertain network response provides no confirmation that server-side revocation committed.
+
+For future administrative writes, authenticate through middleware, then acquire the administrator row lock and revalidate the session inside the **same transaction** as the mutation and its eventual audit entry. The authorization point is the session and database-clock read after acquiring the administrator lock. Logout holds that lock until its revocation commits. Operations authorized before a competing revocation can finish before that revocation commits. Operations authorizing afterward must fail. Expiry or logout does not retroactively invalidate committed work.
+
+Keep the administrator lock before session writes. Deactivation acquires its separate advisory lock before taking the administrator lock. For future administrative mutations that also affect inventory or detection, the proposed order is **administrator/session authorization → shared weight-resolution advisory lock → section, sensor, and inventory locks in their existing order**. Existing weight or device flows must not take the administrator lock while holding those domain locks. No administrative business endpoints or audit recording are added by this foundation.
+
+#### Physical-copy registration
 
 Registration is admin-only and a separate operating mode from automatic return detection:
 

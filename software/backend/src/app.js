@@ -9,7 +9,7 @@ import adminAuthRoutes from './routes/admin-auth.routes.js';
 
 export const app = express();
 
-app.use('/api/v1/admin/auth', adminAuthRoutes);
+app.use('/api/v1/admin', adminAuthRoutes);
 app.use(express.json({ reviver: captureReadingNumbers }));
 
 app.get('/api/health', (request, response) => {

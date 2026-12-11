@@ -221,7 +221,7 @@ The additive [admin session migration](prisma/migrations/20261211172301_admin_se
 
 The unique `token_hash` index serves token-digest lookup. The composite `(admin_id, revoked_at)` index covers per-admin lookup and revoking sessions where `revoked_at` is null, without a separate `admin_id` index. The `expires_at` index supports future maintenance. The table stores no raw bearer token or session status enum.
 
-Administrator login uses individual email/password credentials, opaque bearer tokens, and a 60-minute absolute lifetime. The operator commands below manage administrator accounts. Authentication middleware, administrator profile, logout, and automatic session cleanup remain future work. Reader and device access are unchanged.
+Administrator login uses individual email/password credentials, opaque bearer tokens, and a 60-minute absolute lifetime. The operator commands below manage administrator accounts. The profile and logout routes use administrator session validation. Automatic session cleanup remains future work. Reader and device access are unchanged.
 
 #### Administrator operator commands
 
@@ -268,7 +268,25 @@ The provisional rolling limit is five admitted attempts per normalized email and
 
 A successful `200` returns the opaque token once, its persisted UTC expiry, `expiresIn: 3600`, and the active administrator profile. The 43-character base64url token encodes 32 random bytes. The session table stores the SHA-256 digest only. The PostgreSQL clock sets issuance and the 60-minute absolute expiry. Login leaves independent sessions alone. It verifies the password outside the transaction, acquires the same `Admin` row lock used by reset and deactivation, then rechecks the verified hash, canonical identity, and activity before committing the new session. A later reset or deactivation may revoke the session before the token can be used.
 
-The intended client sends `Authorization: Bearer <accessToken>` when protected endpoints become available. Token validation, profile, and logout remain pending. The simulator still restricts credentialed JSON preflights to its existing borrowing operations. It does not provision administrator accounts. Browser integration is unverified. [Login contract and errors](../../docs/API_CONTRACT.md#administrator-login)
+#### Administrator profile and logout
+
+Send the token in exactly one `Authorization` header. The Bearer scheme is case-insensitive. The token is the original unpadded canonical base64url string from login. Administrator tokens and device credentials are separate.
+
+```http
+GET /api/v1/admin/me
+Authorization: Bearer <accessToken>
+```
+
+```http
+POST /api/v1/admin/auth/logout
+Authorization: Bearer <accessToken>
+```
+
+Both require an empty body and no query parameters. Profile returns `200` with `adminId`, `email`, and `isActive`. Implicit `HEAD` uses the same read-only authentication and sends no payload. Logout returns `204` after revoking the current session and preserves independent sessions, issuance, and expiry. All responses use `Cache-Control: no-store`. Missing or invalid authentication returns the generic `401 ADMIN_AUTH_REQUIRED` with `WWW-Authenticate: Bearer`. Temporary contention returns `503 SERVICE_UNAVAILABLE`.
+
+The middleware checks an active canonical administrator, null revocation, and PostgreSQL time in `[issuedAt, expiresAt)` on each request. It does not cache, slide, or clean up sessions. Logout reauthorizes inside the write transaction after acquiring the administrator row lock. A concurrent logout, password reset, deactivation, or expiry can make that recheck fail with `401`. This preserves an earlier revocation timestamp. Future writes must reuse that transactional authorization before taking any weight-resolution or inventory locks and keep it through commit.
+
+Discard the local token on logout or rejected authentication and return to login. A failed or uncertain network logout does not establish server-side revocation. Use HTTPS for deployed administrator access. The simulator's existing borrowing preflight policy remains unchanged and does not grant browser access to the administrator routes. It does not provision administrator accounts. Browser authentication is unverified, and authentication-event auditing is pending. [Profile and logout contract](../../docs/API_CONTRACT.md#administrator-profile-and-logout)
 
 Prisma schema validation covers the Prisma definitions. PostgreSQL enforces these SQL checks and partial-index predicates after deployment. Keep applied migrations intact. Before deploying the correction to an existing database, use this read-only check and investigate any returned IDs through the normal data review process.
 
