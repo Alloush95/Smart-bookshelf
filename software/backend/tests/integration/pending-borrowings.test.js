@@ -318,6 +318,9 @@ for (const lifecycleStatus of ['awaiting_borrower_name', 'borrowed', 'returned',
     const pending = await page();
     assert.deepEqual(pending.items.map((item) => item.borrowingId),
       lifecycleStatus === 'awaiting_borrower_name' ? [borrowingId] : []);
+    assert.deepEqual(await details('history'), {
+      status: 200, cache: 'no-store', body: { items: [response.body], nextCursor: null },
+    });
     assert.deepEqual(await snapshotApplicationRows(guard), before);
     if (lifecycleStatus === 'returned' || lifecycleStatus === 'awaiting_borrower_name') {
       t.diagnostic(JSON.stringify({ detailEvidence: response }));
@@ -325,7 +328,7 @@ for (const lifecycleStatus of ['awaiting_borrower_name', 'borrowed', 'returned',
   });
 }
 
-test('borrowing detail validates UUIDs and query parameters while leaving static paths available', async () => {
+test('borrowing detail validates UUIDs and query parameters while the static routes remain available', async () => {
   const before = await snapshotApplicationRows(guard);
   const invalid = await details('bad-id');
   assert.equal(invalid.status, 400);
@@ -340,8 +343,125 @@ test('borrowing detail validates UUIDs and query parameters while leaving static
     assert.equal(response.body.error.code, 'VALIDATION_ERROR');
   }
   const history = await details('history');
-  assert.equal(history.status, 404);
-  assert.equal(history.body.error.code, 'ROUTE_NOT_FOUND');
+  assert.deepEqual(history, { status: 200, cache: 'no-store', body: { items: [], nextCursor: null } });
   assert.deepEqual(await page(), { items: [], nextCursor: null });
   assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+async function history(query = '') {
+  const response = await details('history' + query);
+  assert.equal(response.status, 200);
+  assert.equal(response.cache, 'no-store');
+  return response.body;
+}
+
+test('history returns empty pages and excludes unresolved events', async () => {
+  await event(60);
+  const before = await snapshotApplicationRows(guard);
+  for (const query of ['', '?copyId=' + id(99)]) {
+    assert.deepEqual(await history(query), { items: [], nextCursor: null });
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('history includes repeat loans for a physical copy and filters on exact measurement boundaries', async (t) => {
+  const copyId = '81000000-0000-4000-8000-0000000000ab';
+  await prisma.bookCopy.create({ data: { copyId, bookId, sectionId, registeredWeight: 350 } });
+  const secondAt = new Date(measuredAt.getTime() + 500);
+  assert.equal((await resolve(41, 1050)).outcome, 'resolved');
+  const returnAt = new Date(measuredAt.getTime() + 250);
+  assert.equal((await resolve(42, 1400, resolveUniqueReturn, returnAt)).outcome, 'resolved');
+  assert.equal((await resolve(43, 1050, resolveUniqueRemoval, secondAt)).outcome, 'resolved');
+  await addCopy(21, 450);
+  const otherAt = new Date(measuredAt.getTime() + 750);
+  assert.equal((await resolve(44, 600, resolveUniqueRemoval, otherAt)).outcome, 'resolved');
+  await prisma.book.update({ where: { bookId }, data: { title: 'Updated fixture title' } });
+  const before = await snapshotApplicationRows(guard);
+  const all = await history();
+  assert.deepEqual(all.items.map((loan) => [loan.copyId, loan.removedAt, loan.lifecycleStatus]), [
+    [id(21), otherAt.toISOString(), 'awaiting_borrower_name'],
+    [copyId, secondAt.toISOString(), 'awaiting_borrower_name'],
+    [copyId, measuredAt.toISOString(), 'returned_unconfirmed'],
+  ]);
+  for (const item of all.items) {
+    assert.equal(item.book.title, 'Updated fixture title');
+    assert.deepEqual((await details(item.borrowingId)).body, item);
+  }
+  const filtered = await history('?copyId=' + copyId.toUpperCase());
+  assert.deepEqual(filtered.items, all.items.slice(1));
+  assert.deepEqual((await history('?copyId=' + bookId)).items, []);
+  const from = measuredAt.toISOString().replace('.000Z', 'Z');
+  const to = secondAt.toISOString();
+  const query = `?copyId=${copyId}&from=${from}&to=${to}`;
+  const result = await history(query);
+  assert.deepEqual(result, { items: [all.items[2]], nextCursor: null });
+  assert.deepEqual((await history(`?from=${to}&to=${otherAt.toISOString()}`)).items, [all.items[1]]);
+  assert.deepEqual((await history(`?to=${from}`)).items, []);
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  t.diagnostic(JSON.stringify({ historyEvidence: { request: '/api/v1/borrowings/history' + query,
+    status: 200, cache: 'no-store', body: result } }));
+});
+
+test('history keysets cross timestamp ties without missing rows and reject changed filter scope', async () => {
+  const removed = await event(60, { resolutionStatus: 'resolved' });
+  const older = await event(61, { resolutionStatus: 'resolved', at: new Date(measuredAt.getTime() - 1) });
+  for (const [borrowing, source] of [[43, removed], [41, removed], [44, older], [42, removed]]) {
+    const copy = await addCopy(borrowing - 20, 350);
+    await prisma.borrowing.create({ data: {
+      borrowingId: id(borrowing), copyId: copy.copyId, removalEventId: source.weightEventId,
+      removedAt: new Date(source.detectedAt.getTime() - 1000),
+    } });
+  }
+  const before = await snapshotApplicationRows(guard);
+  const lower = new Date(measuredAt.getTime() - 1).toISOString();
+  const upper = new Date(measuredAt.getTime() + 1000).toISOString();
+  const first = await history(`?from=${lower}&to=${upper}&limit=2`);
+  assert.deepEqual(first.items.map((row) => row.borrowingId), [id(41), id(42)]);
+  assert.ok(first.nextCursor);
+  const second = await history(`?from=${lower}&to=${upper.replace('.000Z', 'Z')}&limit=1&cursor=${first.nextCursor}`);
+  assert.deepEqual(second.items.map((row) => row.borrowingId), [id(43)]);
+  assert.ok(second.nextCursor);
+  const third = await history(`?from=${lower}&to=${upper}&cursor=${second.nextCursor}`);
+  assert.deepEqual(third.items.map((row) => row.borrowingId), [id(44)]);
+  assert.equal(third.nextCursor, null);
+  for (const query of [
+    '', `&from=${lower}&to=${upper}&copyId=${id(21)}`, `&from=${lower}&to=2026-01-03T00:00:00Z`,
+  ]) {
+    const rejection = await details(`history?cursor=${first.nextCursor}${query}`);
+    assert.equal(rejection.status, 400);
+    assert.equal(rejection.body.error.code, 'VALIDATION_ERROR');
+    assert.equal(rejection.body.error.details[0].field, 'cursor');
+  }
+  const pending = await page('?limit=1');
+  const inventory = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/copies?limit=1`);
+  assert.equal(inventory.status, 200);
+  const inventoryPage = await inventory.json();
+  const tuple = JSON.parse(Buffer.from(first.nextCursor, 'base64url').toString('utf8'));
+  for (const cursor of [
+    pending.nextCursor,
+    inventoryPage.nextCursor,
+    Buffer.from(JSON.stringify([...tuple.slice(0, 3), 'bad-uuid'])).toString('base64url'),
+    Buffer.from(JSON.stringify([tuple[0], tuple[1], '2031-01-01T00:00:00.000Z', tuple[3]])).toString('base64url'),
+  ]) {
+    assert.ok(cursor);
+    assert.equal((await details(`history?from=${lower}&to=${upper}&cursor=${cursor}`)).status, 400);
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('history rejects malformed filters, ranges, limits, and repeated or unsupported query keys', async () => {
+  const reference = measuredAt.toISOString();
+  for (const query of [
+    'copyId=bad', 'copyId=', 'from=2026-02-29T00:00:00Z', 'from=2026-01-02',
+    'from=2026-01-02T03:04:06%2B01:00', 'from=2026-01-02T24:00:00Z', 'to=2026-01-02T03:04:06.0001Z',
+    'from=0000-01-01T00:00:00Z', 'to=', `from=${reference}&to=${reference}`,
+    `from=${reference}&to=2025-01-01T00:00:00Z`, 'limit=0', 'limit=101', 'limit=2.5', 'limit=01',
+    'status=returned', 'limit=1&limit=2', `from=${reference}&from=${reference}`,
+    'cursor=a&cursor=b', 'cursor=', 'cursor=%%%','copyId[]=bad',
+  ]) {
+    const response = await details('history?' + query);
+    assert.equal(response.status, 400, query);
+    assert.equal(response.body.error.code, 'VALIDATION_ERROR', query);
+    assert.equal(response.body.error.details.length, 1, query);
+  }
 });

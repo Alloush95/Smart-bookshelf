@@ -1,11 +1,24 @@
+import { createHash } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client.ts';
 import { isInventoryId } from './inventory.service.js';
 import { consistentEventReading, validUnresolvedCandidates } from './weight-resolution.service.js';
 
 const cursorScope = 'pending-borrowings-v1';
+const historyCursorScope = 'borrowing-history-v1';
 const publicBook = Prisma.sql`jsonb_build_object(
   'bookId', book.book_id, 'title', book.title, 'author', book.author, 'isbn', book.isbn
 ) AS book`;
+const borrowingProjection = Prisma.sql`
+  loan.borrowing_id AS "borrowingId", loan.copy_id AS "copyId",
+  loan.removal_event_id AS "weightEventId", ${publicBook}, loan.borrower_name AS "borrowerName",
+  loan.removed_at AS "removedAt", loan.confirmed_at AS "confirmedAt",
+  loan.returned_at AS "returnedAt", loan.lifecycle_status::text AS "lifecycleStatus"
+`;
+const borrowingWithBook = Prisma.sql`
+  FROM borrowings AS loan
+  JOIN book_copies AS copy ON copy.copy_id = loan.copy_id
+  JOIN books AS book ON book.book_id = copy.book_id
+`;
 
 function serializeBorrowing(row) {
   return {
@@ -18,16 +31,68 @@ function serializeBorrowing(row) {
 export async function findBorrowing(borrowingId) {
   const { prisma } = await import('../config/database.js');
   const [row] = await prisma.$queryRaw`
-    SELECT loan.borrowing_id AS "borrowingId", loan.copy_id AS "copyId",
-      loan.removal_event_id AS "weightEventId", ${publicBook}, loan.borrower_name AS "borrowerName",
-      loan.removed_at AS "removedAt", loan.confirmed_at AS "confirmedAt",
-      loan.returned_at AS "returnedAt", loan.lifecycle_status::text AS "lifecycleStatus"
-    FROM borrowings AS loan
-    JOIN book_copies AS copy ON copy.copy_id = loan.copy_id
-    JOIN books AS book ON book.book_id = copy.book_id
+    SELECT ${borrowingProjection} ${borrowingWithBook}
     WHERE loan.borrowing_id = ${borrowingId}::uuid
   `;
   return row ? serializeBorrowing(row) : null;
+}
+
+export function parseHistoryTime(value) {
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
+  if (!parts || parts[1].startsWith('0000-')) return null;
+  const canonical = `${parts[1]}.${(parts[2] ?? '').padEnd(3, '0')}Z`;
+  const date = new Date(canonical);
+  return Number.isFinite(date.getTime()) && date.toISOString() === canonical ? date : null;
+}
+
+function historyFilterKey({ copyId, from, to }) {
+  return createHash('sha256').update(JSON.stringify([copyId ?? null, from ?? null, to ?? null])).digest('hex');
+}
+
+function encodeHistoryCursor({ removedAt, borrowingId }, filters) {
+  return Buffer.from(JSON.stringify([
+    historyCursorScope, historyFilterKey(filters), removedAt.toISOString(), borrowingId,
+  ])).toString('base64url');
+}
+
+export function decodeHistoryCursor(cursor, filters) {
+  if (!/^[A-Za-z0-9_-]{1,224}$/.test(cursor)) return null;
+  try {
+    const tuple = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    if (!Array.isArray(tuple) || tuple.length !== 4) return null;
+    const [scope, , timestamp, borrowingId] = tuple;
+    if (scope !== historyCursorScope || typeof timestamp !== 'string' || typeof borrowingId !== 'string' ||
+        borrowingId !== borrowingId.toLowerCase() || !isInventoryId(borrowingId)) return null;
+    const removedAt = parseHistoryTime(timestamp);
+    if (!removedAt || (filters.from && removedAt < filters.from) || (filters.to && removedAt >= filters.to)) return null;
+    const boundary = { removedAt, borrowingId };
+    return cursor === encodeHistoryCursor(boundary, filters) ? boundary : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listBorrowingHistory({ filters, limit, after }) {
+  const { prisma } = await import('../config/database.js');
+  const { copyId, from, to } = filters;
+  const conditions = [];
+  if (copyId) conditions.push(Prisma.sql`loan.copy_id = ${copyId}::uuid`);
+  if (from) conditions.push(Prisma.sql`loan.removed_at >= ${from}::timestamptz`);
+  if (to) conditions.push(Prisma.sql`loan.removed_at < ${to}::timestamptz`);
+  if (after) conditions.push(Prisma.sql`(loan.removed_at < ${after.removedAt}::timestamptz
+    OR (loan.removed_at = ${after.removedAt}::timestamptz AND loan.borrowing_id > ${after.borrowingId}::uuid))`);
+  const where = conditions.length ? Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}` : Prisma.empty;
+  const rows = await prisma.$queryRaw`
+    SELECT ${borrowingProjection} ${borrowingWithBook}
+    ${where}
+    ORDER BY loan.removed_at DESC, loan.borrowing_id ASC
+    LIMIT ${limit + 1}
+  `;
+  const page = rows.slice(0, limit);
+  return {
+    items: page.map(serializeBorrowing),
+    nextCursor: rows.length > limit ? encodeHistoryCursor(page.at(-1), filters) : null,
+  };
 }
 
 function encodePendingCursor({ removedAt, rank, id }) {

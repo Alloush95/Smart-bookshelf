@@ -1,16 +1,42 @@
 import { sendError } from '../middleware/error-handler.js';
-import { decodePendingCursor, findBorrowing, listPendingBorrowings } from '../services/borrowing.service.js';
+import {
+  decodeHistoryCursor, decodePendingCursor, findBorrowing, listBorrowingHistory, listPendingBorrowings, parseHistoryTime,
+} from '../services/borrowing.service.js';
 import { isInventoryId } from '../services/inventory.service.js';
 import { queryIssue } from './query-validation.js';
 
 const parameters = new Set(['limit', 'cursor']);
 const detailParameters = new Set();
+const historyParameters = new Set([...parameters, 'copyId', 'from', 'to']);
 
-export async function getBorrowing(request, response, next) {
+function invalidHistoryQuery(response, [field, issue]) {
+  return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid borrowing history query.', [{ field, issue }]);
+}
+
+export async function getBorrowingHistory(request, response) {
+  response.set('Cache-Control', 'no-store');
+  const query = request.query;
+  const issue = queryIssue(query, historyParameters);
+  if (issue) return invalidHistoryQuery(response, issue);
+  if (query.copyId !== undefined && !isInventoryId(query.copyId)) {
+    return invalidHistoryQuery(response, ['copyId', 'must be a UUID']);
+  }
+  const filters = { copyId: query.copyId?.toLowerCase() };
+  for (const field of ['from', 'to']) {
+    if (query[field] === undefined) continue;
+    filters[field] = parseHistoryTime(query[field]);
+    if (!filters[field]) return invalidHistoryQuery(response, [field, 'must be a valid UTC timestamp']);
+  }
+  if (filters.from && filters.to && filters.from >= filters.to) {
+    return invalidHistoryQuery(response, ['to', 'must be later than from']);
+  }
+  const after = query.cursor === undefined ? undefined : decodeHistoryCursor(query.cursor, filters);
+  if (after === null) return invalidHistoryQuery(response, ['cursor', 'must be a valid history cursor for these filters']);
+  return response.status(200).json(await listBorrowingHistory({ filters, limit: Number(query.limit ?? 20), after }));
+}
+
+export async function getBorrowing(request, response) {
   const { borrowingId } = request.params;
-  // Keep the static history path available for its future handler.
-  if (borrowingId.toLowerCase() === 'history') return next('route');
-
   response.set('Cache-Control', 'no-store');
   const issue = !isInventoryId(borrowingId)
     ? ['borrowingId', 'must be a UUID']

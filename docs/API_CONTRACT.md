@@ -215,6 +215,12 @@ Only `awaiting_candidate_selection` events with valid persisted evidence expose 
 
 The provisional detail response includes the original removal event ID as `weightEventId`, current catalog metadata, and the stored lifecycle values. It includes `awaiting_borrower_name`, `borrowed`, `returned`, `returned_unconfirmed`, and `cancelled`. Missing names and timestamps remain null. The response omits internal cancellation and archive fields, historical location, and the return event ID. The development contract exposes the stored, self-reported borrower name. Obtain team privacy approval before deploying public borrower-name visibility.
 
+`GET /borrowings/history` is implemented as a public, read-only list of borrowing records in all five lifecycle statuses, including archived copies. Unresolved events without loans do not appear. Each item uses the borrowing details projection and current catalog metadata. The development borrower-name policy and deployment privacy requirement also apply here. Responses use `Cache-Control: no-store`.
+
+The provisional filters are `copyId` (physical copy UUID), `from` (inclusive) and `to` (exclusive) on `removedAt`, plus `limit` (1–100, default 20) and `cursor`. Dates require a valid calendar timestamp written as `YYYY-MM-DDTHH:mm:ss[.SSS]Z`, with one to three fractional digits if supplied and uppercase `Z`. When both bounds are present, `from` must precede `to`. Unsupported or repeated query parameters, invalid ranges, and invalid or mismatched cursors return `400 VALIDATION_ERROR`.
+
+History sorts by `removedAt` descending, then `borrowingId` ascending. Continue with the opaque `nextCursor` and the same normalized filters. You may change the page size. Each page reads a single database snapshot, and records can change between requests. Restart at page one after relevant changes. An empty result, including one for an unknown valid copy UUID, returns `200 OK` with `{"items":[],"nextCursor":null}`.
+
 ## 6. Hardware weight readings and device commands
 
 Hardware messages go through the shared backend. **HTTP and MQTT over TLS are proposed alternatives for hardware communication; the choice is unresolved and requires team approval.** Broker, topic names, payload authentication, retry strategy, device provisioning, and device credentials also need approval. Devices never connect directly to the database.
@@ -886,18 +892,19 @@ Example cross-section review event:
 
 ### Public borrowing history
 
-`GET /borrowings/history?limit=1`
+`GET /borrowings/history?copyId=ec47e078-bc22-4bf8-a0ee-436579a2b331&from=2026-12-10T00:00:00Z&to=2026-12-11T00:00:00Z&limit=1`
 
 ```json
 {
   "items": [
     {
       "borrowingId": "borrowing-uuid",
-      "copyId": "copy-uuid",
+      "copyId": "ec47e078-bc22-4bf8-a0ee-436579a2b331",
+      "weightEventId": "removal-event-uuid",
       "book": { "bookId": "book-uuid", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
       "borrowerName": "Alex Morgan",
-      "removedAt": "2026-12-10T12:00:02Z",
-      "confirmedAt": "2026-12-10T12:05:00Z",
+      "removedAt": "2026-12-10T12:00:02.000Z",
+      "confirmedAt": "2026-12-10T12:05:00.000Z",
       "returnedAt": null,
       "lifecycleStatus": "borrowed"
     }

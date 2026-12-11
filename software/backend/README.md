@@ -159,6 +159,14 @@ Run `node --test --test-concurrency=1 tests/integration/pending-borrowings.test.
 
 The route returns `200` with `Cache-Control: no-store`, `400 VALIDATION_ERROR` for invalid UUIDs or any query parameters, and `404 BORROWING_NOT_FOUND` for an unknown valid UUID. The development response exposes the self-reported borrower name. Obtain privacy approval before public deployment. The existing borrowing integration suite covers this route and the pending feed. [JSON example](../../docs/API_CONTRACT.md#public-borrowing-details)
 
+### Borrowing history
+
+`GET /api/v1/borrowings/history` lists persisted loans in all five lifecycle statuses, including loans for archived copies. It returns `{"items":[],"nextCursor":null}` when no loans match. Each item uses the borrowing details fields, including the original removal `weightEventId` and current book metadata. Responses use `Cache-Control: no-store`. Public visibility of self-reported borrower names and the response conventions are provisional. Obtain privacy approval before public deployment.
+
+Filter by physical copy UUID with `copyId`, or by `removedAt` with inclusive `from` and exclusive `to`. Use a valid UTC timestamp with trailing `Z`, seconds, and up to three fractional digits. If both bounds are supplied, `from` must be earlier. The page size defaults to 20 with a maximum of 100. Use the same normalized filters when passing a returned `nextCursor`. Invalid or repeated parameters return `400 VALIDATION_ERROR`. Rows sort by newest removal first, then borrowing UUID ascending. Each page is read in one PostgreSQL snapshot. Restart pagination after relevant changes.
+
+Example request and response are in the [API contract](../../docs/API_CONTRACT.md#public-borrowing-history). Run the history tests with the pending and detail tests from `software/backend` using `node --test --test-concurrency=1 tests/integration/pending-borrowings.test.js` on disposable PostgreSQL.
+
 ## Model responsibilities
 
 The schema defines 14 models:
