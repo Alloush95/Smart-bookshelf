@@ -17,7 +17,7 @@ notepad software\backend\.env
 
 Replace the example password with a locally generated value. Configure the backend `DATABASE_URL` to use the same local database name and credentials, at `127.0.0.1:5432`. If the password contains reserved URL characters, percent-encode the password component in `DATABASE_URL` using `[Uri]::EscapeDataString(...)`. Use the original password in `POSTGRES_PASSWORD`. Keep both `.env` files private; `.gitignore` excludes them. Do not paste connection strings into logs or issue reports.
 
-The role created by `POSTGRES_USER` is the Compose bootstrap superuser. The local backend uses this role for the PoC. For deployment, use separate migration credentials and a least-privilege backend runtime role with grants limited to the required tables and operations. Restrict changes to audit history.
+The role created by `POSTGRES_USER` is the Compose bootstrap superuser. The local backend uses this role for the PoC. The audit writer is append-only at the application layer. The migrations create an actor foreign key and nonblank checks, with no independent prohibition on update, deletion, or truncation. For deployment, separately approve a non-owner runtime role and restrict audit table grants to insertion plus the limited read access needed for the inserted ID. Keep broader privileges with dedicated database authority.
 
 ## Start and verify PostgreSQL
 

@@ -4,6 +4,13 @@ import {
 } from './admin-accounts.js';
 import { isResolutionLockBusy } from './resolution-locks.js';
 
+const transactionalActors = new WeakMap();
+
+export function getAuthorizedAdminId(transaction, authorization) {
+  const proof = transactionalActors.get(authorization);
+  return proof && proof.transaction === transaction ? proof.adminId : undefined;
+}
+
 export function isSessionCurrent({ isActive, revokedAt, issuedAt, expiresAt }, observedAt) {
   return isActive && revokedAt === null && issuedAt <= observedAt && expiresAt > observedAt;
 }
@@ -38,6 +45,9 @@ export async function resolveAdminSession(prisma, tokenHash) {
 // Use inside the same transaction as the protected write. The caller retains the
 // Admin row lock until commit, including when obtaining any later domain locks.
 export async function authorizeAdminTransaction(transaction, { adminId, sessionId, email }) {
+  // Prisma 7 supports nested transactions. The root client's connection method
+  // is absent on transaction clients, including clients that expose $transaction.
+  if (typeof transaction.$connect === 'function') throw new TypeError('An interactive transaction is required.');
   try {
     const admin = await lockAdmin(transaction, adminId, email);
     if (!admin.isActive) return null;
@@ -45,7 +55,11 @@ export async function authorizeAdminTransaction(transaction, { adminId, sessionI
     if (isAdminIdentityError(error)) return null;
     throw error;
   }
-  return readSession(transaction, Prisma.sql`session.session_id = ${sessionId}::uuid AND admin.admin_id = ${adminId}::uuid`);
+  const authorization = await readSession(transaction, Prisma.sql`session.session_id = ${sessionId}::uuid AND admin.admin_id = ${adminId}::uuid`);
+  if (authorization) {
+    transactionalActors.set(authorization, { transaction, adminId: authorization.admin.adminId });
+  }
+  return authorization;
 }
 
 export async function logOutAdmin(prisma, context) {

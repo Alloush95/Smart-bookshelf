@@ -605,7 +605,15 @@ A fresh request with a revoked token returns `401`. Overlapping logout requests 
 
 For future administrative writes, authenticate through middleware, then acquire the administrator row lock and revalidate the session inside the **same transaction** as the mutation and its eventual audit entry. The authorization point is the session and database-clock read after acquiring the administrator lock. Logout holds that lock until its revocation commits. Operations authorized before a competing revocation can finish before that revocation commits. Operations authorizing afterward must fail. Expiry or logout does not retroactively invalidate committed work.
 
-Keep the administrator lock before session writes. Deactivation acquires its separate advisory lock before taking the administrator lock. For future administrative mutations that also affect inventory or detection, the proposed order is **administrator/session authorization → shared weight-resolution advisory lock → section, sensor, and inventory locks in their existing order**. Existing weight or device flows must not take the administrator lock while holding those domain locks. No administrative business endpoints or audit recording are added by this foundation.
+Keep the administrator lock before session writes. Deactivation acquires its separate advisory lock before taking the administrator lock. For future administrative mutations that also affect inventory or detection, the proposed order is **administrator/session authorization → shared weight-resolution advisory lock → section, sensor, and inventory locks in their existing order**. Existing weight or device flows must avoid taking the administrator lock while holding those domain locks.
+
+#### Internal audit logging
+
+The internal audit writer is implemented. No HTTP endpoint or SSE event was introduced. For every future administrative mutation, define the exact method, path, headers, request and response JSON and field types, validation, error codes, authorization, and audit side effects before implementing the endpoint.
+
+Each authorized mutation must use its existing transaction to lock and recheck the session, acquire any domain locks, read previous persisted state, apply the change, and insert its audit row before commit. The actor comes from transactional authorization. A request cannot choose the audit actor or the snapshot policy. Audit failures fail the mutation and business failures roll back audit evidence. The response and notifications must omit internal audit rows.
+
+Use the operation-specific policy and snapshot rules in the [backend audit documentation](../software/backend/README.md#administrative-audit-logging). Login, logout, and operator commands retain their existing behavior. Security-event attribution requires a separate approved logging mechanism.
 
 #### Frontend authentication sequence
 
