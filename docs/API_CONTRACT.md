@@ -268,6 +268,10 @@ An identical, still-authorized retry returns `200 OK` with the original UUID and
 
 An accepted `review_required` receipt is durable evidence for review. A rejected request creates no reading.
 
+The controlled HTTP integration harness sends the existing authenticated payload through the reading endpoint, restarts the test HTTP backend with PostgreSQL intact, and explicitly invokes the internal queue. For a test-only verified 1,400 g baseline and available 350 g, 450 g and 600 g copies, readings 41–43 at 1,050 g, 600 g and 950 g produce two removals and one return. The 350 g copy ends available with a `returned_unconfirmed` borrowing. The 450 g copy has an open `awaiting_borrower_name` borrowing and the 600 g copy remains available. The final baseline is 950 g. The harness verifies the receipts, database records and inventory reads. See [running the HTTP integration harness](../software/backend/README.md#controlled-http-integration-harness).
+
+The harness simulates discarding an acknowledgement and replaying the original controller payload. It tests HTTP and database behavior. Arduino power-loss durability, calibrated stability and cross-sensor progress remain unverified. A progress marker is a proposal pending team confirmation. Live ingestion does not invoke queue processing.
+
 ### Phase 4 internal weight-change classification
 
 The backend has a read-only internal classifier. It is not called by ingestion and does not add an HTTP route. It compares a selected persisted stable `queued` reading against the verified baseline, independently of the section's latest observed weight. The baseline must have complete verification metadata, agree with its stable source reading in weight and time, and come from the same currently assigned sensor and section. A verified, reconciled source is eligible. A reading used as the new baseline after registration requires a completed registration with a matching after-reading and weight.

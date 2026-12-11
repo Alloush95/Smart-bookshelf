@@ -323,6 +323,20 @@ Run `node --test tests/integration/unresolved-weight-event.test.js` serially in 
 
 Run `node --test tests/integration/weight-queue.test.js` serially in the same disposable setup for ordered lifecycle, drift, replay, foreign evidence, ingestion contention, and rollback.
 
+#### Controlled HTTP integration harness
+
+After starting the disposable PostgreSQL instance and applying its migrations using the setup below, run this from `software/backend` in the same PowerShell session:
+
+```powershell
+node --test --test-reporter=tap --test-concurrency=1 tests/integration/weight-http-harness.test.js
+```
+
+The harness creates one shelf with two sections. Only one section has a sensor and physical copies. The other remains empty and uninstrumented. The harness creates the verified baseline through fixture data and runs the actual Express app as a child process on an ephemeral loopback port. It explicitly invokes the existing queue and checks PostgreSQL records and inventory HTTP responses. The fixture starts at 1,400 g and submits sequences 41–43 at 1,050 g, 600 g and 950 g. The expected result is three resolved events, an open borrowing for the 450 g copy, a returned-unconfirmed borrowing for the 350 g copy, the 600 g copy still available and a verified 950 g baseline.
+
+Send an authorized sensor request to `POST /api/v1/devices/{deviceId}/readings` with `Authorization: Bearer <controller-token>` and JSON fields `readingId`, `deviceId`, `sectionId`, `sensorId`, `weightGrams`, `stable`, `sequence` and `measuredAt`. Keep the original payload until a `201` or replay `200` arrives. After a timeout, resend the same message ID, sequence, UTC timestamp and measurement. Recover missing sequences in order. A successful `queued` receipt acknowledges database persistence. The harness discards an acknowledgement body, replays the original serialized payload after a backend restart, and checks that an injected processing failure still leaves the accepted reading recoverable. TAP diagnostics show request and receipt examples without the bearer token.
+
+For the physical bench test, isolate one section, calibrate the load cell, provision the logical sensor, and verify stable readings against known masses before attempting the same lifecycle. Test lost acknowledgements, network interruption, and power loss with the real Arduino journal and sequence counter. Confirm stability and sampling, clock and delivery limits, and stream recovery rules with the hardware team. The harness leaves live triggering disabled. A multi-sensor progress protocol remains provisional and requires team approval.
+
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
 ```powershell
