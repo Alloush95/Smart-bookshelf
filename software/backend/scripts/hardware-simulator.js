@@ -8,6 +8,10 @@ const books = { A: 350_000, B: 450_000, C: 600_000 }; // Milligrams.
 const sensorId = 'simulated-scale-a';
 const help = 'help | status | remove A [B C] | return A [B C] | weight 950 | retry | process | quit';
 const frontendOrigins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
+const uuidPath = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
+const frontendJsonPosts = new RegExp(
+  `^/api/v1/(?:borrowings/${uuidPath}/confirm|weight-events/${uuidPath}/select-copies)/?$`, 'i',
+);
 const print = (label, data) => console.log(label, JSON.stringify(data));
 
 async function provision(prisma, fixture) {
@@ -224,10 +228,25 @@ async function main() {
     if (stopping) return;
     server = createServer((request, response) => {
       // Local development UI access. The ordinary server and auth middleware are untouched.
-      response.setHeader('Vary', 'Origin');
-      if (frontendOrigins.has(request.headers.origin)) {
-        response.setHeader('Access-Control-Allow-Origin', request.headers.origin);
+      const { origin, 'access-control-request-method': method, 'access-control-request-headers': headers } = request.headers;
+      const allowedOrigin = frontendOrigins.has(origin);
+      if (request.method === 'OPTIONS' && origin !== undefined) {
+        response.setHeader('Vary', 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers');
+        const requestedHeaders = headers?.split(',').map((header) => header.trim().toLowerCase()) ?? [];
+        if (!allowedOrigin || method !== 'POST' || !frontendJsonPosts.test(request.url.split('?')[0]) ||
+            requestedHeaders.some((header) => header !== 'content-type')) {
+          response.writeHead(403).end();
+          return;
+        }
+        response.writeHead(204, {
+          'Access-Control-Allow-Origin': origin,
+          'Access-Control-Allow-Methods': 'POST',
+          'Access-Control-Allow-Headers': 'Content-Type',
+        }).end();
+        return;
       }
+      response.setHeader('Vary', 'Origin');
+      if (allowedOrigin) response.setHeader('Access-Control-Allow-Origin', origin);
       app(request, response);
     }).listen(port, '127.0.0.1');
     await once(server, 'listening');

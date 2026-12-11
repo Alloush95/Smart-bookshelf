@@ -409,11 +409,50 @@ In the simulator terminal, enter `status`, `remove A`, `remove B`, `return A`, a
 
 `retry` resends exactly the pending payload after an uncertain delivery. Until a valid receipt arrives, the simulator holds the sequence and the proposed physical change. A validation rejection leaves the prior state unchanged. `process` attempts queued processing again without another reading. Unresolved events still block subsequent processing. The simulated controller holds its pending request in memory for the session. The hardware team still needs to validate persistent counters and journal recovery on Arduino.
 
-For frontend development, use the base URL printed at startup, ordinarily `http://127.0.0.1:3000/api/v1`. The current React shell has no API client or base URL setting. A client can use the existing books, copies, bookcases, sections, and copy-location reads at that base. The simulator allows those browser requests from the local Vite origins `http://localhost:5173` and `http://127.0.0.1:5173`. Locate requires a provisioned LED, which this weight fixture does not include. Borrower confirmation, pending-borrowing and history APIs remain Phase 5 work. To inspect the running API from a second PowerShell window:
+For frontend development, use the base URL printed at startup, ordinarily `http://127.0.0.1:3000/api/v1`. The current React shell has no API client or base URL setting. Browser requests from `http://localhost:5173` and `http://127.0.0.1:5173` can read inventory and borrowing resources. The simulator handles browser `OPTIONS` preflights for the confirmation and selection JSON `POST` routes with `Content-Type`. Other origins, preflight methods, and headers are denied. Preflight handling leaves the database untouched. The ordinary backend and device authentication are unchanged.
+
+Use two terminals for a complete confirmed borrowing. In the simulator terminal, start from the default fixture and enter:
+
+```text
+status
+remove A
+```
+
+In the second PowerShell terminal, use the reported API base and the pending loan ID:
 
 ```powershell
-Invoke-RestMethod 'http://127.0.0.1:3000/api/v1/books'
+$api = 'http://127.0.0.1:3000/api/v1'
+$pending = Invoke-RestMethod "$api/borrowings/pending"
+$loan = $pending.items | Where-Object type -eq 'borrowing' | Select-Object -First 1
+$nameBody = @{ borrowerName = 'Alex Fixture' } | ConvertTo-Json
+Invoke-RestMethod "$api/borrowings/$($loan.borrowingId)/confirm" -Method Post -ContentType 'application/json' -Body $nameBody
+Invoke-RestMethod "$api/borrowings/$($loan.borrowingId)"
+Invoke-RestMethod "$api/copies/$($loan.copyId)"
 ```
+
+The detail and copy now show `borrowed`. In the simulator terminal enter `return A` and `status`. The copy is available and the verified baseline returns to 1,400 g. In the PowerShell terminal:
+
+```powershell
+Invoke-RestMethod "$api/borrowings/history?copyId=$($loan.copyId)"
+Invoke-RestMethod "$api/borrowings/pending"
+Invoke-RestMethod "$api/copies/$($loan.copyId)"
+```
+
+To exercise an ambiguous removal, start a separate disposable simulator session with `$env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS = '100'` and enter `remove B`. The controlled tolerance makes A and B offered alternatives. Fetch `/borrowings/pending`, display the stored choices, and submit one full set of IDs matching the simulated movement:
+
+```powershell
+$event = (Invoke-RestMethod "$api/borrowings/pending").items | Where-Object type -eq 'weight_event' | Select-Object -First 1
+$event.candidateCombinations | ConvertTo-Json -Depth 4
+# From the displayed choices, copy the UUID for Book B.
+$chosenCopyId = Read-Host 'Book B copy UUID'
+$selectionBody = @{ copyIds = @($chosenCopyId) } | ConvertTo-Json
+Invoke-RestMethod "$api/weight-events/$($event.weightEventId)/select-copies" -Method Post -ContentType 'application/json' -Body $selectionBody
+Invoke-RestMethod "$api/borrowings/pending"
+```
+
+Confirm the new loan before entering `return B` for a confirmed return. To exercise a return received before selection, enter `return B` while the event is unresolved, select B, then enter `process` in the simulator. The queued return can close the loan as `returned_unconfirmed`. Clear the controlled tolerance override after exiting with `Remove-Item Env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS`.
+
+Refresh pending, detail or history, and affected inventory after a mutation or reconnect. Retry a lost response with the same name or selected set. For busy locks, retry after a delay. For deferred confirmation, process or review the blocking evidence, then refresh. For a conflict, refetch the current state before offering another action. These reads recover durable state without relying on notifications. The real-time transport has yet to be selected. The simulator has no LED fixture, and real-hardware automatic processing remains disabled. Use fictional names during development. Public borrower-name exposure requires privacy approval before deployment.
 
 Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
 

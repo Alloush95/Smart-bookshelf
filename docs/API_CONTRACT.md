@@ -526,6 +526,8 @@ Registration state values such as `awaiting_baseline`, `awaiting_book`, `awaitin
 
 The frontend subscribes on app load. No prior search is needed to show a removal, and the frontend also fetches `GET /borrowings/pending` on load/reconnect so events missed while disconnected are recovered.
 
+For the implemented REST workflow, refresh pending borrowings, details or history, and inventory after a mutation or reconnect. The loopback simulator permits the local Vite origins `http://localhost:5173` and `http://127.0.0.1:5173`. Its transport wrapper answers browser `OPTIONS` preflights for selection and confirmation with `204`, allowing `POST` and the `Content-Type` request header. Other origins, preflight methods, and request headers are denied. Preflight does not reach application handlers or touch the database. See the [simulator HTTP walkthrough](../software/backend/README.md#interactive-hardware-simulator).
+
 | Event | When | Minimum data |
 |---|---|---|
 | `removal.detected` | A stable weight decrease indicates a removal | `weightEventId`, `sectionId`, `removedAt`, `resolutionStatus`, `candidateCombinations` of `copyId` values |
