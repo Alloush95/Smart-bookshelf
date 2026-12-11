@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 Step 2.5. The backend implements 24 versioned routes plus the unversioned health check. The implemented inventory, Locate, device HTTP, borrowing, event-stream, and administrator authentication routes are listed below. Administrator business operations remain proposed. Each future route will receive an exact contract in its implementation step.
+**Status:** Phase 6 Step 4. The backend implements 26 versioned routes plus the unversioned health check. The implemented routes include administrator authentication and book metadata management. Other administrative business operations remain proposed.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -31,6 +31,8 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `GET /api/health` | Public | Ignored | — | 200 health object below. Process liveness only. |
 | `GET /api/v1/books` | Public | `q, limit, cursor` | — | 200 catalog page. 400 `VALIDATION_ERROR`. |
 | `GET /api/v1/books/{bookId}` | Public | Ignored | — | 200 book metadata. 400 `VALIDATION_ERROR`, 404 `BOOK_NOT_FOUND`. |
+| `POST /api/v1/books` | Admin | — | Required JSON | 201 metadata and an internal `book.create` audit entry. Errors in section 2. |
+| `PATCH /api/v1/books/{bookId}` | Admin | — | Required JSON | 200 full metadata. A change records `book.update`. Errors in section 2. |
 | `GET /api/v1/books/{bookId}/copies` | Public | `limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`, 404 `BOOK_NOT_FOUND`. |
 | `GET /api/v1/copies` | Public | `bookId, sectionId, status, limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`. |
 | `GET /api/v1/copies/{copyId}` | Public | Ignored | — | 200 single copy item. 400 `VALIDATION_ERROR`, 404 `COPY_NOT_FOUND`. |
@@ -100,8 +102,8 @@ The design calls for shelves numbered uniquely within their bookcase, two sectio
 |---|---|---|
 | `GET /books` | Public | Search/list metadata using `q`, `limit`, and `cursor`. |
 | `GET /books/{bookId}` | Public | Read book metadata. |
-| `POST /books` | Admin | Create book metadata without registering a physical copy. |
-| `PATCH /books/{bookId}` | Admin | Update title, author, or ISBN. |
+| `POST /books` | Admin | Implemented. Create book metadata. |
+| `PATCH /books/{bookId}` | Admin | Implemented. Update title, author, or ISBN. |
 | `GET /books/{bookId}/copies` | Public | List physical copies for a book. |
 | `GET /copies` | Public | List copies; may filter by `bookId`, `sectionId`, and approved copy `status`. |
 | `GET /copies/{copyId}` | Public | Read one physical copy. |
@@ -109,6 +111,47 @@ The design calls for shelves numbered uniquely within their bookcase, two sectio
 | `PATCH /copies/{copyId}` | Admin | Make an audited inventory correction, such as changing its assigned section. |
 
 Normal registration uses the weight-based workflow in section 7; it does not accept a manually entered `registeredWeight`. Admin inventory corrections remain protected and should be auditable. Archiving sets `status` to `archived`; it does not erase the copy or its borrowing history. An archived copy cannot be borrowed, located, or used as an active weight match.
+
+### Administrator book metadata
+
+Both operations require `Authorization: Bearer <accessToken>` and `Content-Type: application/json`. Omit query parameters. The request must be an uncompressed UTF-8 JSON object of at most 8 KiB. Only `title`, `author`, and `isbn` are accepted. Trim surrounding whitespace. Title and author must contain 1–300 and 1–200 Unicode code points respectively. ISBN can be null or a nonblank string of up to 32 Unicode code points. Malformed Unicode, control characters, bidi formatting controls, and Unicode line and paragraph separators are rejected. Internal whitespace and meaningful Unicode are preserved.
+
+`POST /api/v1/books` requires title and author. Omitted ISBN becomes null. The server generates the book UUID.
+
+```json
+{ "title": "Introduction to IoT", "author": "Example Author", "isbn": "9781234567897" }
+```
+
+`201 Created`
+
+```json
+{ "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b", "title": "Introduction to IoT", "author": "Example Author", "isbn": "9781234567897" }
+```
+
+`PATCH /api/v1/books/ab66047c-6e25-41a6-a2ed-9f4fbd76e48b` requires at least one supported field and a valid book UUID. Omitted fields keep their persisted values. Explicit null clears ISBN only.
+
+```json
+{ "title": "Introduction to the Internet of Things", "isbn": null }
+```
+
+`200 OK`
+
+```json
+{ "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b", "title": "Introduction to the Internet of Things", "author": "Example Author", "isbn": null }
+```
+
+Responses have exactly these four metadata fields and use `Cache-Control: no-store`, including errors. A successful create records `book.create` with SQL NULL previous data. A changed update records `book.update` with both metadata snapshots. The write and its audit row commit together. An unchanged PATCH returns the persisted metadata with 200 and leaves audit history untouched.
+
+| HTTP | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid path UUID, query, JSON, encoding, or field values. |
+| 401 | `ADMIN_AUTH_REQUIRED` | Invalid or absent administrator session, including revocation or expiry. Includes `WWW-Authenticate: Bearer`. |
+| 404 | `BOOK_NOT_FOUND` | PATCH target UUID is valid and absent. |
+| 413 | `PAYLOAD_TOO_LARGE` | JSON exceeds 8 KiB. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction contention. |
+| 500 | `INTERNAL_ERROR` | Unexpected failure, including audit insertion failure. |
+
+Duplicate metadata and ISBNs are allowed. ISBN is an informational value with no uniqueness, checksum, lookup, or merge policy. A new book is visible through catalog reads with zero physical copies and zero available and active copy counts. Editing metadata preserves physical copies and their linked records. Refresh the relevant inventory and borrowing views after a successful mutation. These endpoints emit no SSE events.
 
 The current book detail read returns the four metadata fields from section 1. The nested copies read provisionally follows the public copy-list example in section 9, including the `items` and `nextCursor` envelope and section information. It lists non-archived copies by ascending `copyId` and accepts `limit` (default 20, maximum 100) and a cursor issued for that book's copy list. An existing book with no active copies returns `200` with an empty `items` array and a null cursor. Both reads return `400 VALIDATION_ERROR` for malformed UUIDs and `404 BOOK_NOT_FOUND` for valid UUIDs with no matching book. The nested collection format and pagination need frontend agreement.
 
@@ -537,7 +580,7 @@ The workflow is online heartbeat → public Locate → authenticated poll → su
 
 Only the administrator signs in. Readers do not need accounts.
 
-The three rows explicitly marked implemented are available. Every other administrative operation in sections 2–5 and 7, including registration, is proposed and currently has no handler.
+The three authentication rows marked implemented and the metadata operations in section 2 are available. The remaining administrative operations, including registration, are proposed.
 
 | Method and path | Access | Purpose |
 |---|---|---|

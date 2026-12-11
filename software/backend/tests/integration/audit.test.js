@@ -21,7 +21,7 @@ after(async () => {
 });
 
 test('an oversized JSON request returns a redacted 413', async () => {
-  const response = await fetch(origin + '/api/v1/books', {
+  const response = await fetch(origin + '/api/v1/copies', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ secret: 'private value'.repeat(10_000) }),
@@ -35,7 +35,7 @@ test('an oversized JSON request returns a redacted 413', async () => {
 });
 
 test('unsupported v1 routes and methods return JSON 404 while health stays available', async () => {
-  for (const [path, method] of [['/api/v1/unknown', 'GET'], ['/api/v1/books', 'POST']]) {
+  for (const [path, method] of [['/api/v1/unknown', 'GET'], ['/api/v1/books', 'DELETE']]) {
     const response = await fetch(origin + path, { method });
     assert.equal(response.status, 404);
     const { error } = await response.json();
