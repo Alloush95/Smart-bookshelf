@@ -183,7 +183,7 @@ In the simulator, run `process` after the HTTP selection to continue eligible qu
 
 ## Model responsibilities
 
-The schema defines 14 models:
+The schema defines 15 models:
 
 | Model | Responsibility |
 |---|---|
@@ -200,6 +200,7 @@ The schema defines 14 models:
 | `RegistrationSession` | Administrative measured-weight registration snapshots and state. |
 | `DeviceCommand` | Persisted command target, payload, expiry, and lifecycle status. |
 | `Admin` | Administrative account record; authentication is not implemented. |
+| `AdminSession` | Administrator-owned opaque-token digest and issuance, expiry, and revocation timestamps. |
 | `AuditLog` | Administrative action history with polymorphic entity reference. |
 
 ## Integrity and implementation status
@@ -215,6 +216,12 @@ The partial unique indexes are:
 - `registration_sessions_one_active_per_section_idx`: one registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` per section.
 
 The initial [migration](prisma/migrations/20261210172756_init_database/migration.sql) contains those checks and indexes. The forward-only [registration correction](prisma/migrations/20261210190000_registration_reading_dependencies/migration.sql) adds a 31st check. A completion request requires a before-reading, and an after-reading requires both. The original reading/weight pair check still applies. Early failures can retain no readings, the before-reading alone, or the before-reading with a completion request.
+
+The additive [admin session migration](prisma/migrations/20261211172301_admin_session_foundation/migration.sql) creates `admin_sessions` without rewriting administrators. An administrator may have multiple sessions. The required foreign key restricts administrator deletion while sessions reference the administrator. The three new checks require a lowercase 64-character hexadecimal SHA-256 digest, expiry after issuance, and a nullable revocation timestamp at or after issuance. All timestamps use `TIMESTAMPTZ(3)`. Revocation after expiry is valid.
+
+The unique `token_hash` index serves token-digest lookup. The composite `(admin_id, revoked_at)` index covers per-admin lookup and revoking sessions where `revoked_at` is null, without a separate `admin_id` index. The `expires_at` index supports future maintenance. The table stores no raw bearer token or session status enum.
+
+The approved design uses individual email/password credentials, asynchronous Node.js scrypt, opaque bearer tokens, a 60-minute absolute lifetime enforced by the future issuer, and server-side revocation. It has no refresh tokens. Future operator-only provisioning and reset, revocation on reset or deactivation, login, logout, authentication middleware, and automatic session cleanup are outside this migration. Reader and device access are unchanged.
 
 Prisma schema validation covers the Prisma definitions. PostgreSQL enforces these SQL checks and partial-index predicates after deployment. Keep applied migrations intact. Before deploying the correction to an existing database, use this read-only check and investigate any returned IDs through the normal data review process.
 
@@ -333,7 +340,7 @@ Repeat execution reuses matching fixtures without overwriting their states. To c
 
 ### Database integration tests
 
-Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify both migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
+Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify all three migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
 
 Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
 
@@ -375,7 +382,7 @@ For the physical bench test, isolate one section, calibrate the load cell, provi
 
 #### Interactive hardware simulator
 
-Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies the two existing migrations only to its simulator database.
+Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies all three migrations only to its simulator database.
 
 ```powershell
 $env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')

@@ -18,7 +18,7 @@ const fixtures = [
   ['bookcases', 'bookcase_id', [1]],
 ];
 const otherTables = [
-  'admins', 'audit_logs', 'borrowings', 'device_commands', 'registration_sessions',
+  'admin_sessions', 'admins', 'audit_logs', 'borrowings', 'device_commands', 'registration_sessions',
   'weight_event_copies', 'weight_events', 'weight_readings',
 ];
 

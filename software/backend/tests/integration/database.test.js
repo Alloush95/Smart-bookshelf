@@ -144,7 +144,120 @@ async function insertBorrowing(client, {
   );
 }
 
-test('Prisma connects to the isolated database and all 14 model delegates query', async () => {
+const sessionIssuedAt = new Date('2026-01-02T10:00:00.123+01:00');
+const sessionExpiresAt = new Date('2026-01-02T10:15:00.123+01:00');
+const sessionDigest = (number) => number.toString(16).padStart(64, '0');
+const insertSession = `
+  INSERT INTO admin_sessions(session_id, admin_id, token_hash, issued_at, expires_at, revoked_at)
+  VALUES ($1, $2, $3, $4, $5, $6)
+`;
+
+test('Prisma creates independent sessions for administrators and preserves nullable and late revocation', async () => {
+  await inPrismaRollback(async (tx) => {
+    const first = await tx.admin.create({ data: {
+      email: 'session-first@example.invalid', passwordHash: 'synthetic-credential-fixture',
+    } });
+    const second = await tx.admin.create({ data: {
+      email: 'session-second@example.invalid', passwordHash: 'synthetic-credential-fixture',
+    } });
+    const lateRevocation = new Date('2026-01-02T09:30:00.123Z');
+    const sessions = await Promise.all([
+      { adminId: first.adminId, tokenHash: sessionDigest(1) },
+      { adminId: first.adminId, tokenHash: sessionDigest(2), revokedAt: lateRevocation },
+      { adminId: second.adminId, tokenHash: sessionDigest(3), revokedAt: sessionIssuedAt },
+    ].map((data) => tx.adminSession.create({ data: {
+      ...data, issuedAt: sessionIssuedAt, expiresAt: sessionExpiresAt,
+    } })));
+    assert.equal(new Set(sessions.map(({ sessionId }) => sessionId)).size, 3);
+    assert.ok(sessions.every(({ sessionId }) => /^[0-9a-f-]{36}$/.test(sessionId)));
+    const owner = await tx.admin.findUniqueOrThrow({
+      where: { adminId: first.adminId }, include: { sessions: { orderBy: { tokenHash: 'asc' } } },
+    });
+    assert.deepEqual(owner.sessions, sessions.slice(0, 2));
+    const byDigest = await tx.adminSession.findUniqueOrThrow({
+      where: { tokenHash: sessionDigest(3) }, include: { admin: true },
+    });
+    assert.equal(byDigest.admin.adminId, second.adminId);
+    assert.equal(sessions[0].revokedAt, null);
+    assert.deepEqual(sessions[1].revokedAt, lateRevocation);
+    assert.deepEqual(byDigest.revokedAt, sessionIssuedAt);
+    assert.equal(sessions[0].issuedAt.toISOString(), '2026-01-02T09:00:00.123Z');
+    assert.deepEqual(sessions[0].expiresAt, sessionExpiresAt);
+  });
+});
+
+test('PostgreSQL rejects duplicate or malformed session digests and protects the administrator relationship', async () => {
+  await inRawRollback(async (client) => {
+    await client.query(
+      'INSERT INTO admins(admin_id,email,password_hash) VALUES($1,$2,$3)',
+      [testId(970), 'session-constraints@example.invalid', 'synthetic-credential-fixture'],
+    );
+    const valid = [testId(971), testId(970), sessionDigest(1), sessionIssuedAt, sessionExpiresAt, null];
+    await client.query(insertSession, valid);
+    const invalid = [testId(972), testId(970), sessionDigest(2), sessionIssuedAt, sessionExpiresAt, null];
+    await expectConstraint(client, insertSession, [invalid[0], ...valid.slice(1)],
+      'admin_sessions_token_hash_key', '23505');
+    for (const digest of ['a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'g'.repeat(64), 'a'.repeat(63) + '\n']) {
+      const params = [...invalid];
+      params[2] = digest;
+      await expectConstraint(client, insertSession, params, 'admin_sessions_token_hash_format_check');
+    }
+    await expectConstraint(client, insertSession, [invalid[0], testId(973), ...invalid.slice(2)],
+      'admin_sessions_admin_id_fkey', '23503');
+    await expectConstraint(client, 'DELETE FROM admins WHERE admin_id = $1', [testId(970)],
+      'admin_sessions_admin_id_fkey', '23503');
+  });
+});
+
+test('PostgreSQL requires session expiry after issuance and rejects early revocation', async () => {
+  await inRawRollback(async (client) => {
+    await client.query(
+      'INSERT INTO admins(admin_id,email,password_hash) VALUES($1,$2,$3)',
+      [testId(974), 'session-time@example.invalid', 'synthetic-credential-fixture'],
+    );
+    const prefix = [testId(975), testId(974), sessionDigest(4), sessionIssuedAt];
+    const beforeIssuance = new Date(sessionIssuedAt.getTime() - 1);
+    for (const expiresAt of [beforeIssuance, sessionIssuedAt]) {
+      await expectConstraint(client, insertSession, [...prefix, expiresAt, null],
+        'admin_sessions_expiration_after_issuance_check');
+    }
+    await expectConstraint(client, insertSession, [...prefix, sessionExpiresAt, beforeIssuance],
+      'admin_sessions_revocation_after_issuance_check');
+  });
+});
+
+test('a committed administrator session survives disconnect and a new database connection', async () => {
+  const [adminId, sessionId] = [976, 977].map(testId);
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.admin.create({ data: {
+        adminId, email: 'session-reconnect@example.invalid', passwordHash: 'synthetic-credential-fixture',
+      } });
+      await tx.adminSession.create({ data: {
+        adminId, sessionId, tokenHash: sessionDigest(5), issuedAt: sessionIssuedAt, expiresAt: sessionExpiresAt,
+      } });
+    });
+    await disconnectDatabase();
+    const client = await connectClient(testUrlString);
+    try {
+      const { rows } = await client.query(
+        'SELECT session_id, admin_id, issued_at, expires_at, revoked_at FROM admin_sessions WHERE token_hash = $1',
+        [sessionDigest(5)],
+      );
+      assert.deepEqual(rows, [{
+        session_id: sessionId, admin_id: adminId, issued_at: sessionIssuedAt,
+        expires_at: sessionExpiresAt, revoked_at: null,
+      }]);
+    } finally { await client.end(); }
+  } finally {
+    await prisma.$transaction([
+      prisma.adminSession.deleteMany({ where: { sessionId } }),
+      prisma.admin.deleteMany({ where: { adminId } }),
+    ]);
+  }
+});
+
+test('Prisma connects to the isolated database and all 15 model delegates query', async () => {
   const [identity] = await prisma.$queryRaw`
     SELECT current_database() AS database, current_setting('server_version_num')::int AS version_num
   `;
@@ -154,7 +267,7 @@ test('Prisma connects to the isolated database and all 14 model delegates query'
   const delegates = [
     'book', 'admin', 'bookcase', 'shelf', 'section', 'bookCopy', 'device',
     'weightReading', 'weightEvent', 'weightEventCopy', 'borrowing',
-    'registrationSession', 'deviceCommand', 'auditLog',
+    'registrationSession', 'deviceCommand', 'auditLog', 'adminSession',
   ];
   for (const delegate of delegates) {
     assert.equal(await prisma[delegate].count(), 0, `${delegate}.count()`);

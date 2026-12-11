@@ -509,7 +509,9 @@ Only the administrator signs in. Readers do not need accounts.
 | `POST /admin/registrations/{registrationId}/complete` | Admin token | Signal that one book has been placed; capture the next stable weight. |
 | `GET /admin/registrations/{registrationId}` | Admin token | Read registration progress/result. |
 
-Admin tokens are sent as `Authorization: Bearer <token>`. Token format/lifetime and logout implementation are proposed and unresolved. Do not expose admin or device credentials to public clients.
+The approved admin authentication design uses individual email and password credentials, asynchronous Node.js scrypt password hashing, and high-entropy opaque tokens sent as `Authorization: Bearer <token>`. The future issuer will enforce a 60-minute absolute lifetime. The design has no refresh tokens or reader accounts. Operator-only provisioning and password reset, server-side logout, and revocation of existing sessions after a reset or deactivation are planned. Admin authentication is separate from device authentication.
+
+Phase 6 Step 2.1 implements the database foundation only. Each `AdminSession` belongs to one `Admin` and stores a unique canonical lowercase 64-character hexadecimal SHA-256 token digest, issuance and expiry timestamps, and a nullable revocation timestamp. PostgreSQL requires expiry after issuance and revocation at or after issuance, including revocation after expiry. Session validation will combine expiry, revocation, and administrator activity. The migration adds the session table and indexes without changing existing administrator rows. Login, password hashing, provisioning, password reset, middleware, and logout are not implemented.
 
 Registration is admin-only and a separate operating mode from automatic return detection:
 

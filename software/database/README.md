@@ -34,7 +34,11 @@ The port is bound to `127.0.0.1:5432`, not exposed on all network interfaces. Th
 
 ## Run independent integration tests
 
-The separate [test Compose file](docker-compose.test.yml) starts a PostgreSQL 17 cluster on a dynamic loopback port with temporary storage. It uses its own credentials and has no access to the development volume. Follow the [backend test guide](../backend/README.md#database-integration-tests) to apply both migrations, run the database and seed suites, and stop the test project.
+The additive [admin session migration](../backend/prisma/migrations/20261211172301_admin_session_foundation/migration.sql) creates `admin_sessions` without rewriting administrator records or provisioning credentials. Its required administrator foreign key restricts deletion. Only unique lowercase 64-character hexadecimal SHA-256 digests are stored. Issuance and expiry are required, expiry is later than issuance, and revocation is nullable or at or after issuance. Revocation after expiry is valid. The digest index serves token lookup, the administrator/revocation index serves per-admin lookup and revocation, and the expiry index serves future maintenance.
+
+The approved future service will use asynchronous Node.js scrypt for individual administrator passwords, opaque bearer tokens, a 60-minute absolute lifetime, and server-side session revocation. The database is the only implemented part of this design. Login, provisioning, password reset, authentication middleware, logout, and automatic session cleanup are pending.
+
+The separate [test Compose file](docker-compose.test.yml) starts a PostgreSQL 17 cluster on a dynamic loopback port with temporary storage. It uses its own credentials and has no access to the development volume. Follow the [backend test guide](../backend/README.md#database-integration-tests) to apply all three migrations, run the database and seed suites, and stop the test project.
 
 ## Stop and troubleshoot
 

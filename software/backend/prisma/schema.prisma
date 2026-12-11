@@ -124,8 +124,24 @@ model Admin {
   cancelledBorrowings  Borrowing[]           @relation("BorrowingCancelledByAdmin")
   registrationSessions RegistrationSession[]
   auditLogs            AuditLog[]
+  sessions             AdminSession[]
 
   @@map("admins")
+}
+
+model AdminSession {
+  sessionId String    @id @default(uuid()) @map("session_id") @db.Uuid
+  adminId   String    @map("admin_id") @db.Uuid
+  /// Canonical lowercase SHA-256 digest. The raw bearer token is never stored.
+  tokenHash String    @unique(map: "admin_sessions_token_hash_key") @map("token_hash")
+  issuedAt  DateTime  @map("issued_at") @db.Timestamptz(3)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(3)
+  admin     Admin     @relation(fields: [adminId], references: [adminId], onDelete: Restrict)
+
+  @@index([adminId, revokedAt], map: "admin_sessions_admin_id_revoked_at_idx")
+  @@index([expiresAt], map: "admin_sessions_expires_at_idx")
+  @@map("admin_sessions")
 }
 
 model Bookcase {
