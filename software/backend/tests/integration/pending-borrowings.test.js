@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
-import { recordUnresolvedWeightEvent, resolveUniqueRemoval } from '../../src/services/weight-resolution.service.js';
+import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn } from '../../src/services/weight-resolution.service.js';
 import {
   countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
@@ -15,6 +15,7 @@ const [bookcaseId, shelfId, sectionId, spareId, deviceId, bookId, baselineId] = 
 const baselineAt = new Date('2026-01-02T03:04:05.000Z');
 const measuredAt = new Date('2026-01-02T03:04:06.000Z');
 const book = { bookId, title: 'Pending fixture', author: 'Harness', isbn: null };
+const adminId = id(8);
 let http;
 
 async function listen() {
@@ -37,8 +38,10 @@ function reading(sequence, grams, extra = {}) {
   };
 }
 
-async function resolve(sequence, grams, service = resolveUniqueRemoval) {
-  const { readingId } = await prisma.weightReading.create({ data: reading(sequence, grams) });
+async function resolve(sequence, grams, service = resolveUniqueRemoval, at = measuredAt) {
+  const { readingId } = await prisma.weightReading.create({
+    data: reading(sequence, grams, { measuredAt: at, receivedAt: at }),
+  });
   return service({ sectionId, readingId, noiseToleranceGrams: '5', matchingToleranceGrams: '5' });
 }
 
@@ -106,6 +109,7 @@ afterEach(async () => {
     prisma.section.deleteMany({ where: { shelfId } }),
     prisma.shelf.delete({ where: { shelfId } }),
     prisma.bookcase.delete({ where: { bookcaseId } }),
+    prisma.admin.deleteMany({ where: { adminId } }),
   ]);
 });
 
@@ -258,4 +262,86 @@ test('default page is 20 and the maximum accepted limit is 100', async () => {
   assert.deepEqual(next.items.map(({ weightEventId }) => weightEventId), [id(90)]);
   assert.equal(next.nextCursor, null);
   assert.equal((await page('?limit=100')).items.length, 21);
+});
+
+async function details(path) {
+  const response = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/borrowings/${path}`);
+  return { status: response.status, cache: response.headers.get('cache-control'), body: await response.json() };
+}
+
+for (const lifecycleStatus of ['awaiting_borrower_name', 'borrowed', 'returned', 'returned_unconfirmed', 'cancelled']) {
+  test(`borrowing details preserve the ${lifecycleStatus} lifecycle without exposing private fields`, async (t) => {
+    const { copyId } = await addCopy(20, 350);
+    const removal = await resolve(41, 1050);
+    assert.equal(removal.outcome, 'resolved');
+    const { borrowingId } = await prisma.borrowing.findFirstOrThrow({ where: { copyId } });
+    const hasName = ['borrowed', 'returned', 'cancelled'].includes(lifecycleStatus);
+    const isReturned = lifecycleStatus.startsWith('returned');
+    const confirmation = new Date(measuredAt.getTime() + 500);
+    const returnAt = new Date(measuredAt.getTime() + 2000);
+    const name = 'Alex Fixture';
+    if (hasName) {
+      await prisma.$transaction([
+        prisma.borrowing.update({ where: { borrowingId }, data: {
+          borrowerName: name, confirmedAt: confirmation, lifecycleStatus: 'borrowed',
+        } }),
+        prisma.bookCopy.update({ where: { copyId }, data: { status: 'borrowed' } }),
+      ]);
+    }
+    if (isReturned) {
+      assert.equal((await resolve(42, 1400, resolveUniqueReturn, returnAt)).outcome, 'resolved');
+    }
+    if (lifecycleStatus === 'cancelled') {
+      await prisma.admin.create({ data: { adminId, email: 'private-details@example.test', passwordHash: 'secret-fixture' } });
+      await prisma.$transaction([
+        prisma.borrowing.update({ where: { borrowingId }, data: {
+          lifecycleStatus, cancelledAt: returnAt, cancelledByAdminId: adminId, cancellationReason: 'Internal reason',
+        } }),
+        prisma.bookCopy.update({ where: { copyId }, data: { status: 'available' } }),
+      ]);
+    }
+    if (lifecycleStatus === 'returned') {
+      await prisma.admin.create({ data: { adminId, email: 'private-archive@example.test', passwordHash: 'secret-fixture' } });
+      await prisma.bookCopy.update({ where: { copyId }, data: {
+        status: 'archived', archivedAt: returnAt, archivedByAdminId: adminId, archiveReason: 'Internal archive reason',
+      } });
+    }
+
+    const before = await snapshotApplicationRows(guard);
+    const response = await details(borrowingId.toUpperCase());
+    assert.deepEqual(response, { status: 200, cache: 'no-store', body: {
+      borrowingId, copyId, weightEventId: removal.weightEventId, book,
+      borrowerName: hasName ? name : null, removedAt: measuredAt.toISOString(),
+      confirmedAt: hasName ? confirmation.toISOString() : null,
+      returnedAt: isReturned ? returnAt.toISOString() : null, lifecycleStatus,
+    } });
+    const pending = await page();
+    assert.deepEqual(pending.items.map((item) => item.borrowingId),
+      lifecycleStatus === 'awaiting_borrower_name' ? [borrowingId] : []);
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+    if (lifecycleStatus === 'returned' || lifecycleStatus === 'awaiting_borrower_name') {
+      t.diagnostic(JSON.stringify({ detailEvidence: response }));
+    }
+  });
+}
+
+test('borrowing detail validates UUIDs and query parameters while leaving static paths available', async () => {
+  const before = await snapshotApplicationRows(guard);
+  const invalid = await details('bad-id');
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.error.code, 'VALIDATION_ERROR');
+  assert.deepEqual(invalid.body.error.details, [{ field: 'borrowingId', issue: 'must be a UUID' }]);
+  const missing = await details(id(99));
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error.code, 'BORROWING_NOT_FOUND');
+  for (const suffix of ['?limit=1', '?cursor=a&cursor=b']) {
+    const response = await details(id(99) + suffix);
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error.code, 'VALIDATION_ERROR');
+  }
+  const history = await details('history');
+  assert.equal(history.status, 404);
+  assert.equal(history.body.error.code, 'ROUTE_NOT_FOUND');
+  assert.deepEqual(await page(), { items: [], nextCursor: null });
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
 });

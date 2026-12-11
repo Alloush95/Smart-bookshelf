@@ -211,6 +211,10 @@ The only query parameters are `limit` (integer from 1 to 100, default 20) and `c
 
 Only `awaiting_candidate_selection` events with valid persisted evidence expose candidate combinations. Review-only or inconsistent evidence has `candidateCombinations: []`. The client should offer a selection action only when the status and the nonempty list both permit it. Candidate snapshots describe the options persisted at detection. Future selection must revalidate eligibility. This read leaves inventory, readings, events, borrowings, and the processing queue untouched.
 
+`GET /borrowings/{borrowingId}` is implemented as a public, read-only lookup. Supply a borrowing UUID with no query parameters. It returns `200 OK` and `Cache-Control: no-store` for any existing lifecycle, including archived copies. A malformed UUID or unsupported query returns `400 VALIDATION_ERROR`. A valid UUID with no borrowing returns `404 BORROWING_NOT_FOUND`.
+
+The provisional detail response includes the original removal event ID as `weightEventId`, current catalog metadata, and the stored lifecycle values. It includes `awaiting_borrower_name`, `borrowed`, `returned`, `returned_unconfirmed`, and `cancelled`. Missing names and timestamps remain null. The response omits internal cancellation and archive fields, historical location, and the return event ID. The development contract exposes the stored, self-reported borrower name. Obtain team privacy approval before deploying public borrower-name visibility.
+
 ## 6. Hardware weight readings and device commands
 
 Hardware messages go through the shared backend. **HTTP and MQTT over TLS are proposed alternatives for hardware communication; the choice is unresolved and requires team approval.** Broker, topic names, payload authentication, retry strategy, device provisioning, and device credentials also need approval. Devices never connect directly to the database.
@@ -854,6 +858,29 @@ Example cross-section review event:
   "originalSectionId": "section-a-uuid",
   "detectedSectionId": "section-b-uuid",
   "resolutionStatus": "awaiting_admin_resolution"
+}
+```
+
+### Public borrowing details
+
+`GET /borrowings/264f2817-cc39-4ee5-803f-28dff35d4c95`
+
+```json
+{
+  "borrowingId": "264f2817-cc39-4ee5-803f-28dff35d4c95",
+  "copyId": "ec47e078-bc22-4bf8-a0ee-436579a2b331",
+  "weightEventId": "9e26064e-27b2-43fa-9801-eec7836a1a46",
+  "book": {
+    "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
+    "title": "The Left Hand of Darkness",
+    "author": "Ursula K. Le Guin",
+    "isbn": "9780441478125"
+  },
+  "borrowerName": null,
+  "removedAt": "2026-12-10T12:00:02.000Z",
+  "confirmedAt": null,
+  "returnedAt": "2026-12-10T12:10:00.000Z",
+  "lifecycleStatus": "returned_unconfirmed"
 }
 ```
 

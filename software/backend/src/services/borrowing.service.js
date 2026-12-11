@@ -3,6 +3,32 @@ import { isInventoryId } from './inventory.service.js';
 import { consistentEventReading, validUnresolvedCandidates } from './weight-resolution.service.js';
 
 const cursorScope = 'pending-borrowings-v1';
+const publicBook = Prisma.sql`jsonb_build_object(
+  'bookId', book.book_id, 'title', book.title, 'author', book.author, 'isbn', book.isbn
+) AS book`;
+
+function serializeBorrowing(row) {
+  return {
+    borrowingId: row.borrowingId, copyId: row.copyId, weightEventId: row.weightEventId, book: row.book,
+    borrowerName: row.borrowerName, removedAt: row.removedAt, confirmedAt: row.confirmedAt,
+    returnedAt: row.returnedAt, lifecycleStatus: row.lifecycleStatus,
+  };
+}
+
+export async function findBorrowing(borrowingId) {
+  const { prisma } = await import('../config/database.js');
+  const [row] = await prisma.$queryRaw`
+    SELECT loan.borrowing_id AS "borrowingId", loan.copy_id AS "copyId",
+      loan.removal_event_id AS "weightEventId", ${publicBook}, loan.borrower_name AS "borrowerName",
+      loan.removed_at AS "removedAt", loan.confirmed_at AS "confirmedAt",
+      loan.returned_at AS "returnedAt", loan.lifecycle_status::text AS "lifecycleStatus"
+    FROM borrowings AS loan
+    JOIN book_copies AS copy ON copy.copy_id = loan.copy_id
+    JOIN books AS book ON book.book_id = copy.book_id
+    WHERE loan.borrowing_id = ${borrowingId}::uuid
+  `;
+  return row ? serializeBorrowing(row) : null;
+}
 
 function encodePendingCursor({ removedAt, rank, id }) {
   return Buffer.from(JSON.stringify([cursorScope, removedAt.toISOString(), rank, id])).toString('base64url');
@@ -77,7 +103,7 @@ export async function listPendingBorrowings({ limit, after }) {
       loan.removal_event_id AS "weightEventId", loan.copy_id AS "copyId",
       loan.confirmed_at AS "confirmedAt", loan.returned_at AS "returnedAt",
       loan.lifecycle_status::text AS "lifecycleStatus",
-      jsonb_build_object('bookId', book.book_id, 'title', book.title, 'author', book.author, 'isbn', book.isbn) AS book,
+      ${publicBook},
       event.section_id AS "sectionId", event.direction::text AS direction,
       event.resolution_status::text AS "resolutionStatus", event.detected_at AS "detectedAt",
       event.current_weight_g AS "currentWeightGrams", event.previous_weight_g AS "previousWeightGrams",

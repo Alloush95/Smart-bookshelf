@@ -153,6 +153,12 @@ The provisional response is `{"items":[],"nextCursor":null}` when empty. Request
 
 Run `node --test --test-concurrency=1 tests/integration/pending-borrowings.test.js` from `software/backend` with the disposable PostgreSQL test configuration.
 
+### Borrowing details
+
+`GET /api/v1/borrowings/{borrowingId}` reads one persisted borrowing by UUID, including `awaiting_borrower_name`, `borrowed`, `returned`, `returned_unconfirmed`, and `cancelled` records. A borrowing remains available after its copy is archived. The provisional response includes `borrowingId`, `copyId`, the removal `weightEventId`, `book` with `bookId`, `title`, `author` and `isbn`, `borrowerName`, `removedAt`, `confirmedAt`, `returnedAt`, and `lifecycleStatus`. Names and timestamps stay null where the record has no value.
+
+The route returns `200` with `Cache-Control: no-store`, `400 VALIDATION_ERROR` for invalid UUIDs or any query parameters, and `404 BORROWING_NOT_FOUND` for an unknown valid UUID. The development response exposes the self-reported borrower name. Obtain privacy approval before public deployment. The existing borrowing integration suite covers this route and the pending feed. [JSON example](../../docs/API_CONTRACT.md#public-borrowing-details)
+
 ## Model responsibilities
 
 The schema defines 14 models:
