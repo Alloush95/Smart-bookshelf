@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
+import { processWeightQueue } from '../../src/services/weight-queue.service.js';
 import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn } from '../../src/services/weight-resolution.service.js';
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
@@ -105,7 +106,7 @@ afterEach(async () => {
     } }),
     prisma.weightReading.deleteMany({ where: { deviceId } }),
     prisma.bookCopy.deleteMany({ where: { sectionId } }),
-    prisma.book.delete({ where: { bookId } }),
+    prisma.book.deleteMany({ where: { bookId: { in: [bookId, id(10), id(11), id(12)] } } }),
     prisma.device.delete({ where: { deviceId } }),
     prisma.section.deleteMany({ where: { shelfId } }),
     prisma.shelf.delete({ where: { shelfId } }),
@@ -715,4 +716,299 @@ test('a late database error rolls back both confirmation writes and permits retr
     } finally { await client.end(); }
   }
   assert.equal((await confirmation(loan.borrowingId, { borrowerName: 'Alex' })).status, 200);
+});
+
+async function createAmbiguity({ equal = false } = {}) {
+  const weights = equal ? [350, 350] : [350, 150, 200];
+  for (const [index, registeredWeight] of weights.entries()) {
+    const candidateBook = await prisma.book.create({
+      data: { bookId: id(10 + index), title: `Book ${'ABC'[index]}`, author: 'Selection fixture' },
+    });
+    await prisma.bookCopy.create({ data: {
+      copyId: id(20 + index), bookId: candidateBook.bookId, sectionId, registeredWeight,
+    } });
+  }
+  await prisma.$transaction([
+    prisma.weightReading.update({ where: { readingId: baselineId }, data: { weightGrams: 700 } }),
+    prisma.section.update({ where: { sectionId }, data: { baselineWeightGrams: 700, currentWeightGrams: 350 } }),
+  ]);
+  const result = await resolve(41, 350, recordUnresolvedWeightEvent);
+  assert.equal(result.resolutionStatus, 'awaiting_candidate_selection');
+  return prisma.weightEvent.findUniqueOrThrow({ where: { weightEventId: result.weightEventId } });
+}
+
+async function select(weightEventId, copyIds, { search = '', type = 'application/json', payload = { copyIds } } = {}) {
+  const response = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/weight-events/${weightEventId}/select-copies${search}`, {
+    method: 'POST', headers: { 'Content-Type': type }, body: JSON.stringify(payload),
+  });
+  return { status: response.status, cache: response.headers.get('cache-control'), body: await response.json() };
+}
+
+function assertSelectionError(response, status, code) {
+  assert.equal(response.status, status);
+  assert.equal(response.cache, 'no-store');
+  assert.equal(response.body.error.code, code);
+}
+
+test('selects the offered 150 g and 200 g set atomically and resumes the later 150 g return', async (t) => {
+  const ambiguous = await createAmbiguity();
+  const laterAt = new Date(measuredAt.getTime() + 1000);
+  const later = await prisma.weightReading.create({ data: reading(42, 500, { measuredAt: laterAt, receivedAt: laterAt }) });
+  await prisma.section.update({ where: { sectionId }, data: { currentWeightGrams: 500, weightMeasuredAt: laterAt } });
+  const candidates = ambiguous.candidateCombinations;
+  assert.deepEqual(candidates.map((combination) => combination.map(({ copyId }) => copyId)), [[id(20)], [id(21), id(22)]]);
+  assert.equal((await page()).items[0].resolutionStatus, 'awaiting_candidate_selection');
+  const before = await snapshotApplicationRows(guard);
+  const request = [id(22), id(21)];
+  const selected = await select(ambiguous.weightEventId.toUpperCase(), request);
+  assert.equal(selected.status, 201);
+  assert.equal(selected.cache, 'no-store');
+  const after = await snapshotApplicationRows(guard);
+  assert.deepEqual(after.weight_readings, before.weight_readings);
+  assert.equal(after.weight_events.length, 1);
+  const associations = await prisma.weightEventCopy.findMany({ where: { weightEventId: ambiguous.weightEventId }, orderBy: { copyId: 'asc' } });
+  assert.deepEqual(associations.map(({ copyId }) => copyId), [id(21), id(22)]);
+  const refreshed = await prisma.weightEvent.findUniqueOrThrow({ where: { weightEventId: ambiguous.weightEventId } });
+  assert.deepEqual(refreshed, { ...ambiguous, resolutionStatus: 'resolved', resolvedAt: refreshed.resolvedAt });
+  assert.ok(refreshed.resolvedAt >= refreshed.detectedAt);
+  const section = await prisma.section.findUniqueOrThrow({ where: { sectionId } });
+  assert.equal(section.baselineReadingId, ambiguous.readingId);
+  assert.equal(section.baselineWeightGrams.toString(), '350');
+  assert.equal(section.currentWeightGrams.toString(), '500');
+  assert.equal(section.weightMeasuredAt.toISOString(), laterAt.toISOString());
+  const loans = await prisma.borrowing.findMany({ orderBy: { copyId: 'asc' } });
+  assert.equal(loans.length, 2);
+  assert.deepEqual(selected.body, {
+    weightEventId: ambiguous.weightEventId, resolutionStatus: 'resolved', copyIds: [id(21), id(22)],
+    borrowings: loans.map(({ borrowingId, copyId }) => ({
+      borrowingId, weightEventId: ambiguous.weightEventId, copyId, removedAt: measuredAt.toISOString(),
+      confirmedAt: null, returnedAt: null, lifecycleStatus: 'awaiting_borrower_name',
+    })),
+  });
+  for (const loan of loans) {
+    assert.equal(loan.borrowerName, null);
+    assert.equal(loan.returnEventId, null);
+    const result = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/copies/${loan.copyId}`);
+    assert.equal((await result.json()).status, 'awaiting_borrower_name');
+  }
+  assert.equal((await page()).items.length, 2);
+  assert.equal((await history()).items.length, 2);
+  const replay = await select(ambiguous.weightEventId, [id(21), id(22)]);
+  assert.deepEqual(replay, { ...selected, status: 200 });
+  assertSelectionError(await select(ambiguous.weightEventId, [id(20)]), 409, 'SELECTION_CONFLICT');
+  assertConfirmationError(await confirmation(loans[0].borrowingId, { borrowerName: 'Alex' }), 409, 'CONFIRMATION_DEFERRED');
+  assert.deepEqual(await snapshotApplicationRows(guard), after);
+  assert.equal((await prisma.weightReading.findUniqueOrThrow({ where: { readingId: later.readingId } })).processingStatus, 'queued');
+  const resumed = await processWeightQueue({ sectionIds: [sectionId] });
+  assert.deepEqual(resumed.processed.map(({ readingId, direction, copyIds }) => [readingId, direction, copyIds]),
+    [[later.readingId, 'return', [id(21)]]]);
+  assert.equal((await details(loans[0].borrowingId)).body.lifecycleStatus, 'returned_unconfirmed');
+  assert.equal((await details(loans[1].borrowingId)).body.lifecycleStatus, 'awaiting_borrower_name');
+  t.diagnostic(JSON.stringify({ selectionEvidence: {
+    request: { copyIds: request }, selected, baselineBefore: '700', baselineAfter: '350', latestObserved: '500', resumed,
+  } }));
+});
+
+test('single-copy selection preserves original borrowing identity through confirmation, return and reborrowing', async () => {
+  const ambiguous = await createAmbiguity({ equal: true });
+  const chosen = await select(ambiguous.weightEventId, [id(20)]);
+  assert.equal(chosen.status, 201);
+  const { borrowingId } = chosen.body.borrowings[0];
+  assert.equal((await confirmation(borrowingId, { borrowerName: 'Alex' })).status, 200);
+  assert.equal((await resolve(42, 700, resolveUniqueReturn, new Date())).outcome, 'resolved');
+  // The next equal-weight removal is a distinct event and loan for the same copy.
+  const next = await resolve(43, 350, recordUnresolvedWeightEvent, new Date());
+  const reborrow = await select(next.weightEventId, [id(20)]);
+  assert.equal(reborrow.status, 201);
+  const before = await snapshotApplicationRows(guard);
+  const replay = await select(ambiguous.weightEventId, [id(20)]);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.body.borrowings[0].borrowingId, borrowingId);
+  assert.equal(replay.body.borrowings[0].lifecycleStatus, 'returned');
+  assert.ok(replay.body.borrowings[0].confirmedAt);
+  assert.ok(replay.body.borrowings[0].returnedAt);
+  assert.equal((await resolveUniqueRemoval({ sectionId, readingId: ambiguous.readingId })).outcome, 'already_resolved');
+  assert.notEqual(reborrow.body.borrowings[0].borrowingId, borrowingId);
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('selection validates UUIDs, bounded distinct arrays and exact offered sets', async () => {
+  const ambiguous = await createAmbiguity();
+  const eventId = ambiguous.weightEventId;
+  const before = await snapshotApplicationRows(guard);
+  for (const copyIds of [undefined, 'not-an-array', [], [null], ['bad-id'], [id(20), id(20)],
+    ['81000000-0000-4000-8000-0000000000ab', '81000000-0000-4000-8000-0000000000AB'],
+    Array.from({ length: 25 }, (_, index) => id(20 + index))]) {
+    assertSelectionError(await select(eventId, copyIds), 400, 'VALIDATION_ERROR');
+  }
+  for (const options of [{ search: '?x=1&x=2' }, { type: 'text/plain' },
+    { payload: { copyIds: [id(20)], borrowerName: 'Alex' } }, { payload: [] }]) {
+    assertSelectionError(await select(eventId, [id(20)], options), 400, 'VALIDATION_ERROR');
+  }
+  assertSelectionError(await select('bad-id', [id(20)]), 400, 'VALIDATION_ERROR');
+  assertSelectionError(await select(id(99), [id(20)]), 404, 'WEIGHT_EVENT_NOT_FOUND');
+  for (const ids of [[id(21)], [id(20), id(21)], [id(20), id(21), id(22)], [id(99)]]) {
+    assertSelectionError(await select(eventId, ids), 409, 'SELECTION_NOT_OFFERED');
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('return, review-only, dismissed and automatic unique removal events cannot be selected', async () => {
+  await addCopy(20, 350);
+  const unique = await resolve(41, 1050);
+  const ineligible = [
+    unique.weightEventId,
+    (await event(60)).weightEventId,
+    (await event(61, { resolutionStatus: 'awaiting_admin_resolution' })).weightEventId,
+    (await event(62, { resolutionStatus: 'dismissed' })).weightEventId,
+    (await event(63, { direction: 'return', resolutionStatus: 'awaiting_admin_resolution' })).weightEventId,
+  ];
+  const before = await snapshotApplicationRows(guard);
+  for (const eventId of ineligible) {
+    assertSelectionError(await select(eventId, [id(20)]), 409, 'WEIGHT_EVENT_NOT_SELECTABLE');
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('selection rejects altered candidate evidence, changed weights, assignments, book identities and open loans', async () => {
+  const ambiguous = await createAmbiguity();
+  const where = { weightEventId: ambiguous.weightEventId };
+  const copy = { copyId: id(21) };
+  async function check(code) {
+    const before = await snapshotApplicationRows(guard);
+    assertSelectionError(await select(ambiguous.weightEventId, [id(21), id(22)]), 409, code);
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  }
+  await prisma.weightEvent.update({ where, data: { candidateCombinations: [ambiguous.candidateCombinations[1]] } });
+  await check('WEIGHT_EVENT_INCONSISTENT');
+  await prisma.weightEvent.update({ where, data: { candidateCombinations: ambiguous.candidateCombinations } });
+  await prisma.bookCopy.update({ where: copy, data: { registeredWeight: 170 } });
+  await check('CANDIDATE_EVIDENCE_CHANGED');
+  await prisma.bookCopy.update({ where: copy, data: { registeredWeight: 150, sectionId: spareId } });
+  await check('CANDIDATE_EVIDENCE_CHANGED');
+  await prisma.bookCopy.update({ where: copy, data: { sectionId, bookId } });
+  await check('CANDIDATE_EVIDENCE_CHANGED');
+  await prisma.bookCopy.update({ where: copy, data: { bookId: id(11), status: 'archived', archivedAt: measuredAt } });
+  await check('CANDIDATE_EVIDENCE_CHANGED');
+  await prisma.bookCopy.update({ where: copy, data: { status: 'awaiting_borrower_name', archivedAt: null } });
+  const priorAt = new Date(baselineAt.getTime() - 1000);
+  const competing = await event(39, { resolutionStatus: 'resolved', at: priorAt });
+  await prisma.borrowing.create({ data: { ...copy, removalEventId: competing.weightEventId, removedAt: priorAt } });
+  await check('CANDIDATE_EVIDENCE_CHANGED');
+});
+
+test('selection refuses an invalid baseline, unsafe stream, registration and other unanchored evidence', async () => {
+  const ambiguous = await createAmbiguity();
+  const sectionWhere = { sectionId };
+  const source = { readingId: ambiguous.readingId };
+  async function check() {
+    const before = await snapshotApplicationRows(guard);
+    assertSelectionError(await select(ambiguous.weightEventId, [id(20)]), 409, 'SELECTION_UNSAFE');
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  }
+  await prisma.section.update({ where: sectionWhere, data: { requiresReconciliation: true } });
+  await check();
+  await prisma.section.update({ where: sectionWhere, data: { requiresReconciliation: false, baselineWeightGrams: 699 } });
+  await check();
+  await prisma.section.update({ where: sectionWhere, data: { baselineWeightGrams: 700 } });
+  await prisma.weightReading.update({ where: source, data: { sensorId: 'changed-sensor' } });
+  await check();
+  await prisma.weightReading.update({ where: source, data: {
+    sensorId: 'pending-scale', measuredAt: new Date(baselineAt.getTime() - 1),
+  } });
+  await check();
+  await prisma.weightReading.update({ where: source, data: { measuredAt } });
+  await prisma.weightReading.update({ where: source, data: { sensorId: 'pending-scale', sequence: 42n } });
+  await check();
+  const earlier = await prisma.weightReading.create({ data: reading(41, 600, {
+    deviceMessageId: 'unanchored-earlier', processingStatus: 'processed',
+  }) });
+  await check();
+  await prisma.weightReading.delete({ where: { readingId: earlier.readingId } });
+  await prisma.weightReading.update({ where: source, data: { sequence: 41n } });
+  await prisma.admin.create({ data: { adminId, email: 'selection-fixture@example.test', passwordHash: 'fixture' } });
+  const registration = await prisma.registrationSession.create({ data: { adminId, sectionId, bookId } });
+  await check();
+  await prisma.registrationSession.delete({ where: { registrationId: registration.registrationId } });
+  const later = await prisma.weightReading.create({ data: reading(42, 500, { processingStatus: 'processed' }) });
+  await check();
+  await prisma.weightReading.delete({ where: { readingId: later.readingId } });
+  assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 201);
+});
+
+test('public selection rejects a real incomplete search and matching tolerance changes that alter offered sets', async (t) => {
+  const ambiguous = await createAmbiguity();
+  const previous = process.env.SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS;
+    else process.env.SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS = previous;
+  });
+  process.env.SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS = '200';
+  const before = await snapshotApplicationRows(guard);
+  assertSelectionError(await select(ambiguous.weightEventId, [id(20)]), 409, 'CANDIDATE_EVIDENCE_CHANGED');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+
+  await prisma.weightEvent.delete({ where: { weightEventId: ambiguous.weightEventId } });
+  await prisma.weightReading.update({ where: { readingId: ambiguous.readingId }, data: { processingStatus: 'queued' } });
+  for (let number = 30; number < 52; number++) await addCopy(number, 100);
+  const result = await recordUnresolvedWeightEvent({ sectionId, readingId: ambiguous.readingId });
+  assert.equal(result.resolutionStatus, 'awaiting_admin_resolution');
+  const review = await snapshotApplicationRows(guard);
+  assertSelectionError(await select(result.weightEventId, [id(20)]), 409, 'WEIGHT_EVENT_NOT_SELECTABLE');
+  assert.deepEqual(await snapshotApplicationRows(guard), review);
+});
+
+test('concurrent identical and competing selections create only the winning loans', async () => {
+  const ambiguous = await createAmbiguity();
+  const attempts = [[id(20)], [id(21), id(22)], [id(20)], [id(22), id(21)]];
+  const results = await Promise.all(attempts.map((copyIds) => select(ambiguous.weightEventId, copyIds)));
+  const winner = results.find((result) => result.status === 201);
+  assert.ok(winner);
+  assert.equal(results.filter((result) => result.status === 201).length, 1);
+  for (const result of results.filter((item) => item !== winner)) {
+    if (result.status === 200) assert.deepEqual(result.body, winner.body);
+    else assertSelectionError(result, 409, 'SELECTION_CONFLICT');
+  }
+  assert.equal(results.filter((result) => result.status === 200).length, 1);
+  assert.equal(await prisma.borrowing.count(), winner.body.copyIds.length);
+  assert.equal(await prisma.weightEventCopy.count(), winner.body.copyIds.length);
+});
+
+test('selection lock contention and late baseline failure leave all application records intact', async () => {
+  const ambiguous = await createAmbiguity();
+  const client = await connectClient(testUrlString);
+  const before = await snapshotApplicationRows(guard);
+  const apply = () => select(ambiguous.weightEventId, [id(21), id(22)]);
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(170024, 5)');
+    assertSelectionError(await apply(), 503, 'SELECTION_LOCK_BUSY');
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+    await client.query('ROLLBACK');
+    await client.query('BEGIN');
+    await client.query('SELECT copy_id FROM book_copies WHERE copy_id = $1 FOR SHARE', [id(21)]);
+    assertSelectionError(await apply(), 503, 'SELECTION_LOCK_BUSY');
+    await client.query('ROLLBACK');
+    await client.query(`
+      CREATE FUNCTION fail_selection_baseline() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.baseline_weight_g = 350 AND EXISTS (
+          SELECT FROM weight_events WHERE reading_id = NEW.baseline_reading_id AND resolution_status = 'resolved'
+        ) THEN RAISE EXCEPTION 'fixture selection failure'; END IF;
+        RETURN NEW;
+      END; $$;
+      CREATE TRIGGER fail_selection_baseline BEFORE UPDATE ON sections
+        FOR EACH ROW EXECUTE FUNCTION fail_selection_baseline();
+    `);
+    const failure = await apply();
+    assertSelectionError(failure, 500, 'INTERNAL_ERROR');
+    assert.ok(!JSON.stringify(failure.body).includes('fixture selection failure'));
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  } finally {
+    try {
+      await client.query('ROLLBACK');
+      await client.query('DROP TRIGGER IF EXISTS fail_selection_baseline ON sections; DROP FUNCTION IF EXISTS fail_selection_baseline();');
+    } finally { await client.end(); }
+  }
+  assert.equal((await apply()).status, 201);
 });

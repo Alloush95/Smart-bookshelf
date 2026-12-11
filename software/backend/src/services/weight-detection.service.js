@@ -85,10 +85,21 @@ export async function baselineEvidenceBlockReason(transaction, section, baseline
   return null;
 }
 
-// Call inside a database transaction. Any future writes must use this same transaction.
-export async function classifyQueuedWeightReading(transaction, {
+// Call inside a database transaction. Any writes must use this same transaction.
+export function classifyQueuedWeightReading(transaction, options) {
+  return classifyWeightReading(transaction, options);
+}
+
+export function classifyAmbiguousRemovalReading(transaction, event, noiseToleranceGrams) {
+  if (event.direction !== 'removal' || event.resolutionStatus !== 'awaiting_candidate_selection' || event.resolvedAt !== null) {
+    return blocked('WEIGHT_EVENT_NOT_SELECTABLE');
+  }
+  return classifyWeightReading(transaction, { sectionId: event.sectionId, readingId: event.readingId, noiseToleranceGrams }, event);
+}
+
+async function classifyWeightReading(transaction, {
   sectionId, readingId, noiseToleranceGrams = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5',
-}) {
+}, selection) {
   if (!isWeightNoiseTolerance(noiseToleranceGrams)) {
     return blocked('NOISE_TOLERANCE_INVALID');
   }
@@ -113,13 +124,18 @@ export async function classifyQueuedWeightReading(transaction, {
   const baseline = section.baselineReading;
   const baselineProblem = baselineBlockReason(section, baseline, sensor);
   if (baselineProblem) return blocked(baselineProblem);
+  if (selection && (!section.baselineWeightGrams.eq(selection.previousWeightGrams) ||
+      section.baselineVerifiedAt > selection.detectedAt)) return blocked('BASELINE_CHANGED');
 
   const activeRegistration = await transaction.registrationSession.findFirst({
     where: { sectionId, state: { in: activeRegistrationStates } }, select: { registrationId: true },
   });
   if (activeRegistration) return blocked('REGISTRATION_ACTIVE');
   const unresolvedEvent = await transaction.weightEvent.findFirst({
-    where: { sectionId, resolutionStatus: { notIn: ['resolved', 'dismissed'] } },
+    where: {
+      sectionId, resolutionStatus: { notIn: ['resolved', 'dismissed'] },
+      ...(selection && { weightEventId: { not: selection.weightEventId } }),
+    },
     select: { weightEventId: true },
   });
   if (unresolvedEvent) return blocked('WEIGHT_EVENT_UNRESOLVED');
@@ -132,7 +148,8 @@ export async function classifyQueuedWeightReading(transaction, {
   if (reading.sectionId !== sectionId || reading.deviceId !== sensor.deviceId || reading.sensorId !== sensor.sensorId) {
     return blocked('READING_ASSIGNMENT_INVALID');
   }
-  if (!reading.stable || reading.processingStatus !== 'queued' || !validWeight(reading.weightGrams)) {
+  const expectedStatus = selection ? 'processed' : 'queued';
+  if (!reading.stable || reading.processingStatus !== expectedStatus || !validWeight(reading.weightGrams)) {
     return blocked('READING_INELIGIBLE');
   }
   const registrationReading = await transaction.registrationSession.findFirst({

@@ -190,7 +190,7 @@ An additive bookcase device summary, direct public section toggles, cross-sectio
 | Method and path | Access | Purpose |
 |---|---|---|
 | `GET /borrowings/pending` | **Public** | Retrieve outstanding removal detections, including unique pending borrowings and unresolved removal candidates. Persists in the shared database across refresh/reconnect. |
-| `POST /weight-events/{weightEventId}/select-copies` | Public | Select the matching combination of physical copies for an ambiguous removal. |
+| `POST /weight-events/{weightEventId}/select-copies` | Public | Select one persisted combination of physical copies for an ambiguous removal. Implemented. |
 | `POST /borrowings/{borrowingId}/confirm` | Public | Add the mandatory borrower name to the existing pending borrowing. |
 | `GET /borrowings/{borrowingId}` | Public | Read a borrowing lifecycle record. |
 | `GET /borrowings/history` | Public | Read public borrowing history; supports `copyId`, `from`, `to`, `limit`, and `cursor`. |
@@ -776,6 +776,8 @@ The response above illustrates the item fields. With no outstanding records the 
 
 `POST /weight-events/weight-event-uuid/select-copies`
 
+Supply an event UUID, no query parameters, and an `application/json` object containing only `copyIds`. The array accepts 1–24 UUIDs, up to the existing matching candidate cap. IDs are compared case-insensitively as an unordered set, and duplicates are invalid.
+
 ```json
 { "copyIds": ["copy-2", "copy-3"] }
 ```
@@ -811,6 +813,24 @@ The response above illustrates the item fields. With no outstanding records the 
 ```
 
 Each selected copy becomes `awaiting_borrower_name` and receives its own pending borrowing record linked to the shared weight event; selection does not supply or imply a borrower name. Confirm each borrowing with a mandatory name.
+
+The selection transaction uses the shared resolution advisory lock, section and sensor locks, source reading and event locks, and deterministic inventory locks. The accepted set must be one complete stored choice for an `awaiting_candidate_selection` removal. Under lock the backend revalidates the baseline and stream, compares the stored sets with a complete bounded search using current registered weights and tolerances, and checks current selected copy and book identities. It rejects incomplete searches and evidence that has changed. Detection-time tolerances and per-candidate weights are not separately persisted. Keep tolerances stable while events are unresolved. If changes produce the same complete choices, the current evidence check cannot establish which settings were used at detection.
+
+The transaction writes the confirmed associations, pending loans, copy statuses, resolved event timestamp, and verified baseline together. It preserves the full candidate list, the processed source reading, and newer observations. Copy IDs and borrowing summaries sort by copy UUID. Responses use `Cache-Control: no-store`. The same set retried after selection returns `200 OK` with the original loan IDs and their current persisted lifecycle values, even after return. A different set conflicts. Automatic unique resolutions remain ineligible for public selection.
+
+After success, refresh the pending feed, borrowing details or history, and affected inventory. To resume later queued readings in the controlled simulator, use its existing `process` command. The HTTP handler does not drain the queue. Failed follow-up processing leaves the selection committed. Live recovery still requires an approved hardware progress and retry policy. The response and retry conventions remain provisional for team review.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid event UUID, query parameters, or JSON payload. |
+| 404 | `WEIGHT_EVENT_NOT_FOUND` | A valid UUID does not identify a weight event. |
+| 409 | `WEIGHT_EVENT_NOT_SELECTABLE` | The event is ineligible for public selection. |
+| 409 | `WEIGHT_EVENT_INCONSISTENT` | Stored event, reading, or historical resolution evidence is inconsistent. |
+| 409 | `SELECTION_NOT_OFFERED` | The requested set is not a complete stored option. |
+| 409 | `SELECTION_CONFLICT` | A different option already resolved the event. |
+| 409 | `SELECTION_UNSAFE` | Current section or stream evidence blocks safe resolution. |
+| 409 | `CANDIDATE_EVIDENCE_CHANGED` | Stored choices no longer agree with current matching or inventory evidence. |
+| 503 | `SELECTION_LOCK_BUSY` | A required lock is busy. Retry the same request. |
 
 ### Confirm an existing pending borrowing (public)
 

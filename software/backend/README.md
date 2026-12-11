@@ -173,6 +173,14 @@ Example request and response are in the [API contract](../../docs/API_CONTRACT.m
 
 Confirmation uses the shared resolution locks. Queued or unsafe evidence can return `409 CONFIRMATION_DEFERRED` until the section is processed or reviewed. A terminal borrowing, a different name, or inconsistent provenance also returns a conflict. Lock contention returns retryable `503 BORROWING_LOCK_BUSY`. After success, refresh pending removals, borrowing details or history, and inventory. Borrower names are self-reported. Public deployment requires privacy approval. See the [confirmation contract](../../docs/API_CONTRACT.md#confirm-an-existing-pending-borrowing-public) for the exact response and error codes.
 
+### Ambiguous removal copy selection
+
+`POST /api/v1/weight-events/{weightEventId}/select-copies` takes `{"copyIds":["<copy UUID>"]}` and no query parameters. Supply 1–24 distinct UUIDs from one complete offered removal combination. Case and array order do not affect selection. The backend verifies the stored evidence, current matching candidates, sensor stream and verified baseline under the shared resolution locks. It resolves the existing event, creates one pending loan per selected copy, and advances the baseline to the persisted measurement in the same transaction. The original options and any newer observed weight are preserved.
+
+The first selection returns `201`. An identical retry returns `200` with the original borrowing IDs and their persisted lifecycle values. Both use `Cache-Control: no-store`. Invalid requests return `400`, missing events return `404`, conflicts return `409`, and busy locks return retryable `503 SELECTION_LOCK_BUSY`. Refresh pending removals, borrowing reads, and inventory after success. The response and retry conventions are provisional. [Confirmation, retry and error examples](../../docs/API_CONTRACT.md#select-a-candidate-copy-for-an-ambiguous-removal-public)
+
+In the simulator, run `process` after the HTTP selection to continue eligible queued readings. The selection commits before that queue attempt. Keep the matching and noise tolerances stable while an event remains unresolved because detection-time tolerances are not stored separately. Live automatic processing remains disabled.
+
 ## Model responsibilities
 
 The schema defines 14 models:

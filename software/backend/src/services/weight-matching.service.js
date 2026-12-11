@@ -1,10 +1,10 @@
 import { Prisma } from '../generated/prisma/client.ts';
-import { classifyQueuedWeightReading } from './weight-detection.service.js';
+import { classifyAmbiguousRemovalReading, classifyQueuedWeightReading } from './weight-detection.service.js';
 
 // Each DECIMAL(65,30) input has up to 65 significant digits; sums need extra headroom.
 const ExactDecimal = Prisma.Decimal.clone({ precision: 70 });
 const toleranceLiteral = /^(0|[1-9]\d{0,8})(\.\d{1,3})?$/;
-const matchingLimits = { candidates: 24, states: 100_000, combinations: 64 };
+export const matchingLimits = Object.freeze({ candidates: 24, states: 100_000, combinations: 64 });
 
 function toleranceValue(literal) {
   return typeof literal === 'string' && toleranceLiteral.test(literal) ? new ExactDecimal(literal) : null;
@@ -107,12 +107,20 @@ async function loadCandidates(transaction, sectionId, direction) {
 }
 
 // The caller must pass the same transaction through classification and any future resolution.
-export async function matchQueuedWeightReading(transaction, {
-  sectionId, readingId, noiseToleranceGrams,
-  matchingToleranceGrams = process.env.SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS ?? '5',
-}) {
-  const context = { sectionId, readingId };
+export async function matchQueuedWeightReading(transaction, { sectionId, readingId, noiseToleranceGrams, matchingToleranceGrams }) {
   const change = await classifyQueuedWeightReading(transaction, { sectionId, readingId, noiseToleranceGrams });
+  return matchClassifiedReading(transaction, { sectionId, readingId }, change, matchingToleranceGrams);
+}
+
+export async function matchAmbiguousRemoval(transaction, event, noiseToleranceGrams) {
+  const change = await classifyAmbiguousRemovalReading(transaction, event, noiseToleranceGrams);
+  return matchClassifiedReading(transaction, { sectionId: event.sectionId, readingId: event.readingId }, change);
+}
+
+async function matchClassifiedReading(
+  transaction, context, change,
+  matchingToleranceGrams = process.env.SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS ?? '5',
+) {
   if (change.classification === 'blocked' || change.classification === 'no_change') {
     return { ...context, outcome: 'blocked', reason: change.reason ?? 'NO_MEANINGFUL_CHANGE' };
   }
@@ -123,7 +131,7 @@ export async function matchQueuedWeightReading(transaction, {
   const direction = change.classification === 'possible_removal' ? 'removal' : 'return';
   const targetWeightGrams = new ExactDecimal(deltaWeightGrams).abs().toFixed();
   const evidence = { ...context, direction, deltaWeightGrams, targetWeightGrams, matchingToleranceGrams: tolerance.toFixed() };
-  const candidates = await loadCandidates(transaction, sectionId, direction);
+  const candidates = await loadCandidates(transaction, context.sectionId, direction);
   if (candidates.some(({ consistent }) => !consistent)) {
     return { ...evidence, outcome: 'blocked', reason: 'INVENTORY_INCONSISTENT' };
   }
@@ -134,7 +142,7 @@ export async function matchQueuedWeightReading(transaction, {
   const sections = new Map(candidates.map(({ copyId, sectionId: assigned }) => [copyId, assigned]));
   const combinations = result.combinations.map((combination) => {
     const assigned = new Set(combination.copyIds.map((copyId) => sections.get(copyId)));
-    const location = assigned.size > 1 ? 'mixed' : assigned.has(sectionId) ? 'local' : 'foreign';
+    const location = assigned.size > 1 ? 'mixed' : assigned.has(context.sectionId) ? 'local' : 'foreign';
     return { ...combination, location };
   });
   const disposition = result.outcome === 'unique'

@@ -4,6 +4,8 @@ import {
   listBorrowingHistory, listPendingBorrowings, parseHistoryTime,
 } from '../services/borrowing.service.js';
 import { isInventoryId } from '../services/inventory.service.js';
+import { matchingLimits } from '../services/weight-matching.service.js';
+import { selectAmbiguousRemoval } from '../services/weight-resolution.service.js';
 import { queryIssue } from './query-validation.js';
 
 const parameters = new Set(['limit', 'cursor']);
@@ -17,6 +19,51 @@ const confirmationErrors = {
   CONFIRMATION_DEFERRED: [409, 'Resolve pending or unsafe section evidence before confirming.'],
   BORROWING_LOCK_BUSY: [503, 'Borrowing confirmation is temporarily busy. Retry the request.'],
 };
+const selectionErrors = {
+  WEIGHT_EVENT_NOT_FOUND: [404, 'Weight event not found.'],
+  WEIGHT_EVENT_NOT_SELECTABLE: [409, 'This weight event is not eligible for public selection.'],
+  WEIGHT_EVENT_INCONSISTENT: [409, 'The stored weight event evidence is inconsistent.'],
+  SELECTION_NOT_OFFERED: [409, 'The selected set does not match an offered combination.'],
+  SELECTION_CONFLICT: [409, 'A different combination has already been selected.'],
+  SELECTION_UNSAFE: [409, 'Section evidence does not currently permit selection.'],
+  CANDIDATE_EVIDENCE_CHANGED: [409, 'The persisted candidate evidence no longer matches current inventory.'],
+  SELECTION_LOCK_BUSY: [503, 'Copy selection is temporarily busy. Retry the request.'],
+};
+
+function selectionIssue(request, copyIds) {
+  if (!isInventoryId(request.params.weightEventId)) return ['weightEventId', 'must be a UUID'];
+  const queryError = queryIssue(request.query, detailParameters);
+  if (queryError) return queryError;
+  const body = request.body;
+  if (!request.is('application/json') || !body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some((field) => field !== 'copyIds')) {
+    return ['body', 'must be an application/json object containing only copyIds'];
+  }
+  if (!copyIds || copyIds.length === 0 || copyIds.length > matchingLimits.candidates ||
+      !copyIds.every((id) => typeof id === 'string' && isInventoryId(id)) ||
+      new Set(copyIds.map((id) => id.toLowerCase())).size !== copyIds.length) {
+    return ['copyIds', `must contain between 1 and ${matchingLimits.candidates} distinct UUIDs`];
+  }
+  return null;
+}
+
+export async function postWeightEventSelection(request, response) {
+  response.set('Cache-Control', 'no-store');
+  const copyIds = Array.isArray(request.body?.copyIds) ? request.body.copyIds : null;
+  const issue = selectionIssue(request, copyIds);
+  if (issue) {
+    const [field, reason] = issue;
+    return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid copy selection.', [{ field, issue: reason }]);
+  }
+  const result = await selectAmbiguousRemoval({
+    weightEventId: request.params.weightEventId.toLowerCase(), copyIds: copyIds.map((id) => id.toLowerCase()).sort(),
+  });
+  if (result.error) {
+    const [status, message] = selectionErrors[result.error];
+    return sendError(response, status, result.error, message);
+  }
+  return response.status(result.created ? 201 : 200).json(result.selection);
+}
 
 function confirmationIssue(request) {
   if (!isInventoryId(request.params.borrowingId)) return ['borrowingId', 'must be a UUID'];

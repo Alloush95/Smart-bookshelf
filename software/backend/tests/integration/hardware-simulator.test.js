@@ -82,6 +82,56 @@ async function quit(cli) {
   assert.equal((await cli.exit()).code, 0);
 }
 
+test('simulator process resumes a queued return after HTTP candidate selection commits',
+  { timeout: 25_000 }, async (t) => {
+    const { cli, fixture } = await started(t, { SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS: '100' });
+    const removed = await change(cli, 'remove B');
+    const ambiguous = removed.queue.processed[0];
+    assert.equal(ambiguous.resolutionStatus, 'awaiting_candidate_selection');
+    const queued = await change(cli, 'return B');
+    assert.equal(queued.queue.stops[0].reason, 'WEIGHT_EVENT_UNRESOLVED');
+    const expectedCopy = fixture.copies.find(({ label }) => label === 'B').copyId;
+    const response = await fetch(`${fixture.origin}/api/v1/weight-events/${ambiguous.weightEventId}/select-copies`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ copyIds: [expectedCopy] }),
+    });
+    assert.equal(response.status, 201);
+    const chosen = await response.json();
+    assert.equal(chosen.borrowings[0].lifecycleStatus, 'awaiting_borrower_name');
+    const client = await connectClient(testUrlString);
+    try {
+      await client.query(`
+        CREATE FUNCTION fail_selection_queue_baseline() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF OLD.baseline_weight_g = 950 AND NEW.baseline_weight_g = 1400
+          THEN RAISE EXCEPTION 'fixture queue failure'; END IF;
+          RETURN NEW;
+        END; $$;
+        CREATE TRIGGER fail_selection_queue_baseline BEFORE UPDATE ON sections
+        FOR EACH ROW EXECUTE FUNCTION fail_selection_queue_baseline();
+      `);
+      const committed = await snapshotApplicationRows(client);
+      cli.send('process');
+      assert.equal((await json(cli, 'Queue')).stops[0].reason, 'PROCESSING_FAILED');
+      assert.equal((await json(cli, 'State')).verifiedBaselineGrams, '950');
+      assert.deepEqual(await snapshotApplicationRows(client), committed);
+    } finally {
+      try {
+        await client.query('DROP TRIGGER IF EXISTS fail_selection_queue_baseline ON sections; DROP FUNCTION IF EXISTS fail_selection_queue_baseline();');
+      } finally { await client.end(); }
+    }
+    cli.send('process');
+    const result = await json(cli, 'Queue');
+    assert.deepEqual(result.processed.map(({ readingId, direction, copyIds }) => [readingId, direction, copyIds]),
+      [[queued.receipt.readingId, 'return', [expectedCopy]]]);
+    const state = await json(cli, 'State');
+    assert.equal(state.verifiedBaselineGrams, '1400');
+    const detail = await fetch(`${fixture.origin}/api/v1/borrowings/${chosen.borrowings[0].borrowingId}`);
+    assert.equal(detail.status, 200);
+    assert.equal((await detail.json()).lifecycleStatus, 'returned_unconfirmed');
+    await quit(cli);
+  });
+
 afterEach(async () => {
   const guard = await verifyTestDatabase();
   try { await empty(guard); } finally { await guard.end(); }
