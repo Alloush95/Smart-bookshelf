@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 Step 5.2. The backend implements 30 versioned routes plus the unversioned health check. Implemented administrative routes cover authentication, book and bookcase metadata, and shelf creation and renumbering. Other administrative business operations remain proposed.
+**Status:** Phase 6 Step 5.3. The backend implements 32 versioned routes plus the unversioned health check. Implemented administrative routes cover authentication, book and bookcase metadata, and shelf creation, renumbering, and safe hierarchy deletion. Other administrative business operations remain proposed.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -42,6 +42,8 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `PATCH /api/v1/bookcases/{bookcaseId}` | Admin | — | Required JSON | 200 full metadata. A change records `bookcase.update`. Errors in section 3. |
 | `POST /api/v1/bookcases/{bookcaseId}/shelves` | Admin | — | Required JSON | 201 shelf with two sections and three internal audit rows. Errors in section 3. |
 | `PATCH /api/v1/shelves/{shelfId}` | Admin | — | Required JSON | 200 shelf with existing sections. A change records `shelf.update`. Errors in section 3. |
+| `DELETE /api/v1/bookcases/{bookcaseId}` | Admin | — | — | 204 for an empty bookcase. Errors in section 3. |
+| `DELETE /api/v1/shelves/{shelfId}` | Admin | — | — | 204 for a pristine shelf and its two sections. Errors in section 3. |
 | `GET /api/v1/sections/{sectionId}` | Public | — | — | 200 section detail. 400 `VALIDATION_ERROR`, 404 `SECTION_NOT_FOUND`. |
 | `GET /api/v1/sections/{sectionId}/copies` | Public | `limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`, 404 `SECTION_NOT_FOUND`. |
 | `GET /api/v1/copies/{copyId}/location` | Public | Ignored | — | 200 assigned location, section 4. 400 `VALIDATION_ERROR`, 404 `COPY_NOT_FOUND`. |
@@ -169,10 +171,10 @@ The standalone public list applies supplied `bookId`, `sectionId`, and `status` 
 | `GET /bookcases/{bookcaseId}` | Public | Read one bookcase hierarchy. |
 | `POST /bookcases` | Admin | Implemented. Create bookcase metadata. |
 | `PATCH /bookcases/{bookcaseId}` | Admin | Implemented. Update name and location metadata. |
-| `DELETE /bookcases/{bookcaseId}` | Admin | Proposed. Delete an empty bookcase. |
+| `DELETE /bookcases/{bookcaseId}` | Admin | Implemented. Delete an empty bookcase. |
 | `POST /bookcases/{bookcaseId}/shelves` | Admin | Implemented. Create a shelf with exactly two sections. |
 | `PATCH /shelves/{shelfId}` | Admin | Implemented. Update shelf number. |
-| `DELETE /shelves/{shelfId}` | Admin | Proposed. Delete an empty shelf and its sections. |
+| `DELETE /shelves/{shelfId}` | Admin | Implemented. Delete an eligible uncommissioned shelf and its sections. |
 | `GET /sections/{sectionId}` | Public | Read section location, sensor/LED state, and known copies. |
 | `GET /sections/{sectionId}/copies` | Public | List copies currently known in the section. |
 | `PATCH /sections/{sectionId}` | Admin | Proposed. Make an audited section/device-assignment correction. |
@@ -278,7 +280,53 @@ Creation commits the shelf, both sections, one `shelf.create` audit row, and two
 | 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction contention. |
 | 500 | `INTERNAL_ERROR` | Unexpected failure, including section or audit insertion failure. |
 
-All responses use `Cache-Control: no-store`. Standalone section and device management and deletion remain proposed.
+All responses use `Cache-Control: no-store`. Standalone section and device management remain proposed.
+
+### Safe bookcase and shelf deletion
+
+Send exactly one administrator `Authorization: Bearer <accessToken>` header and a valid resource UUID. Omit the request body and query parameters. `Content-Type` is unnecessary. A successful response is `204 No Content` with an empty body after commit. All responses use `Cache-Control: no-store`.
+
+```http
+DELETE /api/v1/bookcases/eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9
+Authorization: Bearer <accessToken>
+```
+
+```http
+DELETE /api/v1/shelves/99d462a7-6c8c-478e-a902-7e64b20a7804
+Authorization: Bearer <accessToken>
+```
+
+A bookcase must have zero shelves. Delete eligible shelves explicitly before deleting their bookcase. Shelf eligibility is checked in this order:
+
+1. The shelf must have exactly two sections with position 1 left and position 2 right. An incomplete layout returns `SHELF_STRUCTURE_INVALID`.
+2. Neither section may have any copies, devices, readings, weight events, registration sessions, or device commands. All lifecycle states count, including archived copies and retired devices. Any of these rows returns `SHELF_NOT_EMPTY`.
+3. Both sections must have null measurement and baseline fields and `requiresReconciliation: true`. Audit evidence beyond shelf creation or renumbering and automatic section creation also blocks deletion. Either condition returns `SHELF_NOT_PRISTINE`.
+
+The administrator must verify that the physical shelf is unused. The database only checks recorded evidence of commissioning or use. A stale or missing reading cannot establish physical emptiness. Future device reassignment and inventory corrections must preserve evidence on the original section, including when a dependent record moves away.
+
+The lock order is administrator, shared weight-resolution advisory lock for shelf deletion, Bookcase, Shelf, and Section rows ordered by UUID. The deletion row locks conflict with foreign-key references before eligibility is checked. Existing restrictive foreign keys provide the final check. Bookcase deletion writes one `bookcase.delete` audit row. Shelf deletion explicitly removes the two sections and the shelf and writes one `shelf.delete` and two `section.delete` rows. All deletion rows store the previous persisted snapshot and SQL NULL as the new snapshot. Earlier audit history remains available internally.
+
+| HTTP | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid UUID, unexpected query, or request body. |
+| 401 | `ADMIN_AUTH_REQUIRED` | Invalid or absent administrator session. Includes `WWW-Authenticate: Bearer`. |
+| 404 | `BOOKCASE_NOT_FOUND`, `SHELF_NOT_FOUND` | Target is absent, including after a prior successful delete. |
+| 409 | `BOOKCASE_NOT_EMPTY` | At least one shelf belongs to the bookcase. |
+| 409 | `SHELF_STRUCTURE_INVALID`, `SHELF_NOT_EMPTY`, `SHELF_NOT_PRISTINE` | First failing shelf eligibility check in the order above. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction contention. |
+| 500 | `INTERNAL_ERROR` | Unexpected failure, including deletion or audit failure. |
+
+```json
+{
+  "error": {
+    "code": "SHELF_NOT_EMPTY",
+    "message": "The shelf has dependent records.",
+    "requestId": "c976576f-c095-4303-8422-f240be18cbcf"
+  }
+}
+```
+
+Refresh affected REST resources after success. No SSE notification is emitted. Deleted bookcases and sections return 404 through their existing public detail reads. Shelf entries disappear from public bookcase projections.
 
 The public bookcase list uses the hierarchy in section 9 with `items` and `nextCursor`. It provisionally accepts `limit` (default 20, maximum 100) and a cursor issued for the bookcase list. Bookcases sort by ascending `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and non-archived copy summaries by `copyId`. Bookcase detail provisionally returns a single item in the same shape. An existing empty bookcase returns `200` with `shelves: []`. Malformed identifiers return `400 VALIDATION_ERROR`, and a well-formed UUID with no bookcase returns `404 BOOKCASE_NOT_FOUND`. Confirm the list pagination and detail shape with the frontend team.
 

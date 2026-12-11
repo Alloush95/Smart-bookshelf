@@ -142,6 +142,33 @@ test('rejects fabricated and cross-transaction authorization proofs', async () =
   assert.equal(await prisma.auditLog.count(), 0);
 });
 
+test('delete requires same-transaction proof and a valid previous snapshot with SQL NULL new data', async () => {
+  const admin = await actor();
+  const { newData: previousData } = await mutate(admin, createFixture);
+  const entityId = previousData.bookcaseId;
+  const policy = { ...create, operation: 'delete' };
+  const evidence = { entityId, previousData, newData: null };
+  const staleProof = await mutate(admin, (_transaction, authorization) => authorization);
+  const auditId = await mutate(admin, async (transaction, authorization) => {
+    for (const proof of [staleProof, { ...authorization }]) {
+      await assert.rejects(recordAdminAudit(transaction, proof, policy, evidence), { code: 'ADMIN_AUDIT_AUTHORIZATION_REQUIRED' });
+    }
+    for (const invalid of [{ ...evidence, newData: previousData }, { ...evidence, previousData: null },
+      { ...evidence, previousData: { ...previousData, passwordHash: 'synthetic rejected value' } }]) {
+      await assert.rejects(recordAdminAudit(transaction, authorization, policy, invalid), { code: 'INVALID_ADMIN_AUDIT' });
+    }
+    await transaction.bookcase.delete({ where: { bookcaseId: entityId } });
+    return (await recordAdminAudit(transaction, authorization, policy, evidence)).auditId;
+  });
+  const row = await prisma.auditLog.findUniqueOrThrow({ where: { auditId } });
+  assert.equal(row.action, 'bookcase.delete');
+  assert.equal(row.adminId, admin.adminId);
+  assert.deepEqual(row.previousData, previousData);
+  const [stored] = await prisma.$queryRaw`SELECT new_data IS NULL AS "sqlNull" FROM audit_logs WHERE audit_id = ${auditId}::uuid`;
+  assert.equal(stored.sqlNull, true);
+  assert.equal(await prisma.auditLog.count({ where: { entityId } }), 2);
+});
+
 test('rolls back on database audit failure, business failure, or failure after audit insertion', async () => {
   const admin = await actor();
   await assert.rejects(mutate(admin, async (transaction, authorization) => {

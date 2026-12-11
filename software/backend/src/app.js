@@ -12,7 +12,7 @@ export const app = express();
 
 app.use('/api/v1/admin', adminAuthRoutes);
 app.use('/api/v1', (request, response, next) => {
-  if (request.method === 'POST' || request.method === 'PATCH') return adminMetadataRoutes(request, response, next);
+  if (['POST', 'PATCH', 'DELETE'].includes(request.method)) return adminMetadataRoutes(request, response, next);
   return next();
 });
 app.use(express.json({ reviver: captureReadingNumbers }));

@@ -2,6 +2,7 @@ import express from 'express';
 import { postBookMetadata, patchBookMetadata } from '../controllers/admin-book.controller.js';
 import { postBookcaseMetadata, patchBookcaseMetadata } from '../controllers/admin-bookcase.controller.js';
 import { postShelf, patchShelf } from '../controllers/admin-shelf.controller.js';
+import { removeBookcase, removeShelf } from '../controllers/admin-hierarchy-deletion.controller.js';
 import { authenticateAdmin } from '../middleware/admin-auth.js';
 import { sendError } from '../middleware/error-handler.js';
 
@@ -37,6 +38,8 @@ router.post('/bookcases', authenticateAdmin, parseBookcase, postBookcaseMetadata
 router.patch('/bookcases/:bookcaseId', authenticateAdmin, parseBookcase, patchBookcaseMetadata);
 router.post('/bookcases/:bookcaseId/shelves', authenticateAdmin, parseShelf, postShelf);
 router.patch('/shelves/:shelfId', authenticateAdmin, parseShelf, patchShelf);
+router.delete('/bookcases/:bookcaseId', authenticateAdmin, removeBookcase);
+router.delete('/shelves/:shelfId', authenticateAdmin, removeShelf);
 router.use((error, _request, response, next) => {
   // Express can reject malformed path encoding before invoking authentication.
   response.set('Cache-Control', 'no-store');

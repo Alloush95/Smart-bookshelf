@@ -62,15 +62,15 @@ export async function recordAdminAudit(transaction, authorization, policy, evide
   const { entityType, operation, idField, fields, reasons = [] } = policy;
   const { entityId, previousData, newData, reason = null } = evidence;
   if (typeof entityType !== 'string' || entityType.length > 48 || !name.test(entityType) ||
-      !['create', 'update'].includes(operation) || !validId(entityId) || !fields ||
+      !['create', 'update', 'delete'].includes(operation) || !validId(entityId) || !fields ||
       Reflect.ownKeys(evidence).some((key) => !['entityId', 'previousData', 'newData', 'reason'].includes(key))) invalid();
   if (reason !== null && (typeof reason !== 'string' || reason.length > maxReasonLength ||
       !name.test(reason) || !reasons.includes(reason))) invalid();
 
   const id = entityId.toLowerCase();
-  if (operation === 'create' && previousData !== null) invalid();
+  if ((operation === 'create' && previousData !== null) || (operation === 'delete' && newData !== null)) invalid();
   const previous = operation === 'create' ? Prisma.DbNull : normalizeSnapshot(previousData, fields, idField, id);
-  const next = normalizeSnapshot(newData, fields, idField, id);
+  const next = operation === 'delete' ? Prisma.DbNull : normalizeSnapshot(newData, fields, idField, id);
   return transaction.auditLog.create({
     data: { adminId, action: `${entityType}.${operation}`, entityType, entityId: id,
       previousData: previous, newData: next, reason },
