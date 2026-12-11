@@ -2,35 +2,13 @@ import { adminAuthRequired } from '../middleware/admin-auth.js';
 import { sendError } from '../middleware/error-handler.js';
 import { saveBookMetadata } from '../services/admin-book.service.js';
 import { isInventoryId } from '../services/inventory.service.js';
+import { validatedMetadata } from './metadata-validation.js';
 
 const limits = new Map([['title', 300], ['author', 200], ['isbn', 32]]);
-const unsafeText = /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u;
-
-function validatedMetadata(request, isUpdate) {
-  const { body, query } = request;
-  if (Object.keys(query).length || !request.is('application/json') ||
-      !body || Object.getPrototypeOf(body) !== Object.prototype) return null;
-
-  const entries = Object.entries(body);
-  if (!entries.length || (!isUpdate && (!Object.hasOwn(body, 'title') || !Object.hasOwn(body, 'author')))) return null;
-  const data = {};
-  for (const [field, value] of entries) {
-    if (!limits.has(field)) return null;
-    if (field === 'isbn' && value === null) {
-      data.isbn = null;
-      continue;
-    }
-    if (typeof value !== 'string' || !value.isWellFormed() || unsafeText.test(value)) return null;
-    const text = value.trim();
-    if (!text || [...text].length > limits.get(field)) return null;
-    data[field] = text;
-  }
-  return data;
-}
 
 async function writeMetadata(request, response, isUpdate) {
   const { bookId } = request.params;
-  const data = validatedMetadata(request, isUpdate);
+  const data = validatedMetadata(request, limits, isUpdate ? [] : ['title', 'author'], 'isbn');
   if (!data || (isUpdate && !isInventoryId(bookId))) {
     return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid book metadata request.');
   }

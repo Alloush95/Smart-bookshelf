@@ -6,13 +6,13 @@ import { errorHandler, sendError } from './middleware/error-handler.js';
 import { captureReadingNumbers } from './services/weight-reading.service.js';
 import { getEvents } from './controllers/events.controller.js';
 import adminAuthRoutes from './routes/admin-auth.routes.js';
-import adminBookRoutes from './routes/admin-book.routes.js';
+import adminMetadataRoutes from './routes/admin-metadata.routes.js';
 
 export const app = express();
 
 app.use('/api/v1/admin', adminAuthRoutes);
 app.use('/api/v1', (request, response, next) => {
-  if (request.method === 'POST' || request.method === 'PATCH') return adminBookRoutes(request, response, next);
+  if (request.method === 'POST' || request.method === 'PATCH') return adminMetadataRoutes(request, response, next);
   return next();
 });
 app.use(express.json({ reviver: captureReadingNumbers }));

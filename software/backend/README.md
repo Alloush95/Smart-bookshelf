@@ -294,6 +294,14 @@ Use the administrator Bearer token and uncompressed UTF-8 `application/json` (ma
 
 The write transaction reauthorizes the administrator. PATCH takes a row lock before reading the previous state. Actual writes commit with `book.create` or `book.update` audit evidence, and an unchanged PATCH returns 200 without adding an audit record. These routes manage metadata only. Public catalogue reads remain available without authentication, metadata creation starts with zero physical copies, and clients refresh the relevant REST views after saving. See the [request, response, and error contract](../../docs/API_CONTRACT.md#administrator-book-metadata).
 
+### Administrator bookcase metadata
+
+`POST /api/v1/bookcases` creates a bookcase and returns 201. `PATCH /api/v1/bookcases/{bookcaseId}` updates name or location and returns 200. Both require the administrator Bearer token and uncompressed UTF-8 `application/json` (maximum 8 KiB), with no query parameters. The response has exactly `bookcaseId`, `name`, and `location`. Creation requires a name and defaults omitted location to null. PATCH preserves omitted fields and accepts null to clear location. Names may repeat. The UUID identifies the bookcase.
+
+The write transaction reauthorizes the administrator. PATCH takes a PostgreSQL `FOR NO KEY UPDATE` lock before reading its previous values. That lock serializes metadata writers and remains compatible with child foreign-key key-share locks. Changes commit with their `bookcase.create` or `bookcase.update` audit rows. A no-op PATCH returns 200 and leaves audit history intact.
+
+Public bookcase reads keep their existing hierarchy shape and show a newly created bookcase with an empty shelf array. Name and location edits preserve dependent records. Clients refresh the relevant REST resources after saving. Shelf and section management and deletion remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-bookcase-metadata).
+
 ### Administrative audit logging
 
 `recordAdminAudit(transaction, authorization, policy, evidence)` inserts one internal audit row through the existing Prisma transaction and returns its generated `auditId`. Start an interactive transaction and call `authorizeAdminTransaction` with the server-owned context from administrator middleware. Reject absent authorization before any business work. The audit writer accepts only that authorization result with the same transaction client and uses the actor captured at authorization. Take applicable domain locks after the administrator lock. Read the previous persisted projection, make the business change, and pass the new persisted projection to the writer. Let any business or audit error escape the transaction callback so PostgreSQL rolls back both writes. The service uses the database default for `createdAt` (PostgreSQL transaction time).
