@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { verifyEmptyDisposableDatabase } from '../tests/integration/disposable-database.js';
+import { closeEventStreams } from '../src/services/event-stream.service.js';
 
 const books = { A: 350_000, B: 450_000, C: 600_000 }; // Milligrams.
 const sensorId = 'simulated-scale-a';
@@ -213,6 +214,7 @@ async function main() {
   let database, server, input, provisioned = false, guardLost = false, stopping = false;
   function stop() {
     stopping = true;
+    closeEventStreams();
     input?.close();
   }
   guard.on('error', () => { guardLost = true; stop(); });
@@ -259,6 +261,7 @@ async function main() {
     process.exitCode = 1;
   } finally {
     input?.close();
+    closeEventStreams();
     if (server?.listening) await new Promise((resolve) => server.close(resolve));
     try {
       if (provisioned && !guardLost) {

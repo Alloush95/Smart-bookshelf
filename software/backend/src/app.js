@@ -4,6 +4,7 @@ import borrowingRoutes from './routes/borrowing.routes.js';
 import { createDeviceRouter } from './routes/device.routes.js';
 import { errorHandler, sendError } from './middleware/error-handler.js';
 import { captureReadingNumbers } from './services/weight-reading.service.js';
+import { getEvents } from './controllers/events.controller.js';
 
 export const app = express();
 
@@ -19,6 +20,7 @@ app.get('/api/health', (request, response) => {
 app.use('/api/v1', inventoryRoutes);
 app.use('/api/v1', borrowingRoutes);
 app.use('/api/v1/devices', createDeviceRouter(process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS));
+app.get('/api/v1/events', getEvents);
 app.use('/api/v1', (request, response) => {
   sendError(response, 404, 'ROUTE_NOT_FOUND', 'API route not found.');
 });

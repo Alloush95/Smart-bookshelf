@@ -7,6 +7,7 @@ import { afterEach, test } from 'node:test';
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testDatabase, testUrlString, verifyTestDatabase,
 } from './test-database.js';
+import { assertEventHandshake, openEventStream, readPendingEvent } from './event-stream.js';
 
 const script = new URL('../../scripts/hardware-simulator.js', import.meta.url);
 const empty = async (client) => assert.ok(Object.values(await countApplicationRows(client)).every((count) => count === 0));
@@ -143,6 +144,38 @@ async function assertNoConcurrentOpenLoans(client) {
   `);
   assert.deepEqual(rows, []);
 }
+
+test('simulator delivers SSE to both Vite origins and quits with live streams before cleaning its database',
+  { timeout: 20_000 }, async (t) => {
+    const { cli, fixture } = await started(t);
+    const before = await Promise.all([localhostVite, loopbackVite].map(async (origin) => {
+      const stream = await openEventStream(fixture.origin, { Origin: origin });
+      t.after(() => stream.close());
+      await assertEventHandshake(stream);
+      assert.equal(stream.headers.get('access-control-allow-origin'), origin);
+      assert.equal(stream.headers.get('access-control-allow-credentials'), null);
+      return stream;
+    }));
+    const denied = await fetch(fixture.origin + '/api/v1/events', { headers: { Origin: 'https://other.example' } });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get('access-control-allow-origin'), null);
+    await denied.json();
+    const device = await fetch(fixture.origin + fixture.path, { method: 'POST' });
+    assert.equal(device.status, 401);
+    await device.json();
+
+    const removed = await change(cli, 'remove A');
+    const [first, second] = await Promise.all(before.map(readPendingEvent));
+    assert.deepEqual(first, second);
+    assert.equal(first.weightEventId, removed.queue.processed[0].weightEventId);
+    const { body: { items: [loan] } } = await api(fixture, '/borrowings/pending');
+    assert.equal(loan.borrowingId, first.borrowingId);
+    await preflight(fixture, `/borrowings/${loan.borrowingId}/confirm`);
+    const endings = Promise.all(before.map((stream) => stream.read()));
+    await quit(cli);
+    assert.deepEqual(await endings, [null, null]);
+    // The existing afterEach guard verifies all fixture tables are empty.
+  });
 
 test('simulator remove, HTTP confirm and simulator return complete the same persisted loan',
   { timeout: 25_000 }, async (t) => {

@@ -522,31 +522,27 @@ Registration state values such as `awaiting_baseline`, `awaiting_book`, `awaitin
 
 ## 8. Real-time events
 
-**Real-time transport is unresolved. SSE at `GET /events` and Socket.IO are proposed alternatives** for backend-to-frontend updates, pending team approval. Hardware communication is separate (section 6). The selected transport should support reconnect; events notify clients but do not replace persisted API resources.
+**Server-Sent Events (SSE) is the selected backend-to-frontend notification transport.** The implemented public stream is `GET /api/v1/events`. It accepts no query parameters and returns `200 OK`, `Content-Type: text/event-stream; charset=utf-8`, and `Cache-Control: no-store, no-transform`. Headers are flushed immediately. The stream starts with `: connected` and `retry: 3000` frames, and sends a `: keep-alive` comment every 15 seconds. Frames use UTF-8 and are followed by a blank line. The initial limits are 32 concurrent subscribers per process and 512 bytes per event frame. Excess connections return `429 EVENT_STREAM_FULL`. During shutdown, new streams return `503 EVENT_STREAM_UNAVAILABLE` while the listener remains available, and existing streams end. Slow clients are disconnected on write backpressure.
 
-The frontend subscribes on app load. No prior search is needed to show a removal, and the frontend also fetches `GET /borrowings/pending` on load/reconnect so events missed while disconnected are recovered.
+Subscribe once at application scope and fetch pending borrowings and relevant inventory on every connection and reconnection. Refresh affected REST resources on `borrowing.pending` and after successful REST mutations. If a notification arrives during a refresh, refresh again after the first request finishes. Treat disconnected data as potentially stale, and close `EventSource` when disposing of the subscription. PostgreSQL and the REST resources are authoritative. Delivery is best effort within one process. Event IDs, `Last-Event-ID` replay, and durable notification history are unavailable.
 
 For the implemented REST workflow, refresh pending borrowings, details or history, and inventory after a mutation or reconnect. The loopback simulator permits the local Vite origins `http://localhost:5173` and `http://127.0.0.1:5173`. Its transport wrapper answers browser `OPTIONS` preflights for selection and confirmation with `204`, allowing `POST` and the `Content-Type` request header. Other origins, preflight methods, and request headers are denied. Preflight does not reach application handlers or touch the database. See the [simulator HTTP walkthrough](../software/backend/README.md#interactive-hardware-simulator).
 
 | Event | When | Minimum data |
 |---|---|---|
-| `removal.detected` | A stable weight decrease indicates a removal | `weightEventId`, `sectionId`, `removedAt`, `resolutionStatus`, `candidateCombinations` of `copyId` values |
-| `borrowing.pending` | A unique removal creates a pending borrowing | `borrowingId`, `copyId`, `removedAt`, `lifecycleStatus` |
-| `borrowing.confirmed` | Borrower name confirms an existing pending record | `borrowingId`, `copyId`, `confirmedAt` |
-| `copy.returned` | An unambiguous return closes a borrowing | `borrowingId`, `copyId`, `sectionId`, `returnedAt` |
-| `weight-event.resolution-required` | A removal is ambiguous/unmatched, or a return is not unambiguous | `weightEventId`, `sectionId`, `direction`, `resolutionStatus`, `candidateCombinations` |
-| `registration.completed` | The measured registration creates a copy | `registrationId`, `copyId`, `registeredWeight` |
-| `inventory.updated` | Known copy/section inventory changes | `sectionId`, affected `copyId` values |
-| `device.status_changed` | A device goes online/offline or reports an error | `deviceId`, `sectionId`, status |
-| `command.status_changed` | A device command changes state | `commandId`, status |
+| `borrowing.pending` | Implemented. One notification per newly created pending borrowing after a unique removal commits. | `borrowingId`, `copyId`, `weightEventId` |
+
+Candidate selection, confirmation, returns, historical retries, unresolved outcomes, no-change readings, and rolled-back operations emit no notifications in this slice. Later notification proposals include `removal.detected`, `borrowing.confirmed`, `copy.returned`, `weight-event.resolution-required`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`, along with a candidate-selection publication path. Those payloads and access rules have yet to be implemented.
 
 Example SSE frame:
 
 ```text
-id: event-uuid
 event: borrowing.pending
-data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","removedAt":"2026-12-10T12:00:02Z","lifecycleStatus":"awaiting_borrower_name"}
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","weightEventId":"weight-event-uuid"}
+
 ```
+
+In the simulator, `EventSource` can open `http://127.0.0.1:3000/api/v1/events` from either of the two allowed local Vite origins. Production access remains same-origin pending separate deployment configuration. CORS controls browser access; it does not authenticate callers. Device communication remains separate, and real-hardware automatic weight processing remains disabled.
 
 ## 9. Request and response JSON examples
 

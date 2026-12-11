@@ -296,7 +296,7 @@ Database constraints do **not** implement these workflows or invariants:
 - Enforce append-only audit history through runtime permissions or SQL protections. Allowlist snapshot fields and write administrative corrections and their audit records in the same transaction.
 - Before deployment, provision a least-privilege application role separately from database bootstrap and migration authority. The local Compose bootstrap role is a superuser.
 
-Hardware HTTP versus MQTT, frontend SSE versus Socket.IO, authentication/provisioning, and physical hardware identity/sequence decisions remain unresolved. Do not treat the API contract’s proposed routes or business rules as implemented behavior.
+SSE is the selected frontend notification transport. Hardware HTTP versus MQTT, authentication/provisioning, and physical hardware identity and sequence decisions remain unresolved. The API contract distinguishes implemented notification behavior from later proposals.
 
 ## Fresh-clone setup
 
@@ -452,7 +452,47 @@ Invoke-RestMethod "$api/borrowings/pending"
 
 Confirm the new loan before entering `return B` for a confirmed return. To exercise a return received before selection, enter `return B` while the event is unresolved, select B, then enter `process` in the simulator. The queued return can close the loan as `returned_unconfirmed`. Clear the controlled tolerance override after exiting with `Remove-Item Env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS`.
 
-Refresh pending, detail or history, and affected inventory after a mutation or reconnect. Retry a lost response with the same name or selected set. For busy locks, retry after a delay. For deferred confirmation, process or review the blocking evidence, then refresh. For a conflict, refetch the current state before offering another action. These reads recover durable state without relying on notifications. The real-time transport has yet to be selected. The simulator has no LED fixture, and real-hardware automatic processing remains disabled. Use fictional names during development. Public borrower-name exposure requires privacy approval before deployment.
+Refresh pending, detail or history, and affected inventory after a mutation or reconnect. Retry a lost response with the same name or selected set. For busy locks, retry after a delay. For deferred confirmation, process or review the blocking evidence, then refresh. For a conflict, refetch the current state before offering another action. These reads recover durable state independently of the SSE connection. The simulator has no LED fixture, and real-hardware automatic processing remains disabled. Use fictional names during development. Public borrower-name exposure requires privacy approval before deployment.
+
+##### Subscribe to simulator notifications
+
+Open `GET /api/v1/events` and enter `remove A` in the simulator. The stream returns `200` with `text/event-stream; charset=utf-8` and `Cache-Control: no-store, no-transform`. It starts with a connection comment and `retry: 3000`, then sends a keep-alive comment every 15 seconds. A new unique removal emits one `borrowing.pending` frame per new loan, after commit, with only `borrowingId`, `copyId`, and `weightEventId`. These settings are initial tuning values. Streams share one heartbeat timer and are capped at 32 per process. Busy streams return `429`; backpressured clients are disconnected. The backend and simulator close subscriptions on shutdown before draining HTTP and disconnecting Prisma.
+
+For browser integration, use one application-scoped subscription. Have `refreshFromRest` fetch the pending feed and affected inventory. Call `refresh()` after successful mutations as well:
+
+```js
+const stream = new EventSource('http://127.0.0.1:3000/api/v1/events');
+let dirty = false;
+let fetching = false;
+let disposed = false;
+
+async function refresh() {
+  dirty = true;
+  if (fetching || disposed) return;
+  fetching = true;
+  try {
+    while (dirty && !disposed) {
+      dirty = false;
+      await refreshFromRest();
+    }
+  } catch {
+    markDataStale();
+  } finally {
+    fetching = false;
+  }
+}
+
+stream.addEventListener('open', refresh);
+stream.addEventListener('borrowing.pending', refresh);
+stream.addEventListener('error', () => markDataStale());
+
+function dispose() {
+  disposed = true;
+  stream.close();
+}
+```
+
+Each connection and reconnection triggers a fresh REST read. Notifications are best effort and offer no replay. Selection, confirmation, return, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. CORS does not authenticate the stream. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
 
 Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
 

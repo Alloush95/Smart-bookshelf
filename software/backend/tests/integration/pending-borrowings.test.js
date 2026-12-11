@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { processWeightQueue } from '../../src/services/weight-queue.service.js';
@@ -7,6 +8,7 @@ import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn 
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
+import { assertEventHandshake, openEventStream, readPendingEvent } from './event-stream.js';
 
 const guard = await verifyTestDatabase();
 process.env.DATABASE_URL = testUrlString;
@@ -21,7 +23,21 @@ const adminId = id(8);
 let http;
 
 async function listen() {
-  http = app.listen(0, '127.0.0.1');
+  http = createServer((request, response) => {
+    // Exercise both socket failure paths deterministically on real HTTP responses.
+    const fault = request.headers['x-event-test-fault'];
+    if (fault) {
+      const write = response.write.bind(response);
+      response.write = (frame, ...args) => {
+        if (typeof frame === 'string' && frame.startsWith('event: borrowing.pending')) {
+          if (fault === 'throw') throw new Error('test delivery failure');
+          if (fault === 'backpressure') return false;
+        }
+        return write(frame, ...args);
+      };
+    }
+    app(request, response);
+  }).listen(0, '127.0.0.1');
   await once(http, 'listening');
 }
 
@@ -1011,4 +1027,162 @@ test('selection lock contention and late baseline failure leave all application 
     } finally { await client.end(); }
   }
   assert.equal((await apply()).status, 201);
+});
+
+const eventOrigin = () => `http://127.0.0.1:${http.address().port}`;
+
+async function subscribe(t, headers) {
+  const stream = await openEventStream(eventOrigin(), headers);
+  t.after(() => stream.close());
+  await assertEventHandshake(stream);
+  return stream;
+}
+
+test('SSE negotiates headers and sends a shared keep-alive without database writes', async (t) => {
+  const before = await snapshotApplicationRows(guard);
+  const invalid = await fetch(eventOrigin() + '/api/v1/events?unknown=1');
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error.code, 'VALIDATION_ERROR');
+  const foreign = await fetch(eventOrigin() + '/api/v1/events', { headers: { Origin: 'https://other.example' } });
+  assert.equal(foreign.status, 403);
+  assert.equal(foreign.headers.get('access-control-allow-origin'), null);
+  await foreign.json();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const first = await subscribe(t, { Origin: eventOrigin() });
+  const second = await subscribe(t);
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(await Promise.all([first.read(), second.read()]), [': keep-alive', ': keep-alive']);
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+});
+
+test('two SSE subscribers receive one notification per committed copy and a historical retry stays silent', async (t) => {
+  await addCopy(20, 350);
+  await addCopy(21, 450);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const first = await subscribe(t);
+  const second = await subscribe(t);
+  const resolution = resolve(41, 600);
+  const seen = await readPendingEvent(first);
+  const firstLoan = await details(seen.borrowingId);
+  assert.equal(firstLoan.status, 200);
+  assert.equal(firstLoan.body.lifecycleStatus, 'awaiting_borrower_name');
+  assert.deepEqual(seen, {
+    borrowingId: firstLoan.body.borrowingId, copyId: firstLoan.body.copyId, weightEventId: firstLoan.body.weightEventId,
+  });
+  const [next, others] = await Promise.all([
+    readPendingEvent(first), (async () => [await readPendingEvent(second), await readPendingEvent(second)])(),
+  ]);
+  const result = await resolution;
+  assert.equal(result.outcome, 'resolved');
+  assert.deepEqual([seen, next], others);
+  assert.deepEqual([seen.copyId, next.copyId].sort(), [id(20), id(21)]);
+  const pending = await page();
+  assert.deepEqual(pending.items.map(({ borrowingId }) => borrowingId).sort(), [seen.borrowingId, next.borrowingId].sort());
+  const event = await prisma.weightEvent.findUniqueOrThrow({ where: { weightEventId: result.weightEventId } });
+  assert.equal((await resolveUniqueRemoval({ sectionId, readingId: event.readingId })).outcome, 'already_resolved');
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(await Promise.all([first.read(), second.read()]), [': keep-alive', ': keep-alive']);
+  t.diagnostic(JSON.stringify({ sseEvidence: { status: first.status, headers: Object.fromEntries(first.headers), seen, next } }));
+});
+
+test('SSE keeps a committed notification when a later queue transaction rolls back', async (t) => {
+  await addCopy(20, 350);
+  await addCopy(21, 450);
+  await prisma.weightReading.createMany({ data: [reading(41, 1050), reading(42, 600)] });
+  const client = await connectClient(testUrlString);
+  try {
+    await client.query(`
+      CREATE FUNCTION fail_sse_late_baseline() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.baseline_weight_g = 600 THEN RAISE EXCEPTION 'fixture rollback'; END IF;
+        RETURN NEW;
+      END; $$;
+      CREATE TRIGGER fail_sse_late_baseline BEFORE UPDATE ON sections
+        FOR EACH ROW EXECUTE FUNCTION fail_sse_late_baseline();
+    `);
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const stream = await subscribe(t);
+    const run = await processWeightQueue({ sectionIds: [sectionId] });
+    assert.equal(run.processed.length, 1);
+    assert.equal(run.stops[0].reason, 'PROCESSING_FAILED');
+    const message = await readPendingEvent(stream);
+    assert.equal(message.copyId, id(20));
+    assert.equal((await page()).items.length, 1);
+    assert.equal(await prisma.borrowing.count(), 1);
+    assert.equal(await prisma.weightEvent.count(), 1);
+    assert.equal((await prisma.section.findUniqueOrThrow({ where: { sectionId } })).baselineWeightGrams.toString(), '1050');
+    t.mock.timers.tick(15_000);
+    assert.equal(await stream.read(), ': keep-alive');
+  } finally {
+    try {
+      await client.query('DROP TRIGGER IF EXISTS fail_sse_late_baseline ON sections; DROP FUNCTION IF EXISTS fail_sse_late_baseline();');
+    } finally { await client.end(); }
+  }
+});
+
+test('SSE stays silent for no-change and unresolved readings', async (t) => {
+  await addCopy(20, 350);
+  await addCopy(21, 350);
+  await prisma.weightReading.createMany({ data: [reading(41, 1398), reading(42, 1050)] });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
+  const run = await processWeightQueue({ sectionIds: [sectionId] });
+  assert.deepEqual(run.processed.map(({ outcome }) => outcome), ['no_change', 'recorded']);
+  assert.equal(run.processed[1].resolutionStatus, 'awaiting_candidate_selection');
+  assert.equal((await page()).items[0].type, 'weight_event');
+  assert.equal(await prisma.borrowing.count(), 0);
+  t.mock.timers.tick(15_000);
+  assert.equal(await stream.read(), ': keep-alive');
+});
+
+test('SSE isolates delivery failures and disconnects a backpressured client', async (t) => {
+  await addCopy(20, 350);
+  const slow = await subscribe(t, { 'x-event-test-fault': 'backpressure' });
+  const broken = await subscribe(t, { 'x-event-test-fault': 'throw' });
+  const healthy = await subscribe(t);
+  const closed = Promise.all([slow, broken].map(async (stream) =>
+    stream.read().catch((error) => {
+      assert.equal(error.name, 'TypeError'); // Undici reports a destroyed response as a terminated stream.
+      return null;
+    })));
+  assert.equal((await resolve(41, 1050)).outcome, 'resolved');
+  const message = await readPendingEvent(healthy);
+  assert.equal(message.copyId, id(20));
+  assert.equal((await page()).items[0].borrowingId, message.borrowingId);
+  assert.deepEqual(await closed, [null, null]);
+});
+
+test('SSE caps active subscriptions at 32 and reclaims a slot on disconnect', async (t) => {
+  const streams = await Promise.all(Array.from({ length: 32 }, () => subscribe(t)));
+  const excess = await fetch(eventOrigin() + '/api/v1/events');
+  assert.equal(excess.status, 429);
+  assert.equal((await excess.json()).error.code, 'EVENT_STREAM_FULL');
+  streams[0].close();
+  // Closing a browser connection and observing that close on the server are asynchronous.
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const response = await fetch(eventOrigin() + '/api/v1/events');
+    if (response.status === 200) {
+      await response.body.cancel();
+      return;
+    }
+    assert.equal(response.status, 429);
+    await response.body.cancel();
+    await delay(10);
+  }
+  assert.fail('subscriber slot was not reclaimed');
+});
+
+test('reconnected SSE clients recover a missed loan through REST without notification replay', async (t) => {
+  await addCopy(20, 350);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const disconnected = await subscribe(t);
+  disconnected.close();
+  const result = await resolve(41, 1050);
+  assert.equal(result.outcome, 'resolved');
+  const connected = await subscribe(t, { 'Last-Event-ID': 'not-a-replay-cursor' });
+  const pending = await page();
+  assert.equal(pending.items.length, 1);
+  assert.equal(pending.items[0].weightEventId, result.weightEventId);
+  t.mock.timers.tick(15_000);
+  assert.equal(await connected.read(), ': keep-alive');
 });
