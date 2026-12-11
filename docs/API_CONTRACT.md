@@ -272,6 +272,8 @@ The controlled HTTP integration harness sends the existing authenticated payload
 
 The harness simulates discarding an acknowledgement and replaying the original controller payload. It tests HTTP and database behavior. Arduino power-loss durability, calibrated stability and cross-sensor progress remain unverified. A progress marker is a proposal pending team confirmation. Live ingestion does not invoke queue processing.
 
+The [interactive hardware simulator](../software/backend/README.md#interactive-hardware-simulator) serves the same API on loopback with a disposable database. Terminal commands generate simulated total weights and submit the existing authenticated payload without copy identities. The simulator invokes the internal queue after a valid receipt. Simulated physical presence and the database’s matching decision are shown separately. Ordinary server startup and real-hardware ingestion are unchanged.
+
 ### Phase 4 internal weight-change classification
 
 The backend has a read-only internal classifier. It is not called by ingestion and does not add an HTTP route. It compares a selected persisted stable `queued` reading against the verified baseline, independently of the section's latest observed weight. The baseline must have complete verification metadata, agree with its stable source reading in weight and time, and come from the same currently assigned sensor and section. A verified, reconciled source is eligible. A reading used as the new baseline after registration requires a completed registration with a matching after-reading and weight.

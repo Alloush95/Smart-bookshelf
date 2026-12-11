@@ -337,6 +337,57 @@ Send an authorized sensor request to `POST /api/v1/devices/{deviceId}/readings` 
 
 For the physical bench test, isolate one section, calibrate the load cell, provision the logical sensor, and verify stable readings against known masses before attempting the same lifecycle. Test lost acknowledgements, network interruption, and power loss with the real Arduino journal and sequence counter. Confirm stability and sampling, clock and delivery limits, and stream recovery rules with the hardware team. The harness leaves live triggering disabled. A multi-sensor progress protocol remains provisional and requires team approval.
 
+#### Interactive hardware simulator
+
+Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies the two existing migrations only to its simulator database.
+
+```powershell
+$env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')
+$simCompose = @('compose', '-p', 'smart-bookshelf-simulator', '-f', 'software/database/docker-compose.test.yml')
+docker @simCompose up -d --wait postgres
+if ($LASTEXITCODE -ne 0) { throw 'Disposable simulator database did not start.' }
+$binding = docker @simCompose port postgres 5432
+if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:([0-9]+)$' -or $Matches[1] -eq '5432') {
+    throw 'Expected a separate PostgreSQL loopback port.'
+}
+$simDbPort = $Matches[1]
+docker @simCompose exec -T postgres createdb -U bookshelf_test smart_bookshelf_test_simulator
+if ($LASTEXITCODE -ne 0) { throw 'Could not create the simulator database.' }
+$env:SMART_BOOKSHELF_SIM_DATABASE_URL = "postgresql://bookshelf_test:$($env:SMART_BOOKSHELF_TEST_PASSWORD)@127.0.0.1:$simDbPort/smart_bookshelf_test_simulator"
+$env:SMART_BOOKSHELF_SIMULATOR = '1'
+$env:SMART_BOOKSHELF_SIM_PORT = '3000'
+$previousDatabaseUrl = $env:DATABASE_URL
+Push-Location software/backend
+try {
+    $env:DATABASE_URL = $env:SMART_BOOKSHELF_SIM_DATABASE_URL
+    & .\node_modules\.bin\prisma.cmd migrate deploy
+    if ($LASTEXITCODE -ne 0) { throw 'Simulator migration failed.' }
+    node scripts/hardware-simulator.js
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+    Pop-Location
+}
+```
+
+In the simulator terminal, enter `status`, `remove A`, `remove B`, `return A`, and `status` to reproduce the 950 g baseline with one open borrowing. Use `remove A B` or `return A B` when both copies can make the requested movement. `weight 950` sets the sensor total independently of which books are virtually present. It establishes an offset that carries forward when books move. Set `weight` to the sum of virtually present copies to clear that offset. Terminal output separates physical simulation, accepted sensor observations, and database-inferred copy status. Only the documented sensor payload reaches the backend.
+
+`retry` resends exactly the pending payload after an uncertain delivery. Until a valid receipt arrives, the simulator holds the sequence and the proposed physical change. A validation rejection leaves the prior state unchanged. `process` attempts queued processing again without another reading. Unresolved events still block subsequent processing. The simulated controller holds its pending request in memory for the session. The hardware team still needs to validate persistent counters and journal recovery on Arduino.
+
+For frontend development, use the base URL printed at startup, ordinarily `http://127.0.0.1:3000/api/v1`. The current React shell has no API client or base URL setting. A client can use the existing books, copies, bookcases, sections, and copy-location reads at that base. The simulator allows those browser requests from the local Vite origins `http://localhost:5173` and `http://127.0.0.1:5173`. Locate requires a provisioned LED, which this weight fixture does not include. Borrower confirmation, pending-borrowing and history APIs remain Phase 5 work. To inspect the running API from a second PowerShell window:
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:3000/api/v1/books'
+```
+
+Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
+
+```powershell
+docker @simCompose down
+Remove-Item Env:SMART_BOOKSHELF_SIMULATOR, Env:SMART_BOOKSHELF_SIM_PORT, Env:SMART_BOOKSHELF_SIM_DATABASE_URL, Env:SMART_BOOKSHELF_TEST_PASSWORD
+```
+
+Use the integration-test database setup below to run `node --test --test-concurrency=1 tests/integration/hardware-simulator.test.js` from `software/backend`. Run the test serially with the other database write suites.
+
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 
 ```powershell
