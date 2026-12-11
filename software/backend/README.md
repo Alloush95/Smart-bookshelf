@@ -221,7 +221,35 @@ The additive [admin session migration](prisma/migrations/20261211172301_admin_se
 
 The unique `token_hash` index serves token-digest lookup. The composite `(admin_id, revoked_at)` index covers per-admin lookup and revoking sessions where `revoked_at` is null, without a separate `admin_id` index. The `expires_at` index supports future maintenance. The table stores no raw bearer token or session status enum.
 
-The approved design uses individual email/password credentials, asynchronous Node.js scrypt, opaque bearer tokens, a 60-minute absolute lifetime enforced by the future issuer, and server-side revocation. It has no refresh tokens. Future operator-only provisioning and reset, revocation on reset or deactivation, login, logout, authentication middleware, and automatic session cleanup are outside this migration. Reader and device access are unchanged.
+The approved design uses individual email/password credentials, opaque bearer tokens, and a 60-minute absolute lifetime enforced by the future issuer. It has no refresh tokens. Step 2.2 implements password hashing and the operator commands below. HTTP login, token issuance, authentication middleware, logout, and automatic session cleanup remain future work. Reader and device access are unchanged.
+
+#### Administrator operator commands
+
+Apply all three checked-in migrations to the selected database and generate Prisma Client. From `software/backend` in Windows PowerShell, obtain the approved PostgreSQL connection URL from your private configuration or secret manager. The following prompt keeps its value out of PowerShell history and masks it on input. Run the command appropriate to the operation, and clear the process environment value when finished.
+
+```powershell
+$adminTarget = Read-Host 'Approved PostgreSQL connection URL' -AsSecureString
+$env:SMART_BOOKSHELF_ADMIN_DATABASE_URL = [System.Net.NetworkCredential]::new('', $adminTarget).Password
+try {
+    node scripts/admin.js create
+    # Other operations
+    # node scripts/admin.js reset-password
+    # node scripts/admin.js deactivate
+} finally {
+    Remove-Item Env:SMART_BOOKSHELF_ADMIN_DATABASE_URL
+    $adminTarget.Dispose()
+}
+```
+
+The target must explicitly supply the network host, database name, user and password. A missing port means PostgreSQL port 5432. The CLI accepts `sslmode=require` or `sslmode=verify-full` as its sole URL option. The CLI uses only `SMART_BOOKSHELF_ADMIN_DATABASE_URL` to select the target. It displays the host, port, and database and requires typing the operation name to confirm the write. It checks the connected database name before making a change. Create and reset use two hidden interactive password prompts. Noninteractive input and extra command-line arguments are rejected. Ctrl+C cancels during prompts. Exit codes are `0` for success, `1` for an operational error, `2` for invalid invocation or password mismatch, and `130` for cancellation before mutation. Keep the connection URL in the trusted operator environment only.
+
+Use long, unique passphrases or passwords stored in a password manager. Creation allows 15–128 Unicode code points and up to 512 UTF-8 bytes, with no composition rules, trimming, or normalization. Malformed Unicode, control characters, bidi controls, and line/paragraph separators are rejected. Verification uses the original representation and the same safe bounds. Breached-password screening is pending. Administrator emails are trimmed and lowercased, with ASCII dot-atom local parts and dotted DNS-style domains, up to 254 characters overall and 64 for the local part. Provider-specific transformations are avoided. An existing noncanonical variant that matches the requested email needs operator review. The CLI does not rewrite it.
+
+The only accepted stored format is `scrypt$1$131072$8$1$<32 lowercase hex salt characters>$<128 lowercase hex key characters>`. Native asynchronous scrypt uses `N=131072`, `r=8`, `p=1`, a fresh random 16-byte salt, a 64-byte key, and `maxmem=256 MiB`. The two-derivation process limit rejects excess work immediately. Future profiles can be added as explicit versions with their own validated parameters and resource limits. Automatic rehashing is pending. [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#scrypt), [Node.js scrypt](https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoscryptpassword-salt-keylen-options-callback)
+
+Create adds an active administrator without replacing an existing account. Reset hashes before locking the target `Admin` row, then replaces its hash and revokes all its unrevoked sessions, including expired ones, in one transaction. Deactivation first takes the transaction advisory lock `(170024, 6)`, then the target row lock, checks the active-administrator count, marks the account inactive, and revokes its sessions. Existing revocation timestamps and historical references are preserved. Future-issued sessions cause a rollback so operators can review the database clock and session data. Reset preserves inactive status. If no active administrators exist, an authorized database operator can use `create` with a new, unused canonical email. Reactivation is pending.
+
+Future login must verify the password outside the transaction, then lock the same `Admin` row and recheck canonical identity, active status, and the exact verified hash before inserting a session in that transaction. A reset that committed first invalidates a prior password verification. Operator commands leave the existing `AuditLog` untouched because it requires a database administrator actor. Record authorized operator activity in the deployment's operator audit trail using safe identifiers and outcomes. Step 3 should define durable external-operator attribution without fabricated actor records or credential material.
 
 Prisma schema validation covers the Prisma definitions. PostgreSQL enforces these SQL checks and partial-index predicates after deployment. Keep applied migrations intact. Before deploying the correction to an existing database, use this read-only check and investigate any returned IDs through the normal data review process.
 

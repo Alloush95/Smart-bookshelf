@@ -509,9 +509,13 @@ Only the administrator signs in. Readers do not need accounts.
 | `POST /admin/registrations/{registrationId}/complete` | Admin token | Signal that one book has been placed; capture the next stable weight. |
 | `GET /admin/registrations/{registrationId}` | Admin token | Read registration progress/result. |
 
-The approved admin authentication design uses individual email and password credentials, asynchronous Node.js scrypt password hashing, and high-entropy opaque tokens sent as `Authorization: Bearer <token>`. The future issuer will enforce a 60-minute absolute lifetime. The design has no refresh tokens or reader accounts. Operator-only provisioning and password reset, server-side logout, and revocation of existing sessions after a reset or deactivation are planned. Admin authentication is separate from device authentication.
+The approved admin authentication design uses individual email and password credentials, asynchronous Node.js scrypt password hashing, and high-entropy opaque tokens sent as `Authorization: Bearer <token>`. The future issuer will enforce a 60-minute absolute lifetime. The design has no refresh tokens or reader accounts. Operator-only provisioning, password reset, and deactivation are implemented through the backend CLI. Reset and deactivation revoke existing unrevoked sessions for the affected account in the same transaction. Admin authentication stays separate from device authentication.
 
-Phase 6 Step 2.1 implements the database foundation only. Each `AdminSession` belongs to one `Admin` and stores a unique canonical lowercase 64-character hexadecimal SHA-256 token digest, issuance and expiry timestamps, and a nullable revocation timestamp. PostgreSQL requires expiry after issuance and revocation at or after issuance, including revocation after expiry. Session validation will combine expiry, revocation, and administrator activity. The migration adds the session table and indexes without changing existing administrator rows. Login, password hashing, provisioning, password reset, middleware, and logout are not implemented.
+Each `AdminSession` belongs to one `Admin` and stores a unique canonical lowercase 64-character hexadecimal SHA-256 token digest, issuance and expiry timestamps, and a nullable revocation timestamp. PostgreSQL requires expiry after issuance and revocation at or after issuance, including revocation after expiry. Session validation will combine expiry, revocation, and administrator activity. The migration adds the session table and indexes without changing existing administrator rows.
+
+The CLI stores versioned hashes in the canonical format `scrypt$1$131072$8$1$<32 lowercase hex salt characters>$<128 lowercase hex key characters>`. It uses new random 16-byte salts, 64-byte derived keys, a 256 MiB `maxmem` bound per derivation, and at most two asynchronous derivations per process. Password creation accepts 15–128 Unicode code points and at most 512 UTF-8 bytes. Supported passwords preserve spaces and exact Unicode representation. Malformed Unicode, control characters, bidi controls, and Unicode line and paragraph separators are rejected. Email addresses use trimmed, lowercase ASCII dot-atom local parts and dotted DNS-style domains, at most 254 characters overall and 64 for the local part.
+
+Login, token issuance, authentication middleware, and logout remain proposed. Future login must verify outside a transaction, then lock the same administrator row used by reset and deactivation, revalidate the exact verified password hash, canonical identity, and active state, and issue the session in that transaction. Operator operations currently have no `AuditLog` actor because the operator is external to the administrator account model.
 
 Registration is admin-only and a separate operating mode from automatic return detection:
 
@@ -996,7 +1000,7 @@ Example cross-section review event:
 `POST /admin/auth/login`
 
 ```json
-{ "email": "admin@example.test", "accessCode": "<secret>" }
+{ "email": "admin@example.test", "password": "<secret>" }
 ```
 
 ```json
