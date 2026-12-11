@@ -39,6 +39,29 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$devic
 
 A successful `200` returns the logical `deviceId` and UTC `receivedAt`. Synchronize the controller's clock, send a fresh report for each logical device, and use `error` for a detected device fault. Keep one heartbeat in flight per device and send a fresh report on reconnect. Reports more than 30 seconds old or more than 5 seconds in the future return `409 HEARTBEAT_STALE`; correct the clock or generate a fresh report. Check provisioning on `401`, `403`, or `404`. Back off on `503`. Firmware version is validated without persistence. See the [API contract](../../docs/API_CONTRACT.md) for all error codes and the difference between recorded health and effective connectivity.
 
+## Weight reading ingestion
+
+Phase 4 implements authenticated `POST /api/v1/devices/{deviceId}/readings`. Provision the controller for the logical weight sensor UUID, then use its exact configured section UUID and source `sensorId`. The Arduino must use a network-reachable address. Keep its clock synchronized and use HTTPS for deployment. On the local backend host, with the provisioned values in the PowerShell variables:
+
+```powershell
+$reading = @{
+    readingId = 'sensor-a-1042'
+    deviceId = $deviceId
+    sectionId = $sectionId
+    sensorId = $sensorId
+    weightGrams = 846.2
+    stable = $true
+    sequence = 1042
+    measuredAt = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+} | ConvertTo-Json -Compress
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$deviceId/readings" `
+    -Headers @{ Authorization = "Bearer $controllerToken" } -ContentType 'application/json' -Body $reading
+```
+
+Use the next sequence for an existing stream. New submissions return `201` with the database-generated `readingId`, original `deviceMessageId`, server `receivedAt`, and `processingStatus`. An identical retry returns `200` with the original identifiers and receipt time. Resend the same serialized body after a timeout. Persist unacknowledged messages and the contiguous sequence counter across reboot. A sequence conflict or gap must be resolved before proceeding. There is no automatic counter reset.
+
+Use nonnegative grams as a plain JSON decimal with up to three fractional digits. The provisional capacity is configurable through `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and update measured section weight; unstable observations are ignored for processing and still consume their sequence. Unsafe timing is retained for review and requires reconciliation. Active registration readings are also held for review. Verified baselines and inventory remain untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
+
 ## Public Locate
 
 Send a bodyless `POST /api/v1/copies/{copyId}/locate` with an available physical copy UUID. The assigned section must have an active LED with a recent online heartbeat. To exercise the route against a disposable lab database, report a fresh online heartbeat for the assigned LED first, then use an available copy in that section:
@@ -174,6 +197,54 @@ WHERE (completion_requested_at IS NOT NULL AND before_reading_id IS NULL)
 
 `Section.currentWeightGrams` and `weightMeasuredAt` represent the latest measured section weight and its time. `baselineWeightGrams`, `baselineVerifiedAt`, and `baselineReadingId` represent a separately reconciled reference for later matching. Unknown values remain `NULL`; a new reading does not automatically advance a baseline. `requiresReconciliation` defaults to `true`. A verified baseline is not proof of physical-copy identity.
 
+The internal `classifyQueuedWeightReading` service takes a Prisma transaction, section ID, and persisted reading ID. It locks the section and then its current active sensor, checks baseline provenance and weight, and returns a signed decimal delta or an explicit blocked reason. Gates cover reconciliation, registration, unresolved events, reading eligibility and assignment, earlier queued or unsafe readings, and sequence and timestamp consistency. A previously accepted reading stays eligible by order rather than by a fresh wall-clock age check. Registration-linked inputs remain out of ordinary detection, and a verified completed registration can supply the baseline through its matching after-reading.
+
+Set `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` to a nonnegative plain decimal with up to three fractional digits and nine whole-number digits. The default 5 g is provisional for controlled testing. A delta magnitude at or below that tolerance is `no_change`; larger negative or positive deltas are `possible_removal` or `possible_return`. This tolerance is separate from future copy matching. Classification never moves the baseline or consumes the queue. It is not wired to live ingestion. Future event processing must revalidate in the same transaction that writes event and inventory state.
+
+### Internal individual and combination matching
+
+`matchQueuedWeightReading` validates the reading and baseline through the internal classifier, then reads eligible physical copies in the caller's Prisma transaction. It performs no writes. Removal uses available local copies without open loans. Return searches eligible pending and confirmed open loans across all sections, and flags a sole foreign or mixed-section candidate for review. Inconsistent loan and copy state blocks matching. Active registration remains a classification gate.
+
+The matching tolerance is controlled separately by `SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS`, with a provisional 5 g default. The matcher compares exact registered decimals against the absolute classified delta. It enumerates distinct subsets in UUID order and prunes totals above the tolerance band and branches that cannot reach the lower bound. For 350, 450, and 600 g copies, an 800 g decrease matches the first two copies. Adding an 800 g copy makes that decrease ambiguous.
+
+The provisional limits are 24 candidates, 100,000 explored states, and 64 retained matches. A search exceeding a limit reports `search_limit_exceeded`; retained matches are partial. Complete unmatched and ambiguous results are distinct. These settings, the calibrated matching tolerance, and the installation-wide return comparison policy require team confirmation. See the [matching contract](../../docs/API_CONTRACT.md#phase-4-internal-candidate-matching).
+
+Matching holds the detecting section and sensor locks via classification. The write paths serialize candidate-changing resolutions with the shared advisory lock, recheck affected copies and loans, and scope writes to the original section. Direct and queue-driven returns also lock foreign sections without waiting before checking known foreign evidence. Live ingestion leaves matching and resolution to explicitly invoked processing.
+
+### Internal atomic removal resolution
+
+`resolveUniqueRemoval` takes a section ID and a persisted reading ID. It locks that section, its active sensor, the reading, and the section's full copy and borrowing set in deterministic UUID order. It runs matching under those locks and rechecks the winning copies. If inventory is busy it defers without writes, which avoids waiting on a copy lock held by Locate while retaining the section lock. Future inventory, borrowing, and registration writers must use the section-first protocol.
+
+A complete unique removal commits the resolved event, one confirmed association and one pending borrowing per copy, copy status updates, the processed reading, and its measured weight as the new verified baseline together. Borrowing removal time is the measurement time. Event and baseline verification timestamps are the server resolution time. A future-skewed measurement defers until the server can verify it without assigning a future timestamp. The latest observed weight and timestamp are preserved, including a newer queued observation.
+
+A successful retry returns the original event and copy IDs as `already_resolved` after checking the persisted history. Ambiguity, incomplete searches, returns and blocked readings leave records unchanged when presented to the removal resolver. See the [atomic removal contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-removal-resolution).
+
+### Internal atomic return resolution
+
+`resolveUniqueReturn` accepts a persisted reading only when a complete installation-wide search yields one original-section combination. Each existing loan must agree with the copy's status and have a resolved removal event in the detecting section with a confirmed association for that copy. Foreign, mixed-section, ambiguous and incomplete matches remain unresolved.
+
+Confirmed loans close as `returned`; pending loans close as `returned_unconfirmed`. Both retain their original borrower data and removal history. Copies become `available` without changing assignments. One transaction writes the return event, all confirmed associations, the loan closures, copy updates, processed reading, and measured baseline. Measurement time becomes `returnedAt` only if it follows removal and confirmation. A newer stable observation remains intact. Historical retries use `returnEventId` and leave any later loan alone.
+
+Both resolvers take advisory lock `(170024, 5)` before section, sensor, reading, copy and borrowing locks. This coordinates installation-wide candidate-set changes. Advisory lock waits are limited to two seconds, while local inventory locks use NOWAIT to avoid waiting on Locate. Ordinary ingestion and inventory reads do not take the advisory lock. Future borrower confirmation, registration, candidate selection, and administrative writers that affect detection eligibility need the same protocol.
+
+Return and removal resolution remain internal. Database write coordination does not order physical events from different sections. An unresolved or not-yet-processed removal may hide a competing return candidate, so live processing remains disabled. See the [atomic return contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-original-section-return-resolution).
+
+### Internal unresolved event persistence
+
+`recordUnresolvedWeightEvent` uses the same transaction, advisory lock, classifier and matcher as the resolvers. It records complete ambiguous removals as `awaiting_candidate_selection`, complete unmatched changes as `unmatched`, and ambiguous returns, wrong-section return candidates, and incomplete searches as `awaiting_admin_resolution`. Blocked, insignificant, or uniquely resolvable readings do not create an unresolved event. A matching baseline or continuity problem must be resolved separately.
+
+Complete matches retain nested candidate summaries in deterministic order. Return candidates include the original section ID for review. Unmatched and incomplete searches store empty lists. The event stores the selected measured weight and exact delta, with a server detection time and null resolution time. The reading becomes `processed` to indicate durable detection. Event resolution and confirmed copy associations are separate. A verified retry preserves the event ID, evidence, and timestamps. The transaction preserves inventory, borrowings, observations, and the verified baseline.
+
+Later stable readings still queue, and the unresolved event blocks matching. Public candidate selection and administrative resolution remain Phase 5 and Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
+
+### Internal ordered queue processing
+
+Use `processWeightQueue({ sectionIds, limit })` explicitly in a controlled backend run. The default budget is 20 committed readings and the maximum is 100. The processor visits sorted section UUIDs and handles one queued sensor sequence per transaction. An unresolved event, invalid baseline, unsafe sequence, registration or contention stops the affected section for that invocation. Independent selected sections may continue. A transient failure rolls back only its current reading. Resume after an operator establishes a valid verified anchor and resolves the outstanding conditions. Merely deleting an unresolved event leaves meaningful processed evidence beyond that anchor and blocks replay.
+
+With an initial 1,400 g verified baseline and available 350 g, 450 g and 600 g copies, sequences 41–43 at 1,050 g, 600 g and 950 g remove the first two copies and return the first. The final baseline is 950 g, with one open borrowing and one returned unconfirmed. Newer observations remain untouched. Insignificant readings are processed without events and leave the baseline fixed so accumulated drift remains detectable.
+
+Before committing a unique local return, the processor checks the other sections for known evidence that could hide a competing removal. It uses section locks shared with ingestion and defers on contention or potentially relevant evidence regardless of device timestamps. Delayed reports can still arrive after commit. Live ingestion remains disconnected from the processor pending hardware agreement on clock, ordering, delivery recovery and progress guarantees. See the [ordered processing contract](../../docs/API_CONTRACT.md#phase-4-internal-ordered-queue-processing).
+
 ### Backend work still required
 
 Database constraints do **not** implement these workflows or invariants:
@@ -181,7 +252,7 @@ Database constraints do **not** implement these workflows or invariants:
 - Enforcing exactly two sections per shelf. Unique position/side constraints do not prevent a shelf from having fewer sections.
 - Validate that the selected baseline reading is stable, fresh, from the correct section and sensor, and agrees with the stored baseline weight. Validate reading, event, section, and copy associations in the same transaction that changes inventory or advances the baseline.
 - Section-level transactional locking for matching, registration, and reconciliation.
-- Weight matching, candidate ambiguity resolution, queued-reading processing, and return detection.
+- Live integration of the existing matcher and queue, user-facing candidate selection in Phase 5, and reconciliation in Phase 6.
 - Borrowing creation, mandatory-name confirmation, return/cancellation processing, and copy-status transitions.
 - Registration lifecycle and baseline initialization/advancement; reconciliation procedures.
 - Confirm device and sensor identity and the scope of sequence numbers across device restarts and replacement. Test freshness, ordering, and replay handling using the agreed rules. The database deduplicates a repeated message ID for one device; equal sequences with distinct message IDs are possible.
@@ -237,6 +308,85 @@ Run `node --test tests/integration/locate.test.js` in the same disposable setup,
 Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies polling and the simulated heartbeat → Locate → polling → acknowledgement workflow, including retries, concurrency and exact deadline boundaries. The simulator tests HTTP and PostgreSQL behavior without physical hardware.
 
 Run `node --test tests/integration/section-status.test.js` in the same disposable setup to verify the effective-status boundary, reconnection, public response shape, and read-only behavior.
+
+Run `node --test tests/integration/weight-reading.test.js` serially in the same disposable setup to verify ingestion, retries, sequence continuity, review handling, rollback, and baseline protection.
+
+Run `node --test tests/integration/weight-detection.test.js` serially in the same setup to verify baseline and ordering gates, exact noise boundaries, registration compatibility, and unchanged application rows after classification.
+
+Run `node --test tests/unit/weight-matching.test.js` for direct search tests and exhaustive reference comparisons. Run `node --test tests/integration/weight-matching.test.js` serially in the disposable PostgreSQL setup for actual copy and loan eligibility, cross-section candidates, and unchanged records.
+
+Run `node --test tests/integration/weight-resolution.test.js` in the same disposable setup for atomic removal, consistent inventory reads, concurrent retries, and forced late-stage rollback.
+
+Run `node --test tests/integration/weight-return.test.js` serially in the same setup for confirmed, unconfirmed, mixed returns, wrong-section protection, historical retries, cross-section contention, and rollback.
+
+Run `node --test tests/integration/unresolved-weight-event.test.js` serially in the same setup for unresolved status mapping, evidence preservation, queue blocking, retries, and rollback.
+
+Run `node --test tests/integration/weight-queue.test.js` serially in the same disposable setup for ordered lifecycle, drift, replay, foreign evidence, ingestion contention, and rollback.
+
+#### Controlled HTTP integration harness
+
+After starting the disposable PostgreSQL instance and applying its migrations using the setup below, run this from `software/backend` in the same PowerShell session:
+
+```powershell
+node --test --test-reporter=tap --test-concurrency=1 tests/integration/weight-http-harness.test.js
+```
+
+The harness creates one shelf with two sections. Only one section has a sensor and physical copies. The other remains empty and uninstrumented. The harness creates the verified baseline through fixture data and runs the actual Express app as a child process on an ephemeral loopback port. It explicitly invokes the existing queue and checks PostgreSQL records and inventory HTTP responses. The fixture starts at 1,400 g and submits sequences 41–43 at 1,050 g, 600 g and 950 g. The expected result is three resolved events, an open borrowing for the 450 g copy, a returned-unconfirmed borrowing for the 350 g copy, the 600 g copy still available and a verified 950 g baseline.
+
+Send an authorized sensor request to `POST /api/v1/devices/{deviceId}/readings` with `Authorization: Bearer <controller-token>` and JSON fields `readingId`, `deviceId`, `sectionId`, `sensorId`, `weightGrams`, `stable`, `sequence` and `measuredAt`. Keep the original payload until a `201` or replay `200` arrives. After a timeout, resend the same message ID, sequence, UTC timestamp and measurement. Recover missing sequences in order. A successful `queued` receipt acknowledges database persistence. The harness discards an acknowledgement body, replays the original serialized payload after a backend restart, and checks that an injected processing failure still leaves the accepted reading recoverable. TAP diagnostics show request and receipt examples without the bearer token.
+
+For the physical bench test, isolate one section, calibrate the load cell, provision the logical sensor, and verify stable readings against known masses before attempting the same lifecycle. Test lost acknowledgements, network interruption, and power loss with the real Arduino journal and sequence counter. Confirm stability and sampling, clock and delivery limits, and stream recovery rules with the hardware team. The harness leaves live triggering disabled. A multi-sensor progress protocol remains provisional and requires team approval.
+
+#### Interactive hardware simulator
+
+Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies the two existing migrations only to its simulator database.
+
+```powershell
+$env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')
+$simCompose = @('compose', '-p', 'smart-bookshelf-simulator', '-f', 'software/database/docker-compose.test.yml')
+docker @simCompose up -d --wait postgres
+if ($LASTEXITCODE -ne 0) { throw 'Disposable simulator database did not start.' }
+$binding = docker @simCompose port postgres 5432
+if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:([0-9]+)$' -or $Matches[1] -eq '5432') {
+    throw 'Expected a separate PostgreSQL loopback port.'
+}
+$simDbPort = $Matches[1]
+docker @simCompose exec -T postgres createdb -U bookshelf_test smart_bookshelf_test_simulator
+if ($LASTEXITCODE -ne 0) { throw 'Could not create the simulator database.' }
+$env:SMART_BOOKSHELF_SIM_DATABASE_URL = "postgresql://bookshelf_test:$($env:SMART_BOOKSHELF_TEST_PASSWORD)@127.0.0.1:$simDbPort/smart_bookshelf_test_simulator"
+$env:SMART_BOOKSHELF_SIMULATOR = '1'
+$env:SMART_BOOKSHELF_SIM_PORT = '3000'
+$previousDatabaseUrl = $env:DATABASE_URL
+Push-Location software/backend
+try {
+    $env:DATABASE_URL = $env:SMART_BOOKSHELF_SIM_DATABASE_URL
+    & .\node_modules\.bin\prisma.cmd migrate deploy
+    if ($LASTEXITCODE -ne 0) { throw 'Simulator migration failed.' }
+    node scripts/hardware-simulator.js
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+    Pop-Location
+}
+```
+
+In the simulator terminal, enter `status`, `remove A`, `remove B`, `return A`, and `status` to reproduce the 950 g baseline with one open borrowing. Use `remove A B` or `return A B` when both copies can make the requested movement. `weight 950` sets the sensor total independently of which books are virtually present. It establishes an offset that carries forward when books move. Set `weight` to the sum of virtually present copies to clear that offset. Terminal output separates physical simulation, accepted sensor observations, and database-inferred copy status. Only the documented sensor payload reaches the backend.
+
+`retry` resends exactly the pending payload after an uncertain delivery. Until a valid receipt arrives, the simulator holds the sequence and the proposed physical change. A validation rejection leaves the prior state unchanged. `process` attempts queued processing again without another reading. Unresolved events still block subsequent processing. The simulated controller holds its pending request in memory for the session. The hardware team still needs to validate persistent counters and journal recovery on Arduino.
+
+For frontend development, use the base URL printed at startup, ordinarily `http://127.0.0.1:3000/api/v1`. The current React shell has no API client or base URL setting. A client can use the existing books, copies, bookcases, sections, and copy-location reads at that base. The simulator allows those browser requests from the local Vite origins `http://localhost:5173` and `http://127.0.0.1:5173`. Locate requires a provisioned LED, which this weight fixture does not include. Borrower confirmation, pending-borrowing and history APIs remain Phase 5 work. To inspect the running API from a second PowerShell window:
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:3000/api/v1/books'
+```
+
+Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
+
+```powershell
+docker @simCompose down
+Remove-Item Env:SMART_BOOKSHELF_SIMULATOR, Env:SMART_BOOKSHELF_SIM_PORT, Env:SMART_BOOKSHELF_SIM_DATABASE_URL, Env:SMART_BOOKSHELF_TEST_PASSWORD
+```
+
+Use the integration-test database setup below to run `node --test --test-concurrency=1 tests/integration/hardware-simulator.test.js` from `software/backend`. Run the test serially with the other database write suites.
 
 From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
 

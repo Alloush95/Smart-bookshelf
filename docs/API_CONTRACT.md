@@ -213,7 +213,7 @@ Hardware messages go through the shared backend. **HTTP and MQTT over TLS are pr
 
 | Proposed operation | Access | Purpose |
 |---|---|---|
-| `POST /devices/{deviceId}/readings` | Device-authenticated | Submit a stable section weight reading. |
+| `POST /devices/{deviceId}/readings` | Device-authenticated | Persist a weight-sensor submission and report its processing disposition. |
 | `POST /devices/{deviceId}/heartbeat` | Device-authenticated | Report device liveness and firmware/device health. |
 | `GET /devices/{deviceId}/commands` | Device-authenticated | Poll pending commands if required by the selected transport. |
 | `POST /devices/{deviceId}/commands/{commandId}/ack` | Device-authenticated | Acknowledge command result when using HTTP. |
@@ -231,7 +231,120 @@ Hardware messages go through the shared backend. **HTTP and MQTT over TLS are pr
 }
 ```
 
-Every section reading comes from its one assigned weight sensor. The backend compares stable readings to the section baseline and evaluates differences against individual active copy weights and combinations of registered weights. A reading identifies a possible weight event, not by itself proof of a copy's identity. Sequence/reading IDs support deduplication.
+Every section reading comes from its one assigned weight sensor. The planned matching workflow compares stable readings to a verified baseline and evaluates individual registered weights and combinations. A reading identifies a possible weight event and provides no copy identity by itself.
+
+### Phase 4 weight-reading ingestion
+
+The HTTP request, bounds, ordering and receipt below are provisional pending hardware-team confirmation. Send the controller bearer token and JSON to `POST /api/v1/devices/{deviceId}/readings`. The path and body UUID must identify the same active logical weight sensor. The submitted `sectionId` and `sensorId` must match its live provisioning. The message and sensor identifiers use 1–128 characters, starting with an ASCII letter or digit and allowing letters, digits, dot, underscore, colon and hyphen thereafter. All fields in the request example above are required. Unknown fields are rejected.
+
+- `weightGrams` is a nonnegative plain JSON decimal literal with up to three fractional digits and nine whole-number digits, without an exponent. The service validates the original literal and persists the exact decimal. `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` sets the inclusive capacity in that format. It defaults to `20000` grams for local testing. These values are provisional software settings. Capacity and precision for physical hardware require calibration.
+- `readingId` in the request is an opaque hardware message ID and is stored as `deviceMessageId`. The server generates an independent UUID for the persisted reading. `sequence` is a plain nonnegative JSON safe integer, stored as PostgreSQL BigInt. The first accepted reading for a logical device may start at any valid sequence. Later new submissions must be contiguous, including unstable or review-required readings. A gap or reuse of a sequence with a different message is rejected before persistence.
+- `measuredAt` uses UTC with a trailing `Z` and up to three fractional-second digits. `receivedAt` is the server receipt time. The provisional window includes reports up to 120 seconds old and 5 seconds ahead. A structurally valid new message outside that window, or older than the last trustworthy sensor timestamp or current section observation, is stored as `review_required`. It consumes its sequence, leaves the last trustworthy observation and baseline intact, and sets `requiresReconciliation`. A later trustworthy observation may refresh the observed weight while reconciliation is still required. Equal timestamps are allowed when sequence advances.
+- A timely, ordered stable reading is `queued` and updates the latest measured section weight and its timestamp. A timely, ordered unstable reading is `ignored` and leaves that measurement unchanged. A timely stable reading during active registration is retained as `review_required` and leaves the observation and baseline unchanged. Active registration alone does not set the reconciliation flag. Registration readings must be explicitly classified before future processing.
+
+`201 Created` returns the durable receipt:
+
+```json
+{
+  "readingId": "55555555-5555-4555-8555-555555555555",
+  "deviceMessageId": "device-01-1042",
+  "processingStatus": "queued",
+  "receivedAt": "2026-12-10T12:00:00.250Z"
+}
+```
+
+An identical, still-authorized retry returns `200 OK` with the original UUID and receipt timestamp and the current processing status, even after the freshness window. Resend the original payload after a timeout or temporary failure. Persist unacknowledged messages and the sequence counter across reboot, and resend missing messages before newer messages. There is no automatic stream reset or production reconciliation endpoint. If continuity cannot be restored, stop the stream and arrange controlled reconciliation. This ingestion step leaves the verified baseline, heartbeat, inventory, and borrowing state unchanged. It creates no events or confirmed associations.
+
+| HTTP status | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Malformed UUID, body, timestamp, weight, or sequence. Includes over-capacity weight. |
+| 401 | `DEVICE_UNAUTHENTICATED` | Missing or invalid bearer credential. |
+| 403 | `DEVICE_FORBIDDEN`, `DEVICE_TYPE_UNSUPPORTED` | Device outside controller scope or ineligible device type. |
+| 404 | `DEVICE_NOT_FOUND` | An authorized device is missing or retired. |
+| 409 | `DEVICE_ASSIGNMENT_CHANGED`, `SENSOR_NOT_CONFIGURED` | Section or source ID mismatch, or missing configured sensor ID. |
+| 409 | `READING_ID_CONFLICT`, `READING_SEQUENCE_CONFLICT`, `READING_SEQUENCE_GAP` | Conflicting message reuse, sequence already consumed, or missing preceding submission. |
+| 413 | `PAYLOAD_TOO_LARGE` | JSON parser size limit exceeded. |
+| 500 / 503 | `INTERNAL_ERROR` / `SERVICE_UNAVAILABLE` | Unexpected backend failure, temporary database unavailability, or invalid provisioning/capacity configuration. |
+
+An accepted `review_required` receipt is durable evidence for review. A rejected request creates no reading.
+
+The controlled HTTP integration harness sends the existing authenticated payload through the reading endpoint, restarts the test HTTP backend with PostgreSQL intact, and explicitly invokes the internal queue. For a test-only verified 1,400 g baseline and available 350 g, 450 g and 600 g copies, readings 41–43 at 1,050 g, 600 g and 950 g produce two removals and one return. The 350 g copy ends available with a `returned_unconfirmed` borrowing. The 450 g copy has an open `awaiting_borrower_name` borrowing and the 600 g copy remains available. The final baseline is 950 g. The harness verifies the receipts, database records and inventory reads. See [running the HTTP integration harness](../software/backend/README.md#controlled-http-integration-harness).
+
+The harness simulates discarding an acknowledgement and replaying the original controller payload. It tests HTTP and database behavior. Arduino power-loss durability, calibrated stability and cross-sensor progress remain unverified. A progress marker is a proposal pending team confirmation. Live ingestion does not invoke queue processing.
+
+The [interactive hardware simulator](../software/backend/README.md#interactive-hardware-simulator) serves the same API on loopback with a disposable database. Terminal commands generate simulated total weights and submit the existing authenticated payload without copy identities. The simulator invokes the internal queue after a valid receipt. Simulated physical presence and the database’s matching decision are shown separately. Ordinary server startup and real-hardware ingestion are unchanged.
+
+### Phase 4 internal weight-change classification
+
+The backend has a read-only internal classifier. Ingestion does not call it. It compares a selected persisted stable `queued` reading against the verified baseline, independently of the section's latest observed weight. The baseline must have complete verification metadata, agree with its stable source reading in weight and time, and come from the same currently assigned sensor and section. A `review_required` baseline needs completed registration evidence with a matching after-reading and weight. When the baseline is linked to a weight event, the event must be resolved and have corresponding copy associations and borrowing history.
+
+The classifier returns `no_change`, `possible_removal`, `possible_return`, or `blocked` with an internal reason. It blocks sections with a missing or invalid baseline, reconciliation required, an active registration, or an unresolved weight event. It also checks reading assignment, status, registration linkage, earlier queued or review-required readings, and persisted sequence and timestamp continuity. It does not expire an already-queued reading based on current wall-clock age.
+
+The signed delta is calculated with exact decimal arithmetic. An absolute delta at or below `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` is `no_change`; larger negative and positive deltas are `possible_removal` and `possible_return` respectively. The default `5` grams is provisional and separate from any future copy matching tolerance. The classifier preserves the baseline across small changes and does not consume any reading. It identifies no copy and makes no lifecycle updates.
+
+Future processing must evaluate these gates again in the section-first transaction that creates events and applies any changes. The classifier's result is relative to that transaction's view. Registration remains separate and uses `afterWeightGrams - beforeWeightGrams` to determine a new copy's registered weight.
+
+### Phase 4 internal candidate matching
+
+The read-only matcher calls the verified-baseline classifier in the same Prisma transaction. Only `possible_removal` and `possible_return` enter candidate search. No new HTTP route invokes this service. The target is the absolute signed delta from the selected persisted reading.
+
+- Removal candidates are available physical copies assigned to the detecting section, with positive finite registered weights and no open borrowing. Inconsistent copy and loan state blocks the request.
+- Return candidates are all physical copies with consistent open pending or confirmed borrowings across the installation. A candidate's copy assignment must agree with the section of its resolved removal event. Section-local, foreign, and mixed-section combinations compete in the same search. A single foreign or mixed combination is a suspected wrong-section return and requires review. A local candidate qualifies for future resolution only if it is the sole match in the complete search.
+- `SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS` uses nonnegative plain decimal grams with up to three fractional digits and nine whole-number digits, with a provisional default of 5 g. It is separate from the noise threshold. A combination matches when the absolute difference from the target is at most this tolerance. The search uses exact stored weights without rounding them to the tolerance's precision.
+- Copy UUIDs determine search order. Each nonempty subset uses each physical ID at most once. Limits are provisionally 24 eligible copies, 100,000 explored states, and 64 retained combinations. Exceeding any limit yields `search_limit_exceeded` with `searchComplete: false`. Any retained combinations are partial evidence and must not be used for automatic resolution or presented as a complete candidate list.
+
+For an 800 g removal with registered weights of 350, 450, and 600 g, the 350 + 450 g pair is unique. If the third copy weighs 800 g, it competes with the pair and the result is ambiguous. Equal-weight copies remain separate candidates even for the same title. A complete search with no matching combination returns `unmatched`. Weight evidence by itself does not verify physical identity.
+
+The internal result includes candidate copy UUIDs, total registered grams, and absolute difference from the target. For return matches it indicates local, foreign, or mixed-section membership. The atomic resolvers validate inventory and loans again before confirming copy associations and committing a unique removal or a sole local return. A complete ambiguous removal can map to `awaiting_candidate_selection`. Ambiguous returns, suspected wrong-section returns, and incomplete searches require `awaiting_admin_resolution`. A complete unmatched significant change can map to `unmatched`. A blocked gate alone does not establish a weight event.
+
+### Phase 4 internal unique-removal resolution
+
+The internal resolver accepts a section and persisted reading ID. It runs the existing matcher inside one Prisma transaction. A complete, unique removal creates one resolved event, its confirmed copy associations, and one pending borrowing per matched physical copy. Each matched copy moves from `available` to `awaiting_borrower_name`. Borrower names, confirmation timestamps, and return fields start null. The event stores the sole candidate combination as a list of physical copy summaries with `copyId`, `bookId`, and `title`. Confirmed associations are separate rows.
+
+The event records the verified baseline as the previous weight and the selected reading as its current weight. `removedAt` uses that reading's measurement time. The server uses one resolution timestamp for `detectedAt`, `resolvedAt`, and `baselineVerifiedAt`. It defers a future-skewed reading until that timestamp can be at or after both measurement and receipt. The selected reading becomes `processed`, and the verified baseline uses its actual weight and reading ID. A newer stable observation remains intact.
+
+The transaction locks the section, active sensor, selected reading, all copies in the section by UUID, then their borrowing rows by UUID. It runs matching after obtaining those locks and rechecks the winning copies before writing. Busy inventory locks defer resolution without waiting, including when a concurrent Locate request holds a copy lock. Future registration, borrowing, and inventory writers must use the same section-first protocol. Future moves must lock both sections in consistent UUID order before inventory. Required mutation failures roll back the entire transaction.
+
+The reading's unique event relationship and the existing copy and borrowing uniqueness rules prevent duplicate writes. A retry of a consistent resolved removal returns `already_resolved` with its original event and copy IDs. Inconsistent history is blocked. Ambiguous, unmatched, incomplete, and blocked removal results leave records unchanged. The service is internal and live ingestion does not call it.
+
+### Phase 4 internal unique original-section return resolution
+
+The return resolver runs the existing classifier and matcher inside one Prisma transaction. It applies only a complete, unique local combination. Each winning copy must still be assigned to the detecting section and have exactly one eligible open borrowing with the matching lifecycle state. The original removal must be resolved, belong to that same section, and have a confirmed association for the physical copy. The installation-wide lookup also treats missing confirmed removal associations on candidate loans as inconsistent inventory. Foreign-only, mixed-section, ambiguous, unmatched, and incomplete results leave records unchanged. Weight provides candidate evidence and cannot verify physical identity.
+
+The transaction writes one resolved return event and one confirmed copy association per matched copy. It closes the existing confirmed loans as `returned` and pending loans as `returned_unconfirmed`. It preserves borrower names, removal and confirmation times, original removal events, and copy assignments. A combination may contain both loan types. The copies become `available`, the reading becomes `processed`, and the verified baseline advances to the selected measured weight. The latest observed weight and timestamp stay intact.
+
+`returnedAt` uses measurement time and must be at or after removal and, for a confirmed loan, confirmation. An earlier time blocks resolution. Event and baseline verification timestamps use server resolution time. A future-skewed reading defers until verification time can be at or after measurement and receipt. Failure rolls back the full operation. A consistent retry uses the original `returnEventId` relationships and returns `already_resolved` without closing a newer borrowing or changing the baseline.
+
+Both resolvers acquire the same transaction-scoped PostgreSQL advisory lock before section, sensor, reading, and local inventory locks. The lock prevents a removal or return in another section from changing the eligible loan set during matching. For a unique local return, direct and queue-driven resolution both acquire the other section locks without waiting and apply the foreign evidence checks below. Advisory contention is bounded, and busy local copy or borrowing locks defer without waiting, including locks held by Locate. Unrelated inventory reads and ordinary ingestion do not acquire this advisory lock. Future borrower confirmation, registration, candidate selection, or administrative writes that can affect detection eligibility must take the same advisory lock before section locks and follow the existing lock order.
+
+Serializing these writes does not establish physical sequence across sensors. An unresolved or not-yet-processed removal elsewhere could add a plausible candidate after a return is matched. Keep live processing disabled until that condition is addressed or conservatively handled. The matching limits and calibration thresholds remain provisional.
+
+### Phase 4 internal unresolved event persistence
+
+`recordUnresolvedWeightEvent` runs the classifier and matcher under the same advisory and section-first locks as removal and return resolution. It records a significant eligible reading according to its match result:
+
+| Match result | Stored resolution status |
+|---|---|
+| Complete ambiguous removal | `awaiting_candidate_selection` |
+| Complete unmatched removal or return | `unmatched` |
+| Ambiguous return, or a sole foreign or mixed-section return | `awaiting_admin_resolution` |
+| Incomplete search in either direction | `awaiting_admin_resolution` |
+
+The event stores the verified baseline, the selected reading's measured weight, and the exact signed delta. `detectedAt` uses server time at or after measurement and receipt. A future-skewed reading defers until then. `resolvedAt` is null. Complete candidate lists retain deterministic nested arrays of physical copy summaries with `copyId`, `bookId`, and `title`. Return summaries add `originalSectionId` for internal review. The event's `sectionId` is the detecting section. Unmatched and incomplete searches record an empty array. Incomplete searches never expose a partial list for selection. The schema has no separate review-reason field. Specific search-limit reasons are not durable.
+
+Recording an event marks its source reading `processed`, meaning detection is complete and the event is durable. Resolution is tracked separately by the event status. No confirmed associations, inventory changes, loan changes, baseline advancement, or observation changes occur. A consistent replay returns `already_recorded` with the original event ID and status. Replays preserve candidate evidence and timestamps. Unique matches, insignificant changes, and blocked conditions leave records unchanged. Baseline, inventory, and continuity problems must be addressed before matching can proceed.
+
+Later readings can still queue and update the latest trustworthy observation. The unresolved event blocks normal matching against the held baseline. Fresh writes through direct resolvers and the queue also reject unanchored processed evidence and queued evidence from another sensor assignment. Public candidate selection is Phase 5. Administrative resolution and reconciliation are Phase 6.
+
+### Phase 4 internal ordered queue processing
+
+The backend explicitly invokes `processWeightQueue` in controlled runs. It accepts a list of 1–100 section UUIDs and a successful-reading budget of 1–100 (default 20). It visits unique section IDs in UUID order and selects the earliest queued sequence from the active sensor under lock. A queued reading from another assignment blocks the stream. Each processed reading commits independently. The summary contains committed dispositions and per-section blocked, deferred or failed outcomes. `drained` means the selected streams had no eligible queued work left when checked, `stalled` means at least one stream stopped without reaching the budget, and `budget_exhausted` makes no claim about remaining work. Each stopped section gets one attempt per invocation after its last successful reading.
+
+Stable changes within the noise tolerance are marked `processed` without creating events or changing copies, loans, the verified baseline, or the latest observation. A 750 g baseline therefore yields no change at 748 g and 746 g, followed by a −10 g change at 740 g with the provisional 5 g tolerance. Complete unique matches use the existing atomic resolution paths. Ambiguous, unmatched, wrong-section and incomplete results use the existing unresolved event path. An unresolved event stops its section and leaves later readings queued. Active registration and unsafe baseline or sequence provenance block ordinary processing. Safe replay requires an operator-verified anchor covering any earlier meaningful processed reading, current sensor provenance, continuity and no outstanding reconciliation or unresolved event. The processor preserves the reconciliation flag. Keep the noise tolerance fixed for a backlog because no-change history stores the disposition as `processed` without a separate reason.
+
+For a complete unique local return, the resolver holds the shared resolution advisory lock and takes the remaining section locks in UUID order without waiting. It then checks for foreign unresolved removals, queued readings, unreviewed evidence, populated sections without an active sensor, unsafe baselines or registration in active foreign streams, and processed evidence beyond their verified anchors. It treats pending foreign evidence as relevant regardless of timestamps. Contention or a safety blocker defers the return and leaves the reading queued. Ingestion shares the section lock, so the committing transaction sees evidence committed before the lock was acquired and holds out concurrent ingestion through commit. Future writers that alter section assignments, loans, inventory or baseline provenance must coordinate with these locks.
+
+The gate covers evidence already in PostgreSQL. Cross-sensor physical order still needs team-approved clock uncertainty, durable sequence and device-restart rules, delayed delivery and gap recovery, and a trustworthy per-sensor progress bound before automatic live processing. Neither the reading endpoint nor a worker invokes this service.
 
 ```json
 {

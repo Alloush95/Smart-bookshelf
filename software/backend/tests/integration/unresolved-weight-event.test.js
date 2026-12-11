@@ -1,0 +1,331 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { after, afterEach, before, beforeEach, test } from 'node:test';
+import { matchQueuedWeightReading } from '../../src/services/weight-matching.service.js';
+import { recordUnresolvedWeightEvent, resolveUniqueRemoval } from '../../src/services/weight-resolution.service.js';
+import {
+  connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
+} from './test-database.js';
+
+const guard = await verifyTestDatabase();
+process.env.DATABASE_URL = testUrlString;
+const id = (n) => `7c000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const local = id(3), foreign = id(4), bookId = id(9), adminId = id(10);
+const sections = [local, foreign];
+const baselineAt = new Date('2026-01-02T03:04:05.000Z');
+const token = randomBytes(32).toString('hex');
+process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = JSON.stringify([{
+  tokenDigest: createHash('sha256').update(token).digest('hex'), deviceIds: [id(5), id(6)],
+}]);
+const { app } = await import('../../src/app.js');
+const { prisma, disconnectDatabase } = await import('../../src/config/database.js');
+let http;
+
+function readingData(sectionId, sequence, weightGrams, extra = {}) {
+  const measuredAt = new Date(baselineAt.getTime() + (sequence - 10) * 1000);
+  return {
+    deviceId: sectionId === local ? id(5) : id(6), sectionId, sensorId: sectionId === local ? 'scale-a' : 'scale-b',
+    deviceMessageId: `reading-${sequence}`, weightGrams, stable: true,
+    sequence: BigInt(sequence), measuredAt, receivedAt: measuredAt, processingStatus: 'queued', ...extra,
+  };
+}
+
+function addReading(sectionId, sequence, grams, extra) {
+  return prisma.weightReading.create({ data: readingData(sectionId, sequence, grams, extra) });
+}
+
+function addCopy(n, registeredWeight, sectionId = local) {
+  return prisma.bookCopy.create({ data: { copyId: id(n), bookId, sectionId, registeredWeight } });
+}
+
+function options(reading, extra) {
+  return { sectionId: reading.sectionId, readingId: reading.readingId,
+    noiseToleranceGrams: '5', matchingToleranceGrams: '5', ...extra };
+}
+
+const record = (reading, extra) => recordUnresolvedWeightEvent(options(reading, extra));
+
+async function remove(sectionId, weightGrams) {
+  const reading = await addReading(sectionId, 11, weightGrams);
+  assert.equal((await resolveUniqueRemoval(options(reading))).outcome, 'resolved');
+}
+
+before(async () => {
+  http = app.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+});
+
+beforeEach(async () => {
+  await prisma.$transaction(async (tx) => {
+    await tx.bookcase.create({ data: { bookcaseId: id(1), name: 'Unresolved fixtures' } });
+    await tx.shelf.create({ data: { shelfId: id(2), bookcaseId: id(1), shelfNumber: 1 } });
+    await tx.book.create({ data: { bookId, title: 'Review fixture', author: 'Test' } });
+    await tx.admin.create({ data: { adminId, email: 'unresolved@example.test', passwordHash: 'fixture-only' } });
+    for (const [index, sectionId] of sections.entries()) {
+      await tx.section.create({
+        data: { sectionId, shelfId: id(2), position: index + 1, side: index === 0 ? 'left' : 'right' },
+      });
+      await tx.device.create({ data: {
+        deviceId: id(5 + index), sectionId, type: 'weight_sensor', sensorId: index === 0 ? 'scale-a' : 'scale-b',
+        hardwareAddress: `unresolved-fixture-${index}`,
+      } });
+      await tx.weightReading.create({
+        data: readingData(sectionId, 10, '1500', { readingId: id(7 + index), processingStatus: 'processed' }),
+      });
+      await tx.section.update({ where: { sectionId }, data: {
+        baselineWeightGrams: '1500', baselineReadingId: id(7 + index), baselineVerifiedAt: baselineAt,
+        currentWeightGrams: '1500', weightMeasuredAt: baselineAt, requiresReconciliation: false,
+      } });
+    }
+  });
+});
+
+afterEach(async () => {
+  await prisma.$transaction([
+    prisma.borrowing.deleteMany({ where: { copy: { bookId } } }),
+    prisma.weightEventCopy.deleteMany({ where: { weightEvent: { sectionId: { in: sections } } } }),
+    prisma.weightEvent.deleteMany({ where: { sectionId: { in: sections } } }),
+    prisma.registrationSession.deleteMany({ where: { sectionId: { in: sections } } }),
+    prisma.section.updateMany({ where: { sectionId: { in: sections } }, data: {
+      baselineWeightGrams: null, baselineReadingId: null, baselineVerifiedAt: null, requiresReconciliation: true,
+    } }),
+    prisma.weightReading.deleteMany({ where: { sectionId: { in: sections } } }),
+    prisma.bookCopy.deleteMany({ where: { bookId } }),
+    prisma.device.deleteMany({ where: { sectionId: { in: sections } } }),
+    prisma.section.deleteMany({ where: { sectionId: { in: sections } } }),
+    prisma.shelf.deleteMany({ where: { shelfId: id(2) } }),
+    prisma.bookcase.deleteMany({ where: { bookcaseId: id(1) } }),
+    prisma.book.deleteMany({ where: { bookId } }),
+    prisma.admin.deleteMany({ where: { adminId } }),
+  ]);
+});
+
+after(async () => {
+  try {
+    if (http?.listening) await new Promise((resolve) => http.close(resolve));
+    assert.ok(Object.values(await countApplicationRows(guard)).every((count) => count === 0));
+  } finally {
+    try { await disconnectDatabase(); } finally { await guard.end(); }
+  }
+});
+
+async function assertNoWrite(reading, expected, extra) {
+  const before = await snapshotApplicationRows(guard);
+  assert.deepEqual(await record(reading, extra), expected);
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+}
+
+const candidate = (n, originalSectionId) => ({
+  copyId: id(n), bookId, title: 'Review fixture', ...(originalSectionId && { originalSectionId }),
+});
+
+async function verifyEvent(reading, result, { direction, status, candidates, previous = '1500', delta }, before) {
+  assert.deepEqual(result, { outcome: 'recorded', weightEventId: result.weightEventId, resolutionStatus: status });
+  const event = await prisma.weightEvent.findUniqueOrThrow({ where: { weightEventId: result.weightEventId } });
+  assert.equal(event.readingId, reading.readingId);
+  assert.equal(event.sectionId, reading.sectionId);
+  assert.equal(event.direction, direction);
+  assert.equal(event.resolutionStatus, status);
+  assert.equal(event.previousWeightGrams.toString(), previous);
+  assert.equal(event.currentWeightGrams.toString(), reading.weightGrams.toString());
+  assert.equal(event.deltaWeightGrams.toString(), delta);
+  assert.deepEqual(event.candidateCombinations, candidates);
+  assert.equal(event.resolvedAt, null);
+  assert.ok(event.detectedAt >= reading.measuredAt && event.detectedAt >= reading.receivedAt);
+  assert.deepEqual(await prisma.weightReading.findUnique({ where: { readingId: reading.readingId } }),
+    { ...reading, processingStatus: 'processed' });
+  const after = await snapshotApplicationRows(guard);
+  const withoutReading = (rows) => rows.filter((row) => JSON.parse(row).reading_id !== reading.readingId);
+  const withoutEvent = after.weight_events.filter((row) => JSON.parse(row).weight_event_id !== event.weightEventId);
+  assert.deepEqual({ ...after, weight_events: withoutEvent, weight_readings: withoutReading(after.weight_readings) },
+    { ...before, weight_readings: withoutReading(before.weight_readings) });
+  return event;
+}
+
+test('complete individual-versus-pair ambiguity records all exact physical-copy candidates once', async (t) => {
+  await addCopy(20, '350.125');
+  await addCopy(21, 450);
+  await addCopy(22, '800.125');
+  const reading = await addReading(local, 11, '699.875');
+  await prisma.section.update({ where: { sectionId: local }, data: {
+    currentWeightGrams: 777, weightMeasuredAt: new Date(reading.measuredAt.getTime() + 1000),
+  } });
+  const before = await snapshotApplicationRows(guard);
+  const results = await Promise.all(Array.from({ length: 5 }, () => record(reading)));
+  const result = results.find(({ outcome }) => outcome === 'recorded');
+  const event = await verifyEvent(reading, result, {
+    direction: 'removal', status: 'awaiting_candidate_selection', delta: '-800.125',
+    candidates: [[candidate(20), candidate(21)], [candidate(22)]],
+  }, before);
+  for (const duplicate of results.filter((item) => item !== result)) {
+    assert.deepEqual(duplicate, { ...result, outcome: 'already_recorded' });
+  }
+  await assertNoWrite(reading, { ...result, outcome: 'already_recorded' });
+  const section = await prisma.section.findUniqueOrThrow({ where: { sectionId: local } });
+  assert.equal(section.currentWeightGrams.toString(), '777');
+  assert.equal(section.baselineWeightGrams.toString(), '1500');
+  assert.equal(section.requiresReconciliation, false);
+  t.diagnostic(JSON.stringify({ unresolvedEvidence: event, results, observation: section.currentWeightGrams,
+    baseline: section.baselineWeightGrams }));
+
+  await prisma.weightEvent.update({ where: { weightEventId: result.weightEventId }, data: {
+    candidateCombinations: [[candidate(20)]],
+  } });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'EXISTING_UNRESOLVED_EVENT_INCONSISTENT' });
+});
+
+test('equal-weight copies of one title stay distinct and later HTTP readings queue behind the unresolved event', async (t) => {
+  await addCopy(20, 350);
+  await addCopy(21, 350);
+  const reading = await addReading(local, 11, 1150);
+  const before = await snapshotApplicationRows(guard);
+  const event = await verifyEvent(reading, await record(reading), {
+    direction: 'removal', status: 'awaiting_candidate_selection', delta: '-350',
+    candidates: [[candidate(20)], [candidate(21)]],
+  }, before);
+  t.mock.timers.enable({ apis: ['Date'], now: reading.receivedAt.getTime() + 1000 });
+  const response = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/devices/${id(5)}/readings`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      readingId: 'later-reading', deviceId: id(5), sectionId: local, sensorId: 'scale-a',
+      weightGrams: 800, stable: true, sequence: 12, measuredAt: new Date().toISOString(),
+    }),
+  });
+  assert.equal(response.status, 201);
+  const receipt = await response.json();
+  const later = await prisma.weightReading.findUniqueOrThrow({ where: { readingId: receipt.readingId } });
+  assert.equal(later.processingStatus, 'queued');
+  const section = await prisma.section.findUniqueOrThrow({ where: { sectionId: local } });
+  assert.equal(section.currentWeightGrams.toString(), '800');
+  assert.equal(section.baselineWeightGrams.toString(), '1500');
+  const matched = await prisma.$transaction((transaction) => matchQueuedWeightReading(transaction, options(later)));
+  assert.equal(matched.reason, 'WEIGHT_EVENT_UNRESOLVED');
+  await assertNoWrite(later, { outcome: 'blocked', reason: 'WEIGHT_EVENT_UNRESOLVED' });
+  assert.equal(await prisma.weightEvent.count(), 1);
+  t.diagnostic(JSON.stringify({ unresolvedEvidence: { eventId: event.weightEventId, receipt, blocked: matched.reason } }));
+});
+
+for (const [direction, measured, delta] of [['removal', 1350, '-150'], ['return', 1650, '150']]) {
+  test(`complete unmatched ${direction} records an empty candidate array`, async () => {
+    const reading = await addReading(local, 11, measured);
+    const before = await snapshotApplicationRows(guard);
+    await verifyEvent(reading, await record(reading), {
+      direction, status: 'unmatched', delta, candidates: [],
+    }, before);
+  });
+}
+
+for (const [label, localWeight, foreignWeight, returnedGrams, candidates] of [
+  ['wrong-section', null, 350, 350, [[candidate(21, foreign)]]],
+  ['mixed-section', 350, 450, 800, [[candidate(20, local), candidate(21, foreign)]]],
+  ['ambiguous local versus foreign', 350, 352, 350, [[candidate(20, local)], [candidate(21, foreign)]]],
+]) {
+  test(`${label} return persists source section evidence for admin review without changing loans`, async (t) => {
+    if (localWeight) {
+      await addCopy(20, localWeight);
+      await remove(local, 1500 - localWeight);
+    }
+    await addCopy(21, foreignWeight, foreign);
+    await remove(foreign, 1500 - foreignWeight);
+    const previous = 1500 - (localWeight ?? 0);
+    const reading = await addReading(local, localWeight ? 12 : 11, previous + returnedGrams);
+    const before = await snapshotApplicationRows(guard);
+    const event = await verifyEvent(reading, await record(reading), {
+      direction: 'return', status: 'awaiting_admin_resolution', previous: String(previous),
+      delta: String(returnedGrams), candidates,
+    }, before);
+    t.diagnostic(JSON.stringify({ unresolvedEvidence: event }));
+  });
+}
+
+for (const [label, count, measured, limit] of [
+  ['state budget', 24, 250, 'STATE_LIMIT'], ['retained candidate limit', 12, 900, 'COMBINATION_LIMIT'],
+]) {
+  test(`incomplete search at the ${label} retains no selectable candidate evidence`, async () => {
+    await prisma.bookCopy.createMany({ data: Array.from({ length: count }, (_, n) =>
+      ({ copyId: id(30 + n), bookId, sectionId: local, registeredWeight: 100 })) });
+    const reading = await addReading(local, 11, measured);
+    const before = await snapshotApplicationRows(guard);
+    const result = await prisma.$transaction((transaction) => matchQueuedWeightReading(transaction, options(reading)));
+    assert.equal(result.reason, limit);
+    if (limit === 'COMBINATION_LIMIT') assert.equal(result.combinations.length, 64);
+    await verifyEvent(reading, await record(reading), {
+      direction: 'removal', status: 'awaiting_admin_resolution', delta: String(measured - 1500), candidates: [],
+    }, before);
+  });
+}
+
+test('invalid configuration, baseline, registration, reading order and insignificant changes block without writes', async () => {
+  const reading = await addReading(local, 11, 1350);
+  const later = await addReading(local, 12, 1000);
+  await assertNoWrite(later, { outcome: 'blocked', reason: 'EARLIER_READING_QUEUED' });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'MATCH_TOLERANCE_INVALID' }, { matchingToleranceGrams: '-1' });
+  await prisma.section.update({ where: { sectionId: local }, data: {
+    baselineWeightGrams: null, baselineVerifiedAt: null, baselineReadingId: null, requiresReconciliation: true,
+  } });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'BASELINE_MISSING' });
+  await prisma.section.update({ where: { sectionId: local }, data: {
+    baselineWeightGrams: 1499, baselineVerifiedAt: baselineAt, baselineReadingId: id(7), requiresReconciliation: false,
+  } });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'BASELINE_INVALID' });
+  await prisma.section.update({ where: { sectionId: local }, data: { baselineWeightGrams: 1500 } });
+  const registration = await prisma.registrationSession.create({ data: { sectionId: local, adminId, bookId } });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'REGISTRATION_ACTIVE' });
+  await prisma.registrationSession.delete({ where: { registrationId: registration.registrationId } });
+  await prisma.weightReading.update({ where: { readingId: reading.readingId }, data: { weightGrams: 1496 } });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'NO_MEANINGFUL_CHANGE' });
+});
+
+test('inconsistent inventory and valid unique matches are not recorded as unresolved candidates', async () => {
+  const copy = await addCopy(20, 350);
+  const reading = await addReading(local, 11, 1150);
+  await assertNoWrite(reading, { outcome: 'deferred', reason: 'UNIQUE_MATCH_REQUIRES_RESOLUTION' });
+  await prisma.bookCopy.update({ where: { copyId: copy.copyId }, data: { status: 'borrowed' } });
+  await assertNoWrite(reading, { outcome: 'blocked', reason: 'INVENTORY_INCONSISTENT' });
+});
+
+test('future-skewed measurement defers until server time can record it', async (t) => {
+  const reading = await addReading(local, 11, 1350, { receivedAt: baselineAt });
+  t.mock.timers.enable({ apis: ['Date'], now: baselineAt });
+  await assertNoWrite(reading, { outcome: 'deferred', reason: 'READING_TIME_NOT_REACHED' });
+  t.mock.timers.setTime(reading.measuredAt.getTime());
+  const result = await record(reading);
+  assert.equal(result.outcome, 'recorded');
+  const event = await prisma.weightEvent.findUniqueOrThrow({ where: { weightEventId: result.weightEventId } });
+  assert.deepEqual(event.detectedAt, reading.measuredAt);
+});
+
+test('advisory lock contention defers safely', async () => {
+  const reading = await addReading(local, 11, 1350);
+  const client = await connectClient(testUrlString);
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(170024, 5)');
+    await assertNoWrite(reading, { outcome: 'deferred', reason: 'RESOLUTION_LOCK_BUSY' });
+  } finally {
+    await client.query('ROLLBACK');
+    await client.end();
+  }
+});
+
+test('a late reading update failure rolls back the newly created unresolved event', async () => {
+  const reading = await addReading(local, 11, 1350);
+  const before = await snapshotApplicationRows(guard);
+  const client = await connectClient(testUrlString);
+  try {
+    await client.query(`
+      ALTER TABLE weight_readings ADD CONSTRAINT unresolved_test_reject_processing
+      CHECK (device_message_id <> 'reading-11' OR processing_status <> 'processed') NOT VALID
+    `);
+    try {
+      await assert.rejects(record(reading), /unresolved_test_reject_processing/);
+      assert.deepEqual(await snapshotApplicationRows(guard), before);
+    } finally {
+      await client.query('ALTER TABLE weight_readings DROP CONSTRAINT unresolved_test_reject_processing');
+    }
+  } finally {
+    await client.end();
+  }
+  assert.equal((await record(reading)).outcome, 'recorded');
+});

@@ -2,10 +2,11 @@ import express from 'express';
 import inventoryRoutes from './routes/inventory.routes.js';
 import { createDeviceRouter } from './routes/device.routes.js';
 import { errorHandler, sendError } from './middleware/error-handler.js';
+import { captureReadingNumbers } from './services/weight-reading.service.js';
 
 export const app = express();
 
-app.use(express.json());
+app.use(express.json({ reviver: captureReadingNumbers }));
 
 app.get('/api/health', (request, response) => {
   response.status(200).json({
