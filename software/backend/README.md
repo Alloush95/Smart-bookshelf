@@ -458,7 +458,7 @@ Refresh pending, detail or history, and affected inventory after a mutation or r
 
 Open `GET /api/v1/events` and enter `remove A` in the simulator. The stream returns `200` with `text/event-stream; charset=utf-8` and `Cache-Control: no-store, no-transform`. It starts with a connection comment and `retry: 3000`, then sends a keep-alive comment every 15 seconds. A new unique removal emits one `borrowing.pending` frame per new loan, after commit, with only `borrowingId`, `copyId`, and `weightEventId`. These settings are initial tuning values. Streams share one heartbeat timer and are capped at 32 per process. Busy streams return `429`; backpressured clients are disconnected. The backend and simulator close subscriptions on shutdown before draining HTTP and disconnecting Prisma.
 
-For browser integration, use one application-scoped subscription. Have `refreshFromRest` fetch the pending feed and affected inventory. Call `refresh()` after successful mutations as well:
+For browser integration, use one application-scoped subscription. Have `refreshFromRest` fetch the pending feed, affected borrowing details or history, and relevant inventory. Call `refresh()` after successful mutations as well.
 
 ```js
 const stream = new EventSource('http://127.0.0.1:3000/api/v1/events');
@@ -484,6 +484,7 @@ async function refresh() {
 
 stream.addEventListener('open', refresh);
 stream.addEventListener('borrowing.pending', refresh);
+stream.addEventListener('borrowing.confirmed', refresh);
 stream.addEventListener('error', () => markDataStale());
 
 function dispose() {
@@ -492,7 +493,17 @@ function dispose() {
 }
 ```
 
-Each connection and reconnection triggers a fresh REST read. Fresh public candidate selections also emit one `borrowing.pending` frame per new loan after commit with the same payload as automatically resolved unique removals. Refresh pending borrowings and affected inventory for either source. Selection replays, rejected selections, and rolled-back selections are silent. Notifications are best effort and offer no replay. Confirmation, return, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. CORS does not authenticate the stream. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
+Each connection and reconnection triggers a fresh REST read. Fresh public candidate selections also emit one `borrowing.pending` frame per new loan after commit with the same payload as automatically resolved unique removals. Refresh pending borrowings and affected inventory for either source.
+
+A fresh borrower confirmation emits one `borrowing.confirmed` frame after the loan and copy commit as borrowed. The public frame contains only the borrowing and copy IDs.
+
+```text
+event: borrowing.confirmed
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
+
+```
+
+Use the event as an invalidation hint to refresh pending borrowings, affected borrowing details or history, and relevant inventory. PostgreSQL and REST remain authoritative. Selection and confirmation replays, rejected requests, and rolled-back transactions are silent. Notifications are best effort and offer no replay. Return, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
 
 Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
 

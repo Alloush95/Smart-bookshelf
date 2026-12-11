@@ -531,14 +531,23 @@ For the implemented REST workflow, refresh pending borrowings, details or histor
 | Event | When | Minimum data |
 |---|---|---|
 | `borrowing.pending` | Implemented. One notification per newly created pending borrowing after an automatically resolved unique removal or a fresh public candidate selection commits. | `borrowingId`, `copyId`, `weightEventId` |
+| `borrowing.confirmed` | Implemented. One notification after borrower confirmation commits the transition from `awaiting_borrower_name` to `borrowed`. | `borrowingId`, `copyId` |
 
-Refresh pending borrowings and relevant inventory when this event arrives from either workflow. Selection replays, rejected or rolled-back selections, confirmations, returns, unresolved outcomes, and no-change readings emit no notifications. Later notification proposals include `removal.detected`, `borrowing.confirmed`, `copy.returned`, `weight-event.resolution-required`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
+On `borrowing.pending`, refresh pending borrowings and relevant inventory. On `borrowing.confirmed`, refresh pending borrowings, the affected borrowing details or history, and relevant inventory. Treat the notifications as invalidation hints and read the current state from REST. The confirmation event contains only the two IDs. Selection and confirmation replays, rejected requests, rolled-back operations, returns, unresolved outcomes, and no-change readings remain silent.
+
+Later notification proposals include `removal.detected`, `copy.returned`, `weight-event.resolution-required`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
 
 Example SSE frame:
 
 ```text
 event: borrowing.pending
 data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","weightEventId":"weight-event-uuid"}
+
+```
+
+```text
+event: borrowing.confirmed
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
 
 ```
 

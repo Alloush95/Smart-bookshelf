@@ -7,7 +7,7 @@ import { afterEach, test } from 'node:test';
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testDatabase, testUrlString, verifyTestDatabase,
 } from './test-database.js';
-import { assertEventHandshake, openEventStream, readPendingEvent } from './event-stream.js';
+import { assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent } from './event-stream.js';
 
 const script = new URL('../../scripts/hardware-simulator.js', import.meta.url);
 const empty = async (client) => assert.ok(Object.values(await countApplicationRows(client)).every((count) => count === 0));
@@ -371,6 +371,7 @@ test('a selected ambiguity can be confirmed through HTTP before a later simulate
     const confirmPath = `/borrowings/${loan.borrowingId}/confirm`;
     await preflight(fixture, confirmPath, { origin: loopbackVite });
     const confirmation = await frontendPost(fixture, confirmPath, { borrowerName: 'Alex Fixture' }, 200, loopbackVite);
+    await readConfirmedFrame(stream, confirmation);
     assert.equal(confirmation.lifecycleStatus, 'borrowed');
     assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items, []);
     const returned = await change(cli, 'return B');

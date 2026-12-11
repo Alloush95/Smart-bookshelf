@@ -8,7 +8,7 @@ import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn 
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
-import { assertEventHandshake, openEventStream, readPendingEvent } from './event-stream.js';
+import { assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent } from './event-stream.js';
 
 const guard = await verifyTestDatabase();
 process.env.DATABASE_URL = testUrlString;
@@ -510,7 +510,18 @@ test('confirmation atomically updates the existing loan and copy and supports a 
   const before = await snapshotApplicationRows(guard);
   const borrowerName = 'Łucja 王 فاطمة';
   const request = { borrowerName: `  ${borrowerName}  ` };
-  const response = await confirmation(loan.borrowingId, request);
+  const first = await subscribeWithMockHeartbeat(t);
+  const second = await subscribe(t);
+  const confirming = confirmation(loan.borrowingId, request);
+  const frame = await readConfirmedFrame(first, loan);
+  const copyUrl = `${eventOrigin()}/api/v1/copies/${loan.copyId}`;
+  const [detailAtDelivery, inventoryAtDelivery] = await Promise.all([details(loan.borrowingId), fetch(copyUrl)]);
+  assert.equal(detailAtDelivery.status, 200);
+  assert.equal(detailAtDelivery.body.lifecycleStatus, 'borrowed');
+  assert.equal(inventoryAtDelivery.status, 200);
+  assert.equal((await inventoryAtDelivery.json()).status, 'borrowed');
+  const response = await confirming;
+  assert.equal(await readConfirmedFrame(second, response.body), frame);
   assert.equal(response.status, 200);
   assert.equal(response.cache, 'no-store');
   const confirmedAt = new Date(response.body.confirmedAt);
@@ -535,7 +546,6 @@ test('confirmation atomically updates the existing loan and copy and supports a 
   assert.equal(detail.body.borrowerName, borrowerName);
   assert.equal(detail.body.lifecycleStatus, 'borrowed');
   assert.deepEqual((await history()).items, [detail.body]);
-  const copyUrl = `http://127.0.0.1:${http.address().port}/api/v1/copies/${loan.copyId}`;
   const inventory = await fetch(copyUrl);
   assert.equal(inventory.status, 200);
   assert.equal((await inventory.json()).status, 'borrowed');
@@ -547,16 +557,18 @@ test('confirmation atomically updates the existing loan and copy and supports a 
   assert.equal(returned.body.lifecycleStatus, 'returned');
   assert.equal(returned.body.confirmedAt, response.body.confirmedAt);
   assert.equal(returned.body.borrowerName, borrowerName);
+  await assertStreamQuiet(t, first, second);
   t.diagnostic(JSON.stringify({ confirmationEvidence: {
-    request, response,
+    response, frame,
     before: { lifecycle: loan.lifecycleStatus, copy: copyBefore.status, confirmedAt: loan.confirmedAt },
     after: { lifecycle: loanAfter.lifecycleStatus, copy: copyAfter.status, confirmedAt: loanAfter.confirmedAt },
     returned: returned.body.lifecycleStatus,
   } }));
 });
 
-test('confirmation validates the UUID, JSON shape, Unicode length, controls and query parameters', async () => {
+test('confirmation validates the UUID, JSON shape, Unicode length, controls and query parameters', async (t) => {
   const loan = await createPendingLoan();
+  const stream = await subscribeWithMockHeartbeat(t);
   const before = await snapshotApplicationRows(guard);
   for (const payload of [undefined, [], {}, { borrowerName: 42 }, { borrowerName: '' }, { borrowerName: '   ' },
     { borrowerName: 'x'.repeat(121) }, { borrowerName: '𐐀'.repeat(121) }, { borrowerName: 'A\u0000B' },
@@ -569,18 +581,22 @@ test('confirmation validates the UUID, JSON shape, Unicode length, controls and 
   assertConfirmationError(await confirmation('bad-id', { borrowerName: 'Alex' }), 400, 'VALIDATION_ERROR');
   assertConfirmationError(await confirmation(id(99), { borrowerName: 'Alex' }), 404, 'BORROWING_NOT_FOUND');
   assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await assertStreamQuiet(t, stream);
 });
 
-test('concurrent identical confirmations are idempotent and conflicting names have one winner', async () => {
+test('concurrent identical confirmations and competing names each publish once', async (t) => {
   await addCopy(20, 350);
   await addCopy(21, 450);
   assert.equal((await resolve(41, 600)).outcome, 'resolved');
   const [first, second] = await prisma.borrowing.findMany({ orderBy: { copyId: 'asc' } });
+  const stream = await subscribeWithMockHeartbeat(t);
   const identical = await Promise.all([' Léa ', 'Léa', 'Léa'].map((borrowerName) =>
     confirmation(first.borrowingId, { borrowerName })));
   assert.equal(identical[0].status, 200);
   assert.ok(identical[0].body.confirmedAt);
   assert.deepEqual(identical, Array(3).fill(identical[0]));
+  await readConfirmedFrame(stream, identical[0].body);
+  await assertStreamQuiet(t, stream);
   const competing = await Promise.all(['Alex', 'Morgan'].map((borrowerName) =>
     confirmation(second.borrowingId, { borrowerName })));
   const winner = competing.find((item) => item.status === 200);
@@ -588,23 +604,31 @@ test('concurrent identical confirmations are idempotent and conflicting names ha
   assertConfirmationError(competing.find((item) => item !== winner), 409, 'BORROWER_NAME_CONFLICT');
   assert.equal((await details(second.borrowingId)).body.borrowerName, winner.body.borrowerName);
   assert.equal(await prisma.borrowing.count(), 2);
+  await readConfirmedFrame(stream, winner.body);
+  await assertStreamQuiet(t, stream);
 });
 
-test('confirmation rejects terminal history and leaves a new loan for the same copy untouched', async () => {
+test('confirmation rejects terminal history and leaves a new loan for the same copy untouched', async (t) => {
   const old = await createPendingLoan();
   assert.equal((await resolve(42, 1400, resolveUniqueReturn, new Date())).outcome, 'resolved');
   const returned = await details(old.borrowingId);
   assert.equal(returned.body.lifecycleStatus, 'returned_unconfirmed');
   assert.equal((await resolve(43, 1050, resolveUniqueRemoval, new Date())).outcome, 'resolved');
   const current = await prisma.borrowing.findFirstOrThrow({ where: { copyId: old.copyId, returnedAt: null } });
+  const stream = await subscribeWithMockHeartbeat(t);
   const before = await snapshotApplicationRows(guard);
   assertConfirmationError(await confirmation(old.borrowingId, { borrowerName: 'Old name' }), 409, 'BORROWING_NOT_CONFIRMABLE');
   assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await assertStreamQuiet(t, stream);
   assert.equal((await confirmation(current.borrowingId, { borrowerName: 'New name' })).status, 200);
+  await readConfirmedFrame(stream, current);
   assert.equal((await resolve(44, 1400, resolveUniqueReturn, new Date())).outcome, 'resolved');
   assert.equal((await details(current.borrowingId)).body.lifecycleStatus, 'returned');
   assert.equal((await resolve(45, 1050, resolveUniqueRemoval, new Date())).outcome, 'resolved');
   const pending = await prisma.borrowing.findFirstOrThrow({ where: { copyId: old.copyId, returnedAt: null } });
+  assert.deepEqual(await readPendingEvent(stream), {
+    borrowingId: pending.borrowingId, copyId: pending.copyId, weightEventId: pending.removalEventId,
+  });
   await prisma.$transaction([
     prisma.borrowing.update({ where: { borrowingId: pending.borrowingId }, data: {
       lifecycleStatus: 'cancelled', cancelledAt: new Date(),
@@ -616,10 +640,12 @@ test('confirmation rejects terminal history and leaves a new loan for the same c
     assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'New name' }), 409, 'BORROWING_NOT_CONFIRMABLE');
   }
   assert.deepEqual(await snapshotApplicationRows(guard), terminal);
+  await assertStreamQuiet(t, stream);
 });
 
-test('confirmation rejects inconsistent copy state, original assignment and removal associations', async () => {
+test('confirmation rejects inconsistent copy state, original assignment and removal associations', async (t) => {
   const loan = await createPendingLoan();
+  const stream = await subscribeWithMockHeartbeat(t);
   async function check() {
     const before = await snapshotApplicationRows(guard);
     assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'Alex' }), 409, 'BORROWING_INCONSISTENT');
@@ -632,10 +658,12 @@ test('confirmation rejects inconsistent copy state, original assignment and remo
   await prisma.bookCopy.update({ where: { copyId: loan.copyId }, data: { sectionId } });
   await prisma.weightEventCopy.deleteMany({ where: { weightEventId: loan.removalEventId } });
   await check();
+  await assertStreamQuiet(t, stream);
 });
 
-test('known earlier and unsafe section evidence blocks confirmation without writes', async () => {
+test('known earlier and unsafe section evidence blocks confirmation without writes', async (t) => {
   const loan = await createPendingLoan();
+  const stream = await subscribeWithMockHeartbeat(t);
   async function deferred() {
     const before = await snapshotApplicationRows(guard);
     assertConfirmationError(await confirmation(loan.borrowingId, { borrowerName: 'Alex' }), 409, 'CONFIRMATION_DEFERRED');
@@ -653,10 +681,12 @@ test('known earlier and unsafe section evidence blocks confirmation without writ
   await prisma.weightReading.delete({ where: { readingId: unresolved.readingId } });
   await prisma.section.update({ where: { sectionId }, data: { requiresReconciliation: true } });
   await deferred();
+  await assertStreamQuiet(t, stream);
 });
 
-test('automatic return wins an actual database lock race against confirmation', async () => {
+test('automatic return wins an actual database lock race against confirmation', async (t) => {
   const loan = await createPendingLoan();
+  const stream = await subscribeWithMockHeartbeat(t);
   const client = await connectClient(testUrlString);
   let returning, confirming;
   async function advisoryLockObserved(granted) {
@@ -683,10 +713,12 @@ test('automatic return wins an actual database lock race against confirmation', 
   assert.equal((await returning).outcome, 'resolved');
   assertConfirmationError(await confirming, 409, 'BORROWING_NOT_CONFIRMABLE');
   assert.equal((await details(loan.borrowingId)).body.lifecycleStatus, 'returned_unconfirmed');
+  await assertStreamQuiet(t, stream);
 });
 
-test('confirmation lock contention is retryable without changing any record', async () => {
+test('confirmation lock contention is retryable without changing any record', async (t) => {
   const loan = await createPendingLoan();
+  const stream = await subscribeWithMockHeartbeat(t);
   const client = await connectClient(testUrlString);
   const before = await snapshotApplicationRows(guard);
   try {
@@ -701,11 +733,15 @@ test('confirmation lock contention is retryable without changing any record', as
     try { await client.query('ROLLBACK'); } finally { await client.end(); }
   }
   assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await assertStreamQuiet(t, stream);
   assert.equal((await confirmation(loan.borrowingId, { borrowerName: 'Alex' })).status, 200);
+  await readConfirmedFrame(stream, loan);
+  await assertStreamQuiet(t, stream);
 });
 
-test('a late database error rolls back both confirmation writes and permits retry', async () => {
+test('a late database error rolls back both confirmation writes and permits retry', async (t) => {
   const loan = await createPendingLoan();
+  const stream = await subscribeWithMockHeartbeat(t);
   const client = await connectClient(testUrlString);
   const before = await snapshotApplicationRows(guard);
   try {
@@ -731,7 +767,11 @@ test('a late database error rolls back both confirmation writes and permits retr
       await client.query('DROP TRIGGER IF EXISTS fail_confirmation_copy ON book_copies; DROP FUNCTION IF EXISTS fail_confirmation_copy();');
     } finally { await client.end(); }
   }
-  assert.equal((await confirmation(loan.borrowingId, { borrowerName: 'Alex' })).status, 200);
+  await assertStreamQuiet(t, stream);
+  const retry = await confirmation(loan.borrowingId, { borrowerName: 'Alex' });
+  assert.equal(retry.status, 200);
+  await readConfirmedFrame(stream, retry.body);
+  await assertStreamQuiet(t, stream);
 });
 
 async function createAmbiguity({ equal = false } = {}) {
@@ -835,6 +875,7 @@ test('single-copy selection publishes once and historical retries remain silent 
   assert.deepEqual(await readPendingEvent(stream), selectionNotifications(chosen.body)[0]);
   assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
   assert.equal((await confirmation(borrowingId, { borrowerName: 'Alex' })).status, 200);
+  await readConfirmedFrame(stream, chosen.body.borrowings[0]);
   assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
   assert.equal((await resolve(42, 700, resolveUniqueReturn, new Date())).outcome, 'resolved');
   assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
@@ -853,7 +894,7 @@ test('single-copy selection publishes once and historical retries remain silent 
   assert.equal((await resolveUniqueRemoval({ sectionId, readingId: ambiguous.readingId })).outcome, 'already_resolved');
   assert.notEqual(reborrow.body.borrowings[0].borrowingId, borrowingId);
   assert.deepEqual(await snapshotApplicationRows(guard), before);
-  await assertSelectionStreamQuiet(t, stream);
+  await assertStreamQuiet(t, stream);
 });
 
 test('selection validates UUIDs, bounded distinct arrays and exact offered sets without publishing', async (t) => {
@@ -877,7 +918,7 @@ test('selection validates UUIDs, bounded distinct arrays and exact offered sets 
     assertSelectionError(await select(eventId, ids), 409, 'SELECTION_NOT_OFFERED');
   }
   assert.deepEqual(await snapshotApplicationRows(guard), before);
-  await assertSelectionStreamQuiet(t, stream);
+  await assertStreamQuiet(t, stream);
 });
 
 test('return, review-only, dismissed and automatically resolved events cannot be selected or publish again', async (t) => {
@@ -897,7 +938,7 @@ test('return, review-only, dismissed and automatically resolved events cannot be
     assertSelectionError(await select(eventId, [id(20)]), 409, 'WEIGHT_EVENT_NOT_SELECTABLE');
   }
   assert.deepEqual(await snapshotApplicationRows(guard), before);
-  await assertSelectionStreamQuiet(t, stream);
+  await assertStreamQuiet(t, stream);
 });
 
 test('selection rejects altered candidate evidence, changed weights, assignments, book identities and open loans', async () => {
@@ -1007,7 +1048,7 @@ test('concurrent identical and competing selections create and publish only the 
   for (const notification of selectionNotifications(winner.body)) {
     assert.deepEqual(await readPendingEvent(stream), notification);
   }
-  await assertSelectionStreamQuiet(t, stream);
+  await assertStreamQuiet(t, stream);
 });
 
 test('selection lock contention and rollback are silent while a successful retry publishes', async (t) => {
@@ -1048,13 +1089,13 @@ test('selection lock contention and rollback are silent while a successful retry
       await client.query('DROP TRIGGER IF EXISTS fail_selection_baseline ON sections; DROP FUNCTION IF EXISTS fail_selection_baseline();');
     } finally { await client.end(); }
   }
-  await assertSelectionStreamQuiet(t, stream);
+  await assertStreamQuiet(t, stream);
   const retry = await apply();
   assert.equal(retry.status, 201);
   for (const notification of selectionNotifications(retry.body)) {
     assert.deepEqual(await readPendingEvent(stream), notification);
   }
-  await assertSelectionStreamQuiet(t, stream);
+  await assertStreamQuiet(t, stream);
 });
 
 const eventOrigin = () => `http://127.0.0.1:${http.address().port}`;
@@ -1070,7 +1111,12 @@ function selectionNotifications({ weightEventId, borrowings }) {
   return borrowings.map(({ borrowingId, copyId }) => ({ borrowingId, copyId, weightEventId }));
 }
 
-async function assertSelectionStreamQuiet(t, ...streams) {
+async function subscribeWithMockHeartbeat(t) {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  return subscribe(t);
+}
+
+async function assertStreamQuiet(t, ...streams) {
   t.mock.timers.tick(15_000);
   for (const stream of streams) assert.equal(await stream.read(), ': keep-alive');
 }
@@ -1098,7 +1144,7 @@ test('multi-copy selection publishes ordered committed IDs to both subscribers',
   assert.deepEqual(notifications, selectionNotifications(response.body));
   assert.deepEqual((await page()).items.map(({ borrowingId }) => borrowingId).sort(),
     notifications.map(({ borrowingId }) => borrowingId).sort());
-  await assertSelectionStreamQuiet(t, first, second);
+  await assertStreamQuiet(t, first, second);
   t.diagnostic(JSON.stringify({ selectionSseEvidence: { response, frames: notifications.map((notification) =>
     `event: borrowing.pending\ndata: ${JSON.stringify(notification)}`) } }));
 });

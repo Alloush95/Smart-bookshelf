@@ -64,6 +64,12 @@ export function publishBorrowingPending({ borrowingId, copyId, weightEventId }) 
   if (Buffer.byteLength(frame) <= maxFrameBytes) broadcast(frame);
 }
 
+export function publishBorrowingConfirmed({ borrowingId, copyId }) {
+  if ([borrowingId, copyId].some((id) => typeof id !== 'string' || !isInventoryId(id))) return;
+  const frame = `event: borrowing.confirmed\ndata: ${JSON.stringify({ borrowingId, copyId })}\n\n`;
+  if (Buffer.byteLength(frame) <= maxFrameBytes) broadcast(frame);
+}
+
 export function closeEventStreams() {
   shuttingDown = true;
   for (const response of subscribers) {

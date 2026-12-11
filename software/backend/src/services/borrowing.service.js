@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client.ts';
 import { isInventoryId } from './inventory.service.js';
+import { publishBorrowingConfirmed } from './event-stream.service.js';
 import { consistentEventReading, hasUnanchoredProcessedReading, validUnresolvedCandidates } from './weight-resolution.service.js';
 import {
   activeRegistrationStates, baselineBlockReason, baselineEvidenceBlockReason, isWeightNoiseTolerance,
@@ -77,8 +78,9 @@ async function confirmationEvidenceIsUnsafe(transaction, sectionId, sensor) {
 
 export async function confirmBorrowing(borrowingId, borrowerName) {
   const { prisma } = await import('../config/database.js');
+  let committed;
   try {
-    return await prisma.$transaction(async (transaction) => {
+    committed = await prisma.$transaction(async (transaction) => {
       await lockWeightResolution(transaction);
       const target = await transaction.borrowing.findUnique({
         where: { borrowingId }, select: { removalEvent: { select: { sectionId: true } } },
@@ -131,12 +133,21 @@ export async function confirmBorrowing(borrowingId, borrowerName) {
         data: { status: 'borrowed' },
       });
       if (copyUpdate.count !== 1) throw new Error('Borrowing confirmation could not update the copy.');
-      return { borrowing: await transaction.borrowing.findUniqueOrThrow({ where: { borrowingId }, select: confirmationFields }) };
+      return {
+        freshlyConfirmed: true,
+        borrowing: await transaction.borrowing.findUniqueOrThrow({ where: { borrowingId }, select: confirmationFields }),
+      };
     }, { isolationLevel: 'ReadCommitted' });
   } catch (error) {
     if (isResolutionLockBusy(error)) return { error: 'BORROWING_LOCK_BUSY' };
     throw error;
   }
+  const { freshlyConfirmed, ...result } = committed;
+  if (freshlyConfirmed) {
+    const { borrowingId, copyId } = result.borrowing;
+    publishBorrowingConfirmed({ borrowingId, copyId });
+  }
+  return result;
 }
 
 export function parseHistoryTime(value) {

@@ -46,3 +46,9 @@ export async function readPendingEvent(stream) {
   assert.match(frame, /^event: borrowing\.pending\ndata: [^\n]+$/);
   return JSON.parse(frame.slice(frame.indexOf('data: ') + 6));
 }
+
+export async function readConfirmedFrame(stream, { borrowingId, copyId }) {
+  const frame = await stream.read();
+  assert.equal(frame, `event: borrowing.confirmed\ndata: ${JSON.stringify({ borrowingId, copyId })}`);
+  return frame;
+}
