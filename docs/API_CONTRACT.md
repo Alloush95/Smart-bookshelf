@@ -530,9 +530,9 @@ For the implemented REST workflow, refresh pending borrowings, details or histor
 
 | Event | When | Minimum data |
 |---|---|---|
-| `borrowing.pending` | Implemented. One notification per newly created pending borrowing after a unique removal commits. | `borrowingId`, `copyId`, `weightEventId` |
+| `borrowing.pending` | Implemented. One notification per newly created pending borrowing after an automatically resolved unique removal or a fresh public candidate selection commits. | `borrowingId`, `copyId`, `weightEventId` |
 
-Candidate selection, confirmation, returns, historical retries, unresolved outcomes, no-change readings, and rolled-back operations emit no notifications in this slice. Later notification proposals include `removal.detected`, `borrowing.confirmed`, `copy.returned`, `weight-event.resolution-required`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`, along with a candidate-selection publication path. Those payloads and access rules have yet to be implemented.
+Refresh pending borrowings and relevant inventory when this event arrives from either workflow. Selection replays, rejected or rolled-back selections, confirmations, returns, unresolved outcomes, and no-change readings emit no notifications. Later notification proposals include `removal.detected`, `borrowing.confirmed`, `copy.returned`, `weight-event.resolution-required`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
 
 Example SSE frame:
 

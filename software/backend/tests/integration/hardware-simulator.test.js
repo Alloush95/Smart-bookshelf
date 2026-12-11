@@ -360,8 +360,14 @@ test('a selected ambiguity can be confirmed through HTTP before a later simulate
     const { copyId } = fixture.copies.find(({ label }) => label === 'B');
     const eventId = removed.queue.processed[0].weightEventId;
     const selectionPath = `/weight-events/${eventId}/select-copies`;
+    const stream = await openEventStream(fixture.origin, { Origin: loopbackVite });
+    t.after(() => stream.close());
+    await assertEventHandshake(stream);
     await preflight(fixture, selectionPath, { origin: loopbackVite });
     const { borrowings: [loan] } = await frontendPost(fixture, selectionPath, { copyIds: [copyId] }, 201, loopbackVite);
+    assert.deepEqual(await readPendingEvent(stream), {
+      borrowingId: loan.borrowingId, copyId, weightEventId: eventId,
+    });
     const confirmPath = `/borrowings/${loan.borrowingId}/confirm`;
     await preflight(fixture, confirmPath, { origin: loopbackVite });
     const confirmation = await frontendPost(fixture, confirmPath, { borrowerName: 'Alex Fixture' }, 200, loopbackVite);

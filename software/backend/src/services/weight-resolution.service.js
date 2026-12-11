@@ -336,8 +336,9 @@ function selectionResponse(weightEventId, copyIds, borrowings) {
 export async function selectAmbiguousRemoval({ weightEventId, copyIds }) {
   const { prisma } = await import('../config/database.js');
   const noise = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5';
+  let committed;
   try {
-    return await prisma.$transaction(async (transaction) => {
+    committed = await prisma.$transaction(async (transaction) => {
       await lockWeightResolution(transaction);
       const target = await transaction.weightEvent.findUnique({
         where: { weightEventId }, select: { sectionId: true, readingId: true },
@@ -420,6 +421,12 @@ export async function selectAmbiguousRemoval({ weightEventId, copyIds }) {
     if (isResolutionLockBusy(error)) return { error: 'SELECTION_LOCK_BUSY' };
     throw error;
   }
+  if (committed.created === true) {
+    for (const { borrowingId, copyId } of committed.selection.borrowings) {
+      publishBorrowingPending({ borrowingId, copyId, weightEventId: committed.selection.weightEventId });
+    }
+  }
+  return committed;
 }
 
 function availableRemovalCopies(sectionId, copyIds) {

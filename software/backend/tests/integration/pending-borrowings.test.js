@@ -825,17 +825,24 @@ test('selects the offered 150 g and 200 g set atomically and resumes the later 1
   } }));
 });
 
-test('single-copy selection preserves original borrowing identity through confirmation, return and reborrowing', async () => {
+test('single-copy selection publishes once and historical retries remain silent throughout the loan lifecycle', async (t) => {
   const ambiguous = await createAmbiguity({ equal: true });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   const chosen = await select(ambiguous.weightEventId, [id(20)]);
   assert.equal(chosen.status, 201);
   const { borrowingId } = chosen.body.borrowings[0];
+  assert.deepEqual(await readPendingEvent(stream), selectionNotifications(chosen.body)[0]);
+  assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
   assert.equal((await confirmation(borrowingId, { borrowerName: 'Alex' })).status, 200);
+  assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
   assert.equal((await resolve(42, 700, resolveUniqueReturn, new Date())).outcome, 'resolved');
+  assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
   // The next equal-weight removal is a distinct event and loan for the same copy.
   const next = await resolve(43, 350, recordUnresolvedWeightEvent, new Date());
   const reborrow = await select(next.weightEventId, [id(20)]);
   assert.equal(reborrow.status, 201);
+  assert.deepEqual(await readPendingEvent(stream), selectionNotifications(reborrow.body)[0]);
   const before = await snapshotApplicationRows(guard);
   const replay = await select(ambiguous.weightEventId, [id(20)]);
   assert.equal(replay.status, 200);
@@ -846,10 +853,13 @@ test('single-copy selection preserves original borrowing identity through confir
   assert.equal((await resolveUniqueRemoval({ sectionId, readingId: ambiguous.readingId })).outcome, 'already_resolved');
   assert.notEqual(reborrow.body.borrowings[0].borrowingId, borrowingId);
   assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await assertSelectionStreamQuiet(t, stream);
 });
 
-test('selection validates UUIDs, bounded distinct arrays and exact offered sets', async () => {
+test('selection validates UUIDs, bounded distinct arrays and exact offered sets without publishing', async (t) => {
   const ambiguous = await createAmbiguity();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   const eventId = ambiguous.weightEventId;
   const before = await snapshotApplicationRows(guard);
   for (const copyIds of [undefined, 'not-an-array', [], [null], ['bad-id'], [id(20), id(20)],
@@ -867,9 +877,10 @@ test('selection validates UUIDs, bounded distinct arrays and exact offered sets'
     assertSelectionError(await select(eventId, ids), 409, 'SELECTION_NOT_OFFERED');
   }
   assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await assertSelectionStreamQuiet(t, stream);
 });
 
-test('return, review-only, dismissed and automatic unique removal events cannot be selected', async () => {
+test('return, review-only, dismissed and automatically resolved events cannot be selected or publish again', async (t) => {
   await addCopy(20, 350);
   const unique = await resolve(41, 1050);
   const ineligible = [
@@ -879,11 +890,14 @@ test('return, review-only, dismissed and automatic unique removal events cannot 
     (await event(62, { resolutionStatus: 'dismissed' })).weightEventId,
     (await event(63, { direction: 'return', resolutionStatus: 'awaiting_admin_resolution' })).weightEventId,
   ];
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   const before = await snapshotApplicationRows(guard);
   for (const eventId of ineligible) {
     assertSelectionError(await select(eventId, [id(20)]), 409, 'WEIGHT_EVENT_NOT_SELECTABLE');
   }
   assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await assertSelectionStreamQuiet(t, stream);
 });
 
 test('selection rejects altered candidate evidence, changed weights, assignments, book identities and open loans', async () => {
@@ -974,8 +988,10 @@ test('public selection rejects a real incomplete search and matching tolerance c
   assert.deepEqual(await snapshotApplicationRows(guard), review);
 });
 
-test('concurrent identical and competing selections create only the winning loans', async () => {
+test('concurrent identical and competing selections create and publish only the winning loans', async (t) => {
   const ambiguous = await createAmbiguity();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   const attempts = [[id(20)], [id(21), id(22)], [id(20)], [id(22), id(21)]];
   const results = await Promise.all(attempts.map((copyIds) => select(ambiguous.weightEventId, copyIds)));
   const winner = results.find((result) => result.status === 201);
@@ -988,10 +1004,16 @@ test('concurrent identical and competing selections create only the winning loan
   assert.equal(results.filter((result) => result.status === 200).length, 1);
   assert.equal(await prisma.borrowing.count(), winner.body.copyIds.length);
   assert.equal(await prisma.weightEventCopy.count(), winner.body.copyIds.length);
+  for (const notification of selectionNotifications(winner.body)) {
+    assert.deepEqual(await readPendingEvent(stream), notification);
+  }
+  await assertSelectionStreamQuiet(t, stream);
 });
 
-test('selection lock contention and late baseline failure leave all application records intact', async () => {
+test('selection lock contention and rollback are silent while a successful retry publishes', async (t) => {
   const ambiguous = await createAmbiguity();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
   const client = await connectClient(testUrlString);
   const before = await snapshotApplicationRows(guard);
   const apply = () => select(ambiguous.weightEventId, [id(21), id(22)]);
@@ -1026,7 +1048,13 @@ test('selection lock contention and late baseline failure leave all application 
       await client.query('DROP TRIGGER IF EXISTS fail_selection_baseline ON sections; DROP FUNCTION IF EXISTS fail_selection_baseline();');
     } finally { await client.end(); }
   }
-  assert.equal((await apply()).status, 201);
+  await assertSelectionStreamQuiet(t, stream);
+  const retry = await apply();
+  assert.equal(retry.status, 201);
+  for (const notification of selectionNotifications(retry.body)) {
+    assert.deepEqual(await readPendingEvent(stream), notification);
+  }
+  await assertSelectionStreamQuiet(t, stream);
 });
 
 const eventOrigin = () => `http://127.0.0.1:${http.address().port}`;
@@ -1037,6 +1065,43 @@ async function subscribe(t, headers) {
   await assertEventHandshake(stream);
   return stream;
 }
+
+function selectionNotifications({ weightEventId, borrowings }) {
+  return borrowings.map(({ borrowingId, copyId }) => ({ borrowingId, copyId, weightEventId }));
+}
+
+async function assertSelectionStreamQuiet(t, ...streams) {
+  t.mock.timers.tick(15_000);
+  for (const stream of streams) assert.equal(await stream.read(), ': keep-alive');
+}
+
+test('multi-copy selection publishes ordered committed IDs to both subscribers', async (t) => {
+  const { weightEventId } = await createAmbiguity();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const first = await subscribe(t);
+  const second = await subscribe(t);
+  const selection = select(weightEventId, [id(22), id(21)]);
+  const notifications = [];
+  for (const copyId of [id(21), id(22)]) {
+    const notification = await readPendingEvent(first);
+    assert.equal(notification.copyId, copyId);
+    assert.deepEqual(await readPendingEvent(second), notification);
+    const loan = await details(notification.borrowingId);
+    assert.equal(loan.status, 200);
+    assert.equal(loan.body.lifecycleStatus, 'awaiting_borrower_name');
+    assert.equal(loan.body.copyId, copyId);
+    assert.equal(loan.body.weightEventId, weightEventId);
+    notifications.push(notification);
+  }
+  const response = await selection;
+  assert.equal(response.status, 201);
+  assert.deepEqual(notifications, selectionNotifications(response.body));
+  assert.deepEqual((await page()).items.map(({ borrowingId }) => borrowingId).sort(),
+    notifications.map(({ borrowingId }) => borrowingId).sort());
+  await assertSelectionStreamQuiet(t, first, second);
+  t.diagnostic(JSON.stringify({ selectionSseEvidence: { response, frames: notifications.map((notification) =>
+    `event: borrowing.pending\ndata: ${JSON.stringify(notification)}`) } }));
+});
 
 test('SSE negotiates headers and sends a shared keep-alive without database writes', async (t) => {
   const before = await snapshotApplicationRows(guard);
