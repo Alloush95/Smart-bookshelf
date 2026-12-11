@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 Step 5.1. The backend implements 28 versioned routes plus the unversioned health check. Implemented administrative routes cover authentication and book and bookcase metadata. Other administrative business operations remain proposed.
+**Status:** Phase 6 Step 5.2. The backend implements 30 versioned routes plus the unversioned health check. Implemented administrative routes cover authentication, book and bookcase metadata, and shelf creation and renumbering. Other administrative business operations remain proposed.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -40,6 +40,8 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `GET /api/v1/bookcases/{bookcaseId}` | Public | Ignored | — | 200 single bookcase hierarchy. 400 `VALIDATION_ERROR`, 404 `BOOKCASE_NOT_FOUND`. |
 | `POST /api/v1/bookcases` | Admin | — | Required JSON | 201 metadata and an internal `bookcase.create` audit entry. Errors in section 3. |
 | `PATCH /api/v1/bookcases/{bookcaseId}` | Admin | — | Required JSON | 200 full metadata. A change records `bookcase.update`. Errors in section 3. |
+| `POST /api/v1/bookcases/{bookcaseId}/shelves` | Admin | — | Required JSON | 201 shelf with two sections and three internal audit rows. Errors in section 3. |
+| `PATCH /api/v1/shelves/{shelfId}` | Admin | — | Required JSON | 200 shelf with existing sections. A change records `shelf.update`. Errors in section 3. |
 | `GET /api/v1/sections/{sectionId}` | Public | — | — | 200 section detail. 400 `VALIDATION_ERROR`, 404 `SECTION_NOT_FOUND`. |
 | `GET /api/v1/sections/{sectionId}/copies` | Public | `limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`, 404 `SECTION_NOT_FOUND`. |
 | `GET /api/v1/copies/{copyId}/location` | Public | Ignored | — | 200 assigned location, section 4. 400 `VALIDATION_ERROR`, 404 `COPY_NOT_FOUND`. |
@@ -168,8 +170,8 @@ The standalone public list applies supplied `bookId`, `sectionId`, and `status` 
 | `POST /bookcases` | Admin | Implemented. Create bookcase metadata. |
 | `PATCH /bookcases/{bookcaseId}` | Admin | Implemented. Update name and location metadata. |
 | `DELETE /bookcases/{bookcaseId}` | Admin | Proposed. Delete an empty bookcase. |
-| `POST /bookcases/{bookcaseId}/shelves` | Admin | Proposed. Create a shelf with exactly two sections. |
-| `PATCH /shelves/{shelfId}` | Admin | Proposed. Update shelf label/order. |
+| `POST /bookcases/{bookcaseId}/shelves` | Admin | Implemented. Create a shelf with exactly two sections. |
+| `PATCH /shelves/{shelfId}` | Admin | Implemented. Update shelf number. |
 | `DELETE /shelves/{shelfId}` | Admin | Proposed. Delete an empty shelf and its sections. |
 | `GET /sections/{sectionId}` | Public | Read section location, sensor/LED state, and known copies. |
 | `GET /sections/{sectionId}/copies` | Public | List copies currently known in the section. |
@@ -216,7 +218,67 @@ Success returns exactly these three metadata fields. Every response includes `Ca
 
 Names may repeat. Use `bookcaseId` for identity. Public bookcase reads keep their existing hierarchy projection and show a newly created bookcase with `shelves: []`. Public reads omit location. Metadata changes leave the physical hierarchy, inventory, assignments, borrowing and registration records, and telemetry intact. Refresh relevant REST resources after a successful mutation. These routes emit no SSE events.
 
-The proposed shelf-management workflow must preserve the two-section design and prevent a second weight sensor or overhead LED in the same section. A missing or stale weight reading cannot establish that the section is empty.
+### Administrator shelf creation and renumbering
+
+Both routes require `Authorization: Bearer <accessToken>` and uncompressed UTF-8 `Content-Type: application/json` up to 8 KiB. Omit query parameters. The JSON object must contain exactly one field, `shelfNumber`, written as a positive JSON integer literal from 1 through 2147483647. Strings, decimal literals, and exponent notation are rejected. Shelf numbers are unique within each bookcase.
+
+`POST /api/v1/bookcases/eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9/shelves` requires a valid Bookcase UUID and generates the shelf and section IDs.
+
+```json
+{ "shelfNumber": 1 }
+```
+
+`201 Created`
+
+```json
+{
+  "shelfId": "99d462a7-6c8c-478e-a902-7e64b20a7804",
+  "bookcaseId": "eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9",
+  "shelfNumber": 1,
+  "sections": [
+    { "sectionId": "44444444-4444-4444-8444-444444444444", "position": 1, "side": "left" },
+    { "sectionId": "55555555-5555-4555-8555-555555555555", "position": 2, "side": "right" }
+  ]
+}
+```
+
+`PATCH /api/v1/shelves/99d462a7-6c8c-478e-a902-7e64b20a7804` requires a valid Shelf UUID. It changes only the number and preserves the parent and section identities.
+
+```json
+{ "shelfNumber": 2 }
+```
+
+`200 OK`
+
+```json
+{
+  "shelfId": "99d462a7-6c8c-478e-a902-7e64b20a7804",
+  "bookcaseId": "eedf4e3b-8f06-43bd-9cad-c38fc4efd0c9",
+  "shelfNumber": 2,
+  "sections": [
+    { "sectionId": "44444444-4444-4444-8444-444444444444", "position": 1, "side": "left" },
+    { "sectionId": "55555555-5555-4555-8555-555555555555", "position": 2, "side": "right" }
+  ]
+}
+```
+
+Sections are ordered by position. New sections have null current weight, measurement time, baseline weight, baseline verification time, and baseline reading ID, with `requiresReconciliation: true`. They start without assigned devices or copies. Their initial state provides no evidence of physical emptiness.
+
+Creation commits the shelf, both sections, one `shelf.create` audit row, and two `section.create` audit rows together. Renumbering commits one `shelf.update` row with previous and new persisted metadata. An unchanged valid shelf returns 200 without another audit row. The transaction locks the administrator first, then the Bookcase, then the Shelf when applicable. Future hierarchy operations, including deletion, must retain this order and recheck relevant child state under their locks. Public GET projections remain unchanged, including for incomplete fixtures. Refresh the relevant REST resources after success. No SSE events are emitted.
+
+| HTTP | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid identifier, query, JSON, encoding, or shelf number. |
+| 401 | `ADMIN_AUTH_REQUIRED` | Invalid or absent administrator session. Includes `WWW-Authenticate: Bearer`. |
+| 404 | `BOOKCASE_NOT_FOUND` | POST parent does not exist. |
+| 404 | `SHELF_NOT_FOUND` | PATCH target does not exist. |
+| 409 | `SHELF_NUMBER_CONFLICT` | The number already belongs to another shelf in the same bookcase. |
+| 409 | `SHELF_STRUCTURE_INVALID` | Existing shelf does not have the required two-section structure. |
+| 413 | `PAYLOAD_TOO_LARGE` | JSON exceeds 8 KiB. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction contention. |
+| 500 | `INTERNAL_ERROR` | Unexpected failure, including section or audit insertion failure. |
+
+All responses use `Cache-Control: no-store`. Standalone section and device management and deletion remain proposed.
 
 The public bookcase list uses the hierarchy in section 9 with `items` and `nextCursor`. It provisionally accepts `limit` (default 20, maximum 100) and a cursor issued for the bookcase list. Bookcases sort by ascending `bookcaseId`, shelves by `shelfNumber`, sections by `position`, and non-archived copy summaries by `copyId`. Bookcase detail provisionally returns a single item in the same shape. An existing empty bookcase returns `200` with `shelves: []`. Malformed identifiers return `400 VALIDATION_ERROR`, and a well-formed UUID with no bookcase returns `404 BOOKCASE_NOT_FOUND`. Confirm the list pagination and detail shape with the frontend team.
 
@@ -623,7 +685,7 @@ The workflow is online heartbeat → public Locate → authenticated poll → su
 
 Only the administrator signs in. Readers do not need accounts.
 
-The three authentication rows marked implemented and the metadata operations in sections 2 and 3 are available. The remaining administrative operations, including registration, are proposed.
+The three authentication rows marked implemented and the book, bookcase, and shelf operations marked implemented in sections 2 and 3 are available. The remaining administrative operations, including registration, are proposed.
 
 | Method and path | Access | Purpose |
 |---|---|---|

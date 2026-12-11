@@ -300,7 +300,15 @@ The write transaction reauthorizes the administrator. PATCH takes a row lock bef
 
 The write transaction reauthorizes the administrator. PATCH takes a PostgreSQL `FOR NO KEY UPDATE` lock before reading its previous values. That lock serializes metadata writers and remains compatible with child foreign-key key-share locks. Changes commit with their `bookcase.create` or `bookcase.update` audit rows. A no-op PATCH returns 200 and leaves audit history intact.
 
-Public bookcase reads keep their existing hierarchy shape and show a newly created bookcase with an empty shelf array. Name and location edits preserve dependent records. Clients refresh the relevant REST resources after saving. Shelf and section management and deletion remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-bookcase-metadata).
+Public bookcase reads keep their existing hierarchy shape and show a newly created bookcase with an empty shelf array. Name and location edits preserve dependent records. Clients refresh the relevant REST resources after saving. See the [complete contract](../../docs/API_CONTRACT.md#administrator-bookcase-metadata).
+
+### Administrator shelf creation and renumbering
+
+`POST /api/v1/bookcases/{bookcaseId}/shelves` returns 201 after creating the shelf and its two sections in one transaction. `PATCH /api/v1/shelves/{shelfId}` returns 200 with the shelf and existing sections. Both require administrator Bearer authentication, uncompressed UTF-8 JSON up to 8 KiB, no query parameters, and a single `shelfNumber` field. Supply a positive integer literal from 1 to 2147483647. Numbers are unique per bookcase.
+
+The server generates all IDs. Position 1 is left and position 2 is right. New sections have unknown measurements, no verified baseline, and `requiresReconciliation: true`. Renumbering leaves sections and dependent records intact. Incomplete shelves remain readable and return `409 SHELF_STRUCTURE_INVALID` on PATCH. Creation writes one shelf audit row and two section audit rows. A changed PATCH writes one shelf audit row. A no-op leaves audit history intact.
+
+Hierarchy writers acquire the administrator lock through transactional authorization, then the Bookcase row, then the Shelf row where applicable. PATCH reads the parent identifier before locking and rechecks the association under lock. Future safe deletion must follow this order and validate remaining dependents under the applicable locks. Frontends refresh the relevant REST views after saving. Deletion, standalone section management, and device management remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-shelf-creation-and-renumbering).
 
 ### Administrative audit logging
 
