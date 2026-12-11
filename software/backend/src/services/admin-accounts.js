@@ -39,6 +39,15 @@ async function requireAdmin(client, email) {
   return admin;
 }
 
+export async function findAdminCredential(client, email) {
+  const admin = await findCanonicalAdmin(client, email);
+  if (!admin) return null;
+  return client.admin.findUnique({
+    where: { adminId: admin.adminId, email },
+    select: { ...safeAdmin, passwordHash: true },
+  });
+}
+
 async function withSafeErrors(operation) {
   try {
     return await operation();
@@ -62,7 +71,7 @@ export function provisionAdmin(prisma, inputEmail, password) {
   });
 }
 
-async function lockAdmin(transaction, adminId, email) {
+export async function lockAdmin(transaction, adminId, email) {
   const [admin] = await transaction.$queryRaw`
     SELECT admin_id AS "adminId", email, is_active AS "isActive"
     FROM admins WHERE admin_id = ${adminId}::uuid FOR UPDATE

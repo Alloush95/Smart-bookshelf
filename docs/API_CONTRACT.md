@@ -495,9 +495,9 @@ Only the administrator signs in. Readers do not need accounts.
 
 | Method and path | Access | Purpose |
 |---|---|---|
-| `POST /admin/auth/login` | Public | Exchange admin credentials for an access token. |
-| `GET /admin/me` | Admin token | Return the authenticated admin profile. |
-| `POST /admin/auth/logout` | Admin token | Revoke the current session/token, if supported. |
+| `POST /admin/auth/login` | Public | Implemented. Exchange admin credentials for a new opaque access token. |
+| `GET /admin/me` | Admin token | Planned. Return the authenticated admin profile. |
+| `POST /admin/auth/logout` | Admin token | Planned. Revoke the current session. |
 | `GET /admin/dashboard` | Admin token | Return inventory, device health, and borrowing summaries. |
 | `GET /admin/devices` | Admin token | List registered devices and health/last-seen status. |
 | `POST /admin/devices` | Admin token | Register a device and associate it with a section. |
@@ -509,13 +509,33 @@ Only the administrator signs in. Readers do not need accounts.
 | `POST /admin/registrations/{registrationId}/complete` | Admin token | Signal that one book has been placed; capture the next stable weight. |
 | `GET /admin/registrations/{registrationId}` | Admin token | Read registration progress/result. |
 
-The approved admin authentication design uses individual email and password credentials, asynchronous Node.js scrypt password hashing, and high-entropy opaque tokens sent as `Authorization: Bearer <token>`. The future issuer will enforce a 60-minute absolute lifetime. The design has no refresh tokens or reader accounts. Operator-only provisioning, password reset, and deactivation are implemented through the backend CLI. Reset and deactivation revoke existing unrevoked sessions for the affected account in the same transaction. Admin authentication stays separate from device authentication.
+The approved admin authentication design uses individual email and password credentials, asynchronous Node.js scrypt password hashing, and high-entropy opaque tokens intended for `Authorization: Bearer <token>`. Login issues independent sessions with a 60-minute absolute lifetime. The design has no refresh tokens or reader accounts. Operator-only provisioning, password reset, and deactivation are implemented through the backend CLI. Reset and deactivation revoke existing unrevoked sessions for the affected account in the same transaction. Admin authentication stays separate from device authentication.
 
 Each `AdminSession` belongs to one `Admin` and stores a unique canonical lowercase 64-character hexadecimal SHA-256 token digest, issuance and expiry timestamps, and a nullable revocation timestamp. PostgreSQL requires expiry after issuance and revocation at or after issuance, including revocation after expiry. Session validation will combine expiry, revocation, and administrator activity. The migration adds the session table and indexes without changing existing administrator rows.
 
 The CLI stores versioned hashes in the canonical format `scrypt$1$131072$8$1$<32 lowercase hex salt characters>$<128 lowercase hex key characters>`. It uses new random 16-byte salts, 64-byte derived keys, a 256 MiB `maxmem` bound per derivation, and at most two asynchronous derivations per process. Password creation accepts 15–128 Unicode code points and at most 512 UTF-8 bytes. Supported passwords preserve spaces and exact Unicode representation. Malformed Unicode, control characters, bidi controls, and Unicode line and paragraph separators are rejected. Email addresses use trimmed, lowercase ASCII dot-atom local parts and dotted DNS-style domains, at most 254 characters overall and 64 for the local part.
 
-Login, token issuance, authentication middleware, and logout remain proposed. Future login must verify outside a transaction, then lock the same administrator row used by reset and deactivation, revalidate the exact verified password hash, canonical identity, and active state, and issue the session in that transaction. Operator operations currently have no `AuditLog` actor because the operator is external to the administrator account model.
+#### Administrator login
+
+`POST /api/v1/admin/auth/login` accepts an uncompressed UTF-8 JSON object containing exactly `email` and `password`, both strings, with no query parameters. The login-specific parser limits the request body to 4,096 bytes. Email normalization and verification input bounds follow the operator policies above. Verification preserves the original password representation and permits safe existing credentials below the 15-code-point creation minimum. Every login response uses `Cache-Control: no-store`, including parser errors.
+
+Success returns `200 OK` after the session commits. The response includes `accessToken`, `tokenType: "Bearer"`, `expiresIn: 3600`, persisted UTC `expiresAt`, and `admin: {adminId, email, isActive}`. Each token is 32 cryptographically random bytes encoded as 43 unpadded base64url characters. PostgreSQL stores only the SHA-256 digest of that encoded token, as lowercase hex. Issuance uses the PostgreSQL clock once, sets expiry 3,600 seconds later, and starts with null revocation. Login preserves other sessions and account credentials. Authentication middleware, administrator profile, and logout are planned.
+
+Password verification runs outside the transaction. Login locks the same administrator row as reset and deactivation, rechecks canonical identity, activity, and the exact verified hash, then inserts the session. A reset or deactivation that wins the row lock can prevent issuance. A reset or deactivation that follows issuance can revoke the committed session before the client receives or uses the token. Expiry is an absolute upper bound and does not guarantee validity for the full hour.
+
+| HTTP | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid login input, JSON, or unsupported query or encoding |
+| 401 | `INVALID_CREDENTIALS` | Generic `Invalid email or password.` for unknown, inactive, incorrect, malformed or conflicting credentials, including stale verification |
+| 413 | `PAYLOAD_TOO_LARGE` | Login body exceeds 4,096 bytes |
+| 429 | `LOGIN_RATE_LIMITED` | Rolling limit or tracking capacity reached. Respect positive `Retry-After` seconds. |
+| 503 | `AUTHENTICATION_BUSY` | Both scrypt slots are busy. `Retry-After: 1`. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction contention |
+| 500 | `INTERNAL_ERROR` | Unexpected failure, including entropy or session insert failure |
+
+The provisional rolling limits are five admitted attempts per normalized email and 30 per socket peer IP per 15 minutes. A success still counts. Unknown accounts are counted, and blocked attempts do not extend the window. Each dimension tracks at most 4,096 keys. Live entries stay tracked at capacity, so new identities may have to wait for an expiry. Windows are process-local and reset on restart. A shared IP or NAT can throttle several administrators, and someone who knows an email can temporarily consume its allowance. Forwarding headers are ignored. Deployment behind a reverse proxy needs an approved trusted-source configuration or equivalent edge protection. Revisit these controls before using multiple processes or instances.
+
+The server uses a dummy derivation when invalid credentials would otherwise skip scrypt. This uses the same process-wide capacity of two and does not guarantee equal timings. Use HTTPS for the entire deployed administrative session. No authentication activity is written to the administrator-actor `AuditLog` in this step. Future security-event logging needs verified attribution where possible and must exclude credentials and request bodies.
 
 Registration is admin-only and a separate operating mode from automatic return detection:
 
@@ -1007,12 +1027,13 @@ Example cross-section review event:
 {
   "accessToken": "<token>",
   "tokenType": "Bearer",
-  "expiresAt": "2026-12-10T13:00:00Z",
-  "admin": { "adminId": "admin-uuid", "email": "admin@example.test" }
+  "expiresIn": 3600,
+  "expiresAt": "2026-12-11T19:00:00.000Z",
+  "admin": { "adminId": "admin-uuid", "email": "admin@example.test", "isActive": true }
 }
 ```
 
-The credential field names are proposed; agree with the backend team before implementation. Never include real credentials in examples or source control.
+This example shows the implemented login response with placeholders. Never include real credentials or tokens in examples or source control.
 
 ## 10. HTTP status codes and error responses
 

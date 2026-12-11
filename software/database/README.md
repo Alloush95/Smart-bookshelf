@@ -38,7 +38,7 @@ The additive [admin session migration](../backend/prisma/migrations/202612111723
 
 Apply all three migrations before running the [administrator operator CLI](../backend/README.md#administrator-operator-commands). It provisions accounts with asynchronous Node.js scrypt hashes and atomically revokes unrevoked sessions during password reset or deactivation. Deactivation preserves the last active administrator. In an installation with no active administrators, an authorized operator can provision a new account with an unused canonical email. Audit attribution for external operators remains outside the existing administrator-actor audit table.
 
-The future HTTP service will issue opaque bearer tokens with a 60-minute absolute lifetime. Login, token issuance, authentication middleware, logout, and automatic session cleanup are pending.
+The login API now issues opaque bearer tokens with a 60-minute absolute lifetime and stores only their digests in `admin_sessions`. Authentication middleware, administrator profile, logout, and automatic session cleanup are pending.
 
 The separate [test Compose file](docker-compose.test.yml) starts a PostgreSQL 17 cluster on a dynamic loopback port with temporary storage. It uses its own credentials and has no access to the development volume. Follow the [backend test guide](../backend/README.md#database-integration-tests) to apply all three migrations, run the database and seed suites, and stop the test project.
 

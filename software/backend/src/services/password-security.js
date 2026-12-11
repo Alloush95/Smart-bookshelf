@@ -15,7 +15,7 @@ export class PasswordError extends Error {
   }
 }
 
-function isSafePassword(password) {
+export function isSafePassword(password) {
   return typeof password === 'string' && password.length > 0 && password.length <= 256 &&
     Buffer.byteLength(password, 'utf8') <= 512 && password.isWellFormed() &&
     !/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(password) && [...password].length <= 128;
@@ -50,13 +50,14 @@ export async function hashPassword(password) {
   return `${prefix}${salt.toString('hex')}$${key.toString('hex')}`;
 }
 
-export async function verifyPassword(password, encoded) {
-  if (!isSafePassword(password) || typeof encoded !== 'string' || encoded.length !== encodedLength) return false;
-  const match = canonicalHash.exec(encoded);
-  if (!match) return false;
-  const salt = Buffer.from(match[1], 'hex');
-  const expected = Buffer.from(match[2], 'hex');
+export async function verifyPassword(password, encoded, { useDummy = false } = {}) {
+  if (!isSafePassword(password)) return false;
+  const match = typeof encoded === 'string' && encoded.length === encodedLength ? canonicalHash.exec(encoded) : null;
+  if (!match && !useDummy) return false;
+  const salt = match ? Buffer.from(match[1], 'hex') : Buffer.alloc(saltBytes);
+  const expected = match ? Buffer.from(match[2], 'hex') : Buffer.alloc(keyBytes);
   if (salt.length !== saltBytes || expected.length !== keyBytes) return false;
   const actual = await derive(password, salt);
-  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  const matches = actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  return Boolean(match) && matches;
 }

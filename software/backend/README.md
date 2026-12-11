@@ -221,7 +221,7 @@ The additive [admin session migration](prisma/migrations/20261211172301_admin_se
 
 The unique `token_hash` index serves token-digest lookup. The composite `(admin_id, revoked_at)` index covers per-admin lookup and revoking sessions where `revoked_at` is null, without a separate `admin_id` index. The `expires_at` index supports future maintenance. The table stores no raw bearer token or session status enum.
 
-The approved design uses individual email/password credentials, opaque bearer tokens, and a 60-minute absolute lifetime enforced by the future issuer. It has no refresh tokens. Step 2.2 implements password hashing and the operator commands below. HTTP login, token issuance, authentication middleware, logout, and automatic session cleanup remain future work. Reader and device access are unchanged.
+Administrator login uses individual email/password credentials, opaque bearer tokens, and a 60-minute absolute lifetime. The operator commands below manage administrator accounts. Authentication middleware, administrator profile, logout, and automatic session cleanup remain future work. Reader and device access are unchanged.
 
 #### Administrator operator commands
 
@@ -249,7 +249,26 @@ The only accepted stored format is `scrypt$1$131072$8$1$<32 lowercase hex salt c
 
 Create adds an active administrator without replacing an existing account. Reset hashes before locking the target `Admin` row, then replaces its hash and revokes all its unrevoked sessions, including expired ones, in one transaction. Deactivation first takes the transaction advisory lock `(170024, 6)`, then the target row lock, checks the active-administrator count, marks the account inactive, and revokes its sessions. Existing revocation timestamps and historical references are preserved. Future-issued sessions cause a rollback so operators can review the database clock and session data. Reset preserves inactive status. If no active administrators exist, an authorized database operator can use `create` with a new, unused canonical email. Reactivation is pending.
 
-Future login must verify the password outside the transaction, then lock the same `Admin` row and recheck canonical identity, active status, and the exact verified hash before inserting a session in that transaction. A reset that committed first invalidates a prior password verification. Operator commands leave the existing `AuditLog` untouched because it requires a database administrator actor. Record authorized operator activity in the deployment's operator audit trail using safe identifiers and outcomes. Step 3 should define durable external-operator attribution without fabricated actor records or credential material.
+Operator commands leave the existing `AuditLog` untouched because it requires a database administrator actor. Record authorized operator activity in the deployment's operator audit trail using safe identifiers and outcomes. The administrative audit review should define external-operator attribution and credential-free authentication security events, including failures without a verified actor.
+
+#### Administrator login API
+
+An authorized operator must first provision the account with `node scripts/admin.js create`. Then send this placeholder request through an authorized HTTPS client in a deployed environment.
+
+```http
+POST /api/v1/admin/auth/login
+Content-Type: application/json
+
+{"email":"admin@example.test","password":"<administrator-password>"}
+```
+
+Login accepts at most 4,096 bytes of uncompressed UTF-8 JSON, only those two string fields, and no query parameters. It uses normalized email and exact password input under the verification bounds. Responses, including parser errors, have `Cache-Control: no-store`. Invalid credentials return a generic `401 INVALID_CREDENTIALS`. Dummy scrypt covers missing, inactive, malformed, or ambiguous credentials without a second derivation. A saturated two-operation scrypt limit returns `503 AUTHENTICATION_BUSY` with `Retry-After: 1`. Use the shared API envelope for other errors. Avoid logging credentials, tokens, or request bodies.
+
+The provisional rolling limit is five admitted attempts per normalized email and 30 per socket IP in 15 minutes. Each map holds at most 4,096 keys and rejects new keys at capacity until expired entries can be reclaimed. Successful attempts count. Blocked requests receive `429 LOGIN_RATE_LIMITED` and a positive `Retry-After` without doing password work. The limiter ignores forwarding headers, resets at restart, and shares the IP allowance across users behind NAT or a proxy. Account throttling can be intentionally triggered by someone who knows the email. Before deploying behind a reverse proxy or running multiple processes, approve trusted-source and shared-rate-limit controls.
+
+A successful `200` returns the opaque token once, its persisted UTC expiry, `expiresIn: 3600`, and the active administrator profile. The 43-character base64url token encodes 32 random bytes. The session table stores the SHA-256 digest only. The PostgreSQL clock sets issuance and the 60-minute absolute expiry. Login leaves independent sessions alone. It verifies the password outside the transaction, acquires the same `Admin` row lock used by reset and deactivation, then rechecks the verified hash, canonical identity, and activity before committing the new session. A later reset or deactivation may revoke the session before the token can be used.
+
+The intended client sends `Authorization: Bearer <accessToken>` when protected endpoints become available. Token validation, profile, and logout remain pending. The simulator still restricts credentialed JSON preflights to its existing borrowing operations. It does not provision administrator accounts. Browser integration is unverified. [Login contract and errors](../../docs/API_CONTRACT.md#administrator-login)
 
 Prisma schema validation covers the Prisma definitions. PostgreSQL enforces these SQL checks and partial-index predicates after deployment. Keep applied migrations intact. Before deploying the correction to an existing database, use this read-only check and investigate any returned IDs through the normal data review process.
 

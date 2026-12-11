@@ -5,9 +5,11 @@ import { createDeviceRouter } from './routes/device.routes.js';
 import { errorHandler, sendError } from './middleware/error-handler.js';
 import { captureReadingNumbers } from './services/weight-reading.service.js';
 import { getEvents } from './controllers/events.controller.js';
+import adminAuthRoutes from './routes/admin-auth.routes.js';
 
 export const app = express();
 
+app.use('/api/v1/admin/auth', adminAuthRoutes);
 app.use(express.json({ reviver: captureReadingNumbers }));
 
 app.get('/api/health', (request, response) => {
