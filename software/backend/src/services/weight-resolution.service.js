@@ -23,7 +23,7 @@ function fromSectionRemoval(loan, sectionId) {
     removal.resolutionStatus === 'resolved' && removal.copies.some(({ copyId }) => copyId === loan.copyId);
 }
 
-function consistentEventReading(event, reading) {
+export function consistentEventReading(event, reading) {
   return reading.processingStatus === 'processed' && reading.stable && event.sectionId === reading.sectionId &&
     event.detectedAt >= reading.measuredAt && event.detectedAt >= reading.receivedAt &&
     event.currentWeightGrams.eq(reading.weightGrams) &&
@@ -58,7 +58,7 @@ function existingResolutionResult(direction, event, reading) {
   return { outcome: 'already_resolved', weightEventId: event.weightEventId, copyIds: copyIds.sort() };
 }
 
-function validUnresolvedCandidates(event) {
+export function validUnresolvedCandidates(event) {
   const { candidateCombinations: combinations, direction, resolutionStatus, sectionId } = event;
   if (!Array.isArray(combinations)) return false;
   if (resolutionStatus === 'unmatched') return combinations.length === 0;

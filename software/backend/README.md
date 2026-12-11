@@ -145,6 +145,14 @@ For example, a device can return `{"status":"online","effectiveStatus":"offline"
 
 `GET /api/v1/sections/{sectionId}/copies` lists non-archived copies assigned to that section in the shared public-copy format. It returns `items` and `nextCursor`, sorts by ascending `copyId`, and takes `limit` from 1 to 100 (default 20) and a cursor specific to the section. An existing section with no active copies returns an empty page. Invalid input returns `400 VALIDATION_ERROR`, and a missing section returns `404 SECTION_NOT_FOUND`. Unknown measurements stay null regardless of assigned copies. The section detail shape and copy pagination are provisional pending frontend agreement.
 
+### Pending borrowings
+
+`GET /api/v1/borrowings/pending` is a public, read-only PostgreSQL feed for outstanding removals. Each open copy awaiting a borrower name has its own `borrowing` item with its `weightEventId`, book metadata and lifecycle timestamps. A `weight_event` item shows a removal requiring candidate selection or review. Review-only and invalid candidate evidence return an empty `candidateCombinations` array. The list excludes return events, terminal removal events and borrowings outside `awaiting_borrower_name`.
+
+The provisional response is `{"items":[],"nextCursor":null}` when empty. Requests accept `limit` from 1 to 100 (default 20) and an opaque `cursor` from this feed. Results sort newest removal first, then borrowing items before event items, then by UUID within each type. Invalid or repeated parameters return `400 VALIDATION_ERROR`. Begin at page one on refresh, reconnect, or a relevant mutation. This API reads persisted state without invoking queue processing. [Mixed JSON example](../../docs/API_CONTRACT.md#retrieve-pending-removals-after-page-loadreconnect-public)
+
+Run `node --test --test-concurrency=1 tests/integration/pending-borrowings.test.js` from `software/backend` with the disposable PostgreSQL test configuration.
+
 ## Model responsibilities
 
 The schema defines 14 models:

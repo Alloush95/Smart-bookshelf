@@ -205,7 +205,11 @@ Automatically process a return only if the matching copy (or uniquely matched co
 
 If a uniquely matched copy returns to its original section before the borrower name is supplied, the backend automatically closes the existing pending borrowing, preserves `removedAt`, leaves `confirmedAt` null, sets `returnedAt`, and changes the copy status to `available`. The lifecycle value for that record is `returned_unconfirmed`. For a confirmed loan, a matching return in the original section sets `returnedAt`, closes the borrowing, and changes the copy to `available`; its `sectionId` remains unchanged. Borrowing lifecycle values are not BookCopy statuses.
 
-`GET /borrowings/pending` remains the durable source of truth after refresh or lost real-time connection. Its `items` can contain a `type: "borrowing"` entry for a uniquely matched removal combination (one item per copy), or `type: "weight_event"` for an ambiguous/unmatched removal. Public borrowing history includes borrower names as shown in the V4.2 prototype; this public exposure is intentional and should be reviewed before deployment.
+`GET /borrowings/pending` is implemented as a public, read-only feed under `/api/v1`. Its response and pagination conventions remain provisional for team review. The feed reads durable PostgreSQL records and works after refresh or reconnect. It includes one `type: "borrowing"` item per open copy awaiting a borrower name, plus `type: "weight_event"` items for removals in `awaiting_candidate_selection`, `unmatched`, or `awaiting_admin_resolution`. Public borrowing history and its borrower-name policy are separate from this feed.
+
+The only query parameters are `limit` (integer from 1 to 100, default 20) and `cursor` (opaque continuation returned by this endpoint). The feed sorts by `removedAt` descending, then places borrowings before weight events for equal timestamps, then sorts by the item UUID ascending. The event time is the persisted reading's measurement time. `nextCursor` is null at the end of the feed. A page reads one database snapshot. Start again from page one on refresh, reconnect, or a relevant mutation because membership can change between requests. Unsupported or repeated query parameters, invalid limits, and malformed cursors return `400 VALIDATION_ERROR` in the shared error envelope.
+
+Only `awaiting_candidate_selection` events with valid persisted evidence expose candidate combinations. Review-only or inconsistent evidence has `candidateCombinations: []`. The client should offer a selection action only when the status and the nonempty list both permit it. Candidate snapshots describe the options persisted at detection. Future selection must revalidate eligibility. This read leaves inventory, readings, events, borrowings, and the processing queue untouched.
 
 ## 6. Hardware weight readings and device commands
 
@@ -724,8 +728,9 @@ After adding one book:
       "type": "borrowing",
       "borrowingId": "borrowing-uuid",
       "copyId": "copy-uuid",
+      "weightEventId": "resolved-removal-uuid",
       "book": { "bookId": "book-uuid", "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "isbn": "9780441478125" },
-      "removedAt": "2026-12-10T12:00:02Z",
+      "removedAt": "2026-12-10T12:01:02.000Z",
       "confirmedAt": null,
       "returnedAt": null,
       "lifecycleStatus": "awaiting_borrower_name"
@@ -735,17 +740,13 @@ After adding one book:
       "weightEventId": "weight-event-uuid",
       "sectionId": "section-b-uuid",
       "direction": "removal",
-      "removedAt": "2026-12-10T12:01:00Z",
+      "removedAt": "2026-12-10T12:01:00.000Z",
       "resolutionStatus": "awaiting_candidate_selection",
       "candidateCombinations": [
         [
           { "copyId": "copy-2", "bookId": "book-2", "title": "Example Title" }
         ],
         [
-          { "copyId": "copy-3", "bookId": "book-3", "title": "Another Title" }
-        ],
-        [
-          { "copyId": "copy-2", "bookId": "book-2", "title": "Example Title" },
           { "copyId": "copy-3", "bookId": "book-3", "title": "Another Title" }
         ]
       ]
@@ -755,7 +756,7 @@ After adding one book:
 }
 ```
 
-The list is backed by persisted records, not only an in-memory event stream.
+The response above illustrates the item fields. With no outstanding records the endpoint returns `200 OK` and `{"items":[],"nextCursor":null}`.
 
 ### Select a candidate copy for an ambiguous removal (public)
 

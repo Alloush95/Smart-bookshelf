@@ -1,5 +1,6 @@
 import express from 'express';
 import inventoryRoutes from './routes/inventory.routes.js';
+import borrowingRoutes from './routes/borrowing.routes.js';
 import { createDeviceRouter } from './routes/device.routes.js';
 import { errorHandler, sendError } from './middleware/error-handler.js';
 import { captureReadingNumbers } from './services/weight-reading.service.js';
@@ -16,6 +17,7 @@ app.get('/api/health', (request, response) => {
 });
 
 app.use('/api/v1', inventoryRoutes);
+app.use('/api/v1', borrowingRoutes);
 app.use('/api/v1/devices', createDeviceRouter(process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS));
 app.use('/api/v1', (request, response) => {
   sendError(response, 404, 'ROUTE_NOT_FOUND', 'API route not found.');
