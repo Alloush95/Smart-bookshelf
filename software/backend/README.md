@@ -261,7 +261,7 @@ A successful retry returns the original event and copy IDs as `already_resolved`
 
 Confirmed loans close as `returned`; pending loans close as `returned_unconfirmed`. Both retain their original borrower data and removal history. Copies become `available` without changing assignments. One transaction writes the return event, all confirmed associations, the loan closures, copy updates, processed reading, and measured baseline. Measurement time becomes `returnedAt` only if it follows removal and confirmation. A newer stable observation remains intact. Historical retries use `returnEventId` and leave any later loan alone.
 
-Both resolvers take advisory lock `(170024, 5)` before section, sensor, reading, copy and borrowing locks. This coordinates installation-wide candidate-set changes. Advisory lock waits are limited to two seconds, while local inventory locks use NOWAIT to avoid waiting on Locate. Ordinary ingestion and inventory reads do not take the advisory lock. Future borrower confirmation, registration, candidate selection, and administrative writers that affect detection eligibility need the same protocol.
+Both resolvers take advisory lock `(170024, 5)` before section, sensor, reading, copy and borrowing locks. This coordinates installation-wide candidate-set changes. Advisory lock waits are limited to two seconds, while local inventory locks use NOWAIT to avoid waiting on Locate. Ordinary ingestion and inventory reads do not take the advisory lock. Borrower confirmation and candidate selection already follow this protocol. Future registration and administrative writers that affect detection eligibility must use it as well.
 
 Return and removal resolution remain internal. Database write coordination does not order physical events from different sections. An unresolved or not-yet-processed removal may hide a competing return candidate, so live processing remains disabled. See the [atomic return contract](../../docs/API_CONTRACT.md#phase-4-internal-unique-original-section-return-resolution).
 
@@ -271,7 +271,7 @@ Return and removal resolution remain internal. Database write coordination does 
 
 Complete matches retain nested candidate summaries in deterministic order. Return candidates include the original section ID for review. Unmatched and incomplete searches store empty lists. The event stores the selected measured weight and exact delta, with a server detection time and null resolution time. The reading becomes `processed` to indicate durable detection. Event resolution and confirmed copy associations are separate. A verified retry preserves the event ID, evidence, and timestamps. The transaction preserves inventory, borrowings, observations, and the verified baseline.
 
-Later stable readings still queue, and the unresolved event blocks matching. Public candidate selection and administrative resolution remain Phase 5 and Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
+Later stable readings still queue, and the unresolved event blocks matching. Public candidate selection is implemented in Phase 5. Administrative resolution remains Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
 
 ### Internal ordered queue processing
 
@@ -288,7 +288,7 @@ Database constraints do **not** implement these workflows or invariants:
 - Enforcing exactly two sections per shelf. Unique position/side constraints do not prevent a shelf from having fewer sections.
 - Validate that the selected baseline reading is stable, fresh, from the correct section and sensor, and agrees with the stored baseline weight. Validate reading, event, section, and copy associations in the same transaction that changes inventory or advances the baseline.
 - Section-level transactional locking for matching, registration, and reconciliation.
-- Live integration of the existing matcher and queue, user-facing candidate selection in Phase 5, and reconciliation in Phase 6.
+- Live integration of the existing matcher and queue, plus reconciliation in Phase 6.
 - Borrowing creation, mandatory-name confirmation, return/cancellation processing, and copy-status transitions.
 - Registration lifecycle and baseline initialization/advancement; reconciliation procedures.
 - Confirm device and sensor identity and the scope of sequence numbers across device restarts and replacement. Test freshness, ordering, and replay handling using the agreed rules. The database deduplicates a repeated message ID for one device; equal sequences with distinct message IDs are possible.
@@ -456,7 +456,7 @@ Refresh pending, detail or history, and affected inventory after a mutation or r
 
 ##### Subscribe to simulator notifications
 
-Open `GET /api/v1/events` and enter `remove A` in the simulator. The stream returns `200` with `text/event-stream; charset=utf-8` and `Cache-Control: no-store, no-transform`. It starts with a connection comment and `retry: 3000`, then sends a keep-alive comment every 15 seconds. A new unique removal emits one `borrowing.pending` frame per new loan, after commit, with only `borrowingId`, `copyId`, and `weightEventId`. These settings are initial tuning values. Streams share one heartbeat timer and are capped at 32 per process. Busy streams return `429`; backpressured clients are disconnected. The backend and simulator close subscriptions on shutdown before draining HTTP and disconnecting Prisma.
+Open `GET /api/v1/events` and enter `remove A` in the simulator. The stream returns `200` with `text/event-stream; charset=utf-8` and `Cache-Control: no-store, no-transform`. It starts with a connection comment and `retry: 3000`, then sends a keep-alive comment every 15 seconds. A new unique removal emits one `borrowing.pending` frame per new loan, after commit, with only `borrowingId`, `copyId`, and `weightEventId`. These settings are initial tuning values. Streams share one heartbeat timer and are capped at 32 per process. Busy streams return `429`; backpressured clients are disconnected. `HEAD /api/v1/events` returns `405` with `Allow: GET` without opening a stream. The backend and simulator close subscriptions on shutdown before draining HTTP and disconnecting Prisma.
 
 For browser integration, use one application-scoped subscription. The [event-to-resource matrix](../../docs/API_CONTRACT.md#phase-5-frontend-refresh-matrix) identifies which REST views to refresh. The example below groups active views into one refresh. For targeted refreshes, keep the same dirty and in-flight state per resource key, combine keys from multi-copy bursts, and run a trailing fetch for keys invalidated during an active request. Restart affected paginated collections at page one. Refresh on initial connection, reconnect, and successful REST mutations. Keep stale data marked when disconnected or when a read fails. The current React shell has no verified EventSource integration.
 

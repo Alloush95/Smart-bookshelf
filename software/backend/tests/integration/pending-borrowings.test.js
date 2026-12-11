@@ -1289,6 +1289,16 @@ test('SSE isolates delivery failures and disconnects a backpressured client', as
   assert.deepEqual(await closed, [null, null]);
 });
 
+test('SSE HEAD completes without streaming or using a subscriber slot', async () => {
+  const response = await fetch(eventOrigin() + '/api/v1/events', {
+    method: 'HEAD', signal: AbortSignal.timeout(2000),
+  });
+  assert.equal(response.status, 405);
+  assert.equal(response.headers.get('allow'), 'GET');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(await response.text(), '');
+});
+
 test('SSE caps active subscriptions at 32 and reclaims a slot on disconnect', async (t) => {
   const streams = await Promise.all(Array.from({ length: 32 }, () => subscribe(t)));
   const excess = await fetch(eventOrigin() + '/api/v1/events');

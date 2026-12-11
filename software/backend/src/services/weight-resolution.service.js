@@ -615,7 +615,8 @@ async function resolveWeightChange(mode, {
     throw error;
   }
   const { newPendingBorrowings, closedBorrowings, unresolvedEvent, ...result } = committed;
-  for (const { borrowingId, copyId } of newPendingBorrowings ?? []) {
+  const pendingInCopyOrder = (newPendingBorrowings ?? []).sort((a, b) => a.copyId.localeCompare(b.copyId));
+  for (const { borrowingId, copyId } of pendingInCopyOrder) {
     publishBorrowingPending({ borrowingId, copyId, weightEventId: result.weightEventId });
   }
   for (const borrowing of closedBorrowings ?? []) publishCopyReturned(borrowing);

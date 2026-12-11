@@ -384,6 +384,29 @@ for (const [label, count, measured, limit] of [
   });
 }
 
+test('one retained match after search exhaustion cannot resolve a removal', async (t) => {
+  await addCopy(20, 1250);
+  await prisma.bookCopy.createMany({ data: Array.from({ length: 23 }, (_, index) => ({
+    copyId: id(30 + index), bookId, sectionId: local, registeredWeight: 100,
+  })) });
+  const reading = await addReading(local, 11, 250);
+  const snapshot = await snapshotApplicationRows(guard);
+  const match = await prisma.$transaction((transaction) => matchQueuedWeightReading(transaction, options(reading)));
+  assert.equal(match.searchComplete, false);
+  assert.equal(match.reason, 'STATE_LIMIT');
+  assert.deepEqual(match.combinations.map(({ copyIds }) => copyIds), [[id(20)]]);
+  assert.deepEqual(await resolveUniqueRemoval(options(reading)), { outcome: 'search_limit_exceeded', reason: 'STATE_LIMIT' });
+  assert.deepEqual(await snapshotApplicationRows(guard), snapshot);
+
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const stream = await subscribe(t);
+  const event = await verifyEvent(reading, await record(reading), {
+    direction: 'removal', status: 'awaiting_admin_resolution', delta: '-1250', candidates: [],
+  }, snapshot);
+  await assertCommittedFrame(t, stream, event);
+  assert.deepEqual((await pending())[0].candidateCombinations, []);
+});
+
 test('invalid configuration, baseline, registration, reading order and insignificant changes block without writes', async (t) => {
   const reading = await addReading(local, 11, 1350);
   const later = await addReading(local, 12, 1000);

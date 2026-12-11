@@ -3,6 +3,11 @@ import { subscribeToEvents } from '../services/event-stream.service.js';
 
 export function getEvents(request, response) {
   response.vary('Origin');
+  // Express also invokes a GET handler for HEAD. A bodyless request cannot consume the stream.
+  if (request.method !== 'GET') {
+    response.set({ Allow: 'GET', 'Cache-Control': 'no-store' });
+    return sendError(response, 405, 'METHOD_NOT_ALLOWED', 'Only GET can open the event stream.');
+  }
   if (Object.keys(request.query).length) {
     return sendError(response, 400, 'VALIDATION_ERROR', 'The event stream does not accept query parameters.');
   }
