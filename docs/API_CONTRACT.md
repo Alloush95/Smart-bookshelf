@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 Step 5.3. The backend implements 32 versioned routes plus the unversioned health check. Implemented administrative routes cover authentication, book and bookcase metadata, and shelf creation, renumbering, and safe hierarchy deletion. Other administrative business operations remain proposed.
+**Status:** Phase 6 Step 5.4. The backend implements 33 versioned routes plus the unversioned health check. Implemented administrative routes include the section reconciliation hold. Device management and reconciliation completion remain proposed.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -45,6 +45,7 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `DELETE /api/v1/bookcases/{bookcaseId}` | Admin | — | — | 204 for an empty bookcase. Errors in section 3. |
 | `DELETE /api/v1/shelves/{shelfId}` | Admin | — | — | 204 for a pristine shelf and its two sections. Errors in section 3. |
 | `GET /api/v1/sections/{sectionId}` | Public | — | — | 200 section detail. 400 `VALIDATION_ERROR`, 404 `SECTION_NOT_FOUND`. |
+| `PATCH /api/v1/sections/{sectionId}` | Admin | — | Required JSON | 200 reconciliation hold. A transition records `section.update`. Errors in section 3. |
 | `GET /api/v1/sections/{sectionId}/copies` | Public | `limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`, 404 `SECTION_NOT_FOUND`. |
 | `GET /api/v1/copies/{copyId}/location` | Public | Ignored | — | 200 assigned location, section 4. 400 `VALIDATION_ERROR`, 404 `COPY_NOT_FOUND`. |
 | `POST /api/v1/copies/{copyId}/locate` | Public | Ignored | — | 202 command receipt and command enqueue or reuse. Errors in section 4. |
@@ -177,7 +178,7 @@ The standalone public list applies supplied `bookId`, `sectionId`, and `status` 
 | `DELETE /shelves/{shelfId}` | Admin | Implemented. Delete an eligible uncommissioned shelf and its sections. |
 | `GET /sections/{sectionId}` | Public | Read section location, sensor/LED state, and known copies. |
 | `GET /sections/{sectionId}/copies` | Public | List copies currently known in the section. |
-| `PATCH /sections/{sectionId}` | Admin | Proposed. Make an audited section/device-assignment correction. |
+| `PATCH /sections/{sectionId}` | Admin | Implemented. Place the section on reconciliation hold. |
 
 ### Administrator bookcase metadata
 
@@ -280,7 +281,45 @@ Creation commits the shelf, both sections, one `shelf.create` audit row, and two
 | 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction contention. |
 | 500 | `INTERNAL_ERROR` | Unexpected failure, including section or audit insertion failure. |
 
-All responses use `Cache-Control: no-store`. Standalone section and device management remain proposed.
+All responses use `Cache-Control: no-store`. Standalone section creation and deletion and device management remain proposed.
+
+### Administrator section reconciliation hold
+
+`PATCH /api/v1/sections/44444444-4444-4444-8444-444444444444` requires a Section UUID, `Authorization: Bearer <accessToken>`, and uncompressed UTF-8 `Content-Type: application/json` up to 8 KiB. Omit query parameters. The JSON object must contain exactly one field, `requiresReconciliation`, with the Boolean value `true`.
+
+```json
+{ "requiresReconciliation": true }
+```
+
+`200 OK`
+
+```json
+{
+  "sectionId": "44444444-4444-4444-8444-444444444444",
+  "shelfId": "99d462a7-6c8c-478e-a902-7e64b20a7804",
+  "position": 1,
+  "side": "left",
+  "requiresReconciliation": true
+}
+```
+
+The original design leaves API boundaries and device mapping for team agreement. This operation requests reconciliation by setting the existing flag. Device provisioning, reassignment, and retirement belong to the dedicated Step 6 APIs. Reconciliation completion and baseline establishment require a later workflow. The hold provides no physical verification and does not shut down hardware.
+
+The transaction revalidates the administrator, then locks weight resolution, the Bookcase, Shelf, and Section in that order. Active registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` takes precedence over an already-held no-op. A transition commits with `section.update` audit snapshots and reason `manual_reconciliation_required`. An eligible section already on hold returns its current projection without another audit row. The audit evidence continues to block later shelf deletion under the historical-use rule.
+
+After commit, existing guards block ordinary classification, matching, automatic loan transitions, fresh candidate selection, and fresh borrowing confirmation where applicable. Existing guards can also defer cross-section return decisions when evidence in another section is unsafe. Previously committed work and idempotent retries retain their existing behavior. Sensor ingestion continues under its normal rules, including recording new measurements and queued readings. The PATCH itself preserves measurements, baseline provenance, assignments, inventory, borrowings, registrations, LED commands, readings, and events.
+
+| HTTP | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid UUID, query, JSON, encoding, or request fields. |
+| 401 | `ADMIN_AUTH_REQUIRED` | Invalid or absent administrator session. Includes `WWW-Authenticate: Bearer`. |
+| 404 | `SECTION_NOT_FOUND` | Section UUID is valid and absent. |
+| 409 | `SECTION_REGISTRATION_ACTIVE` | An active registration prevents the hold. |
+| 413 | `PAYLOAD_TOO_LARGE` | JSON exceeds 8 KiB. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction contention. |
+| 500 | `INTERNAL_ERROR` | Unexpected failure, including audit insertion failure. |
+
+All responses use `Cache-Control: no-store`. The initiating frontend uses the returned hold state and refreshes relevant REST resources after success. Public GET projections omit the hold flag and the endpoint emits no SSE notification, so other clients cannot discover the flag through those interfaces.
 
 ### Safe bookcase and shelf deletion
 

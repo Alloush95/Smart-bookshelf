@@ -3,6 +3,7 @@ import { postBookMetadata, patchBookMetadata } from '../controllers/admin-book.c
 import { postBookcaseMetadata, patchBookcaseMetadata } from '../controllers/admin-bookcase.controller.js';
 import { postShelf, patchShelf } from '../controllers/admin-shelf.controller.js';
 import { removeBookcase, removeShelf } from '../controllers/admin-hierarchy-deletion.controller.js';
+import { patchSectionHold } from '../controllers/admin-section.controller.js';
 import { authenticateAdmin } from '../middleware/admin-auth.js';
 import { sendError } from '../middleware/error-handler.js';
 
@@ -29,6 +30,7 @@ function parseMetadata(resource, reviver) {
 
 const parseBook = parseMetadata('Book');
 const parseBookcase = parseMetadata('Bookcase');
+const parseSection = parseMetadata('Section');
 const parseShelf = parseMetadata('Shelf', (key, value, context) =>
   // Validate the literal before a fraction can round to an integer.
   key === 'shelfNumber' && typeof value === 'number' && !/^[1-9]\d{0,9}$/.test(context?.source) ? NaN : value);
@@ -38,6 +40,7 @@ router.post('/bookcases', authenticateAdmin, parseBookcase, postBookcaseMetadata
 router.patch('/bookcases/:bookcaseId', authenticateAdmin, parseBookcase, patchBookcaseMetadata);
 router.post('/bookcases/:bookcaseId/shelves', authenticateAdmin, parseShelf, postShelf);
 router.patch('/shelves/:shelfId', authenticateAdmin, parseShelf, patchShelf);
+router.patch('/sections/:sectionId', authenticateAdmin, parseSection, patchSectionHold);
 router.delete('/bookcases/:bookcaseId', authenticateAdmin, removeBookcase);
 router.delete('/shelves/:shelfId', authenticateAdmin, removeShelf);
 router.use((error, _request, response, next) => {

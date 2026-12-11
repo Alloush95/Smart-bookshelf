@@ -308,7 +308,15 @@ Public bookcase reads keep their existing hierarchy shape and show a newly creat
 
 The server generates all IDs. Position 1 is left and position 2 is right. New sections have unknown measurements, no verified baseline, and `requiresReconciliation: true`. Renumbering leaves sections and dependent records intact. Incomplete shelves remain readable and return `409 SHELF_STRUCTURE_INVALID` on PATCH. Creation writes one shelf audit row and two section audit rows. A changed PATCH writes one shelf audit row. A no-op leaves audit history intact.
 
-Hierarchy writers acquire the administrator lock through transactional authorization, then the Bookcase row, then the Shelf row where applicable. PATCH reads the parent identifier before locking and rechecks the association under lock. Frontends refresh the relevant REST views after saving. Standalone section and device management remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-shelf-creation-and-renumbering).
+Hierarchy writers acquire the administrator lock through transactional authorization, then the Bookcase row, then the Shelf row where applicable. PATCH reads the parent identifier before locking and rechecks the association under lock. Frontends refresh the relevant REST views after saving. Standalone section creation and deletion and device management remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-shelf-creation-and-renumbering).
+
+### Administrator section reconciliation hold
+
+`PATCH /api/v1/sections/{sectionId}` accepts only `{"requiresReconciliation":true}`. Send the administrator Bearer token and uncompressed UTF-8 JSON up to 8 KiB, with no query parameters. The 200 response contains `sectionId`, `shelfId`, `position`, `side`, and `requiresReconciliation`. An active registration returns `409 SECTION_REGISTRATION_ACTIVE`, even when the flag is already set.
+
+The service reauthorizes inside the transaction, takes the shared weight-resolution lock, and locks Bookcase, Shelf, and Section in that order. The target Section lock serializes with sensor ingestion and blocks concurrent registration FK references while the state is checked. A changed request writes both persisted snapshots with `section.update` and reason `manual_reconciliation_required`. An eligible no-op adds no audit row.
+
+The existing reconciliation guards defer automatic processing and fresh decisions that require safe weight evidence. Sensor ingestion can continue to record observations and queue readings. The hold itself preserves measurement and baseline provenance, inventory, assignments, and history. Device assignment belongs to Step 6. Reconciliation completion and baseline establishment require a later workflow. The PATCH response provides the hold state to its caller. Public reads keep their current projection, and clients refresh relevant REST resources after success. No SSE notification is emitted. See the [complete contract](../../docs/API_CONTRACT.md#administrator-section-reconciliation-hold).
 
 ### Safe bookcase and shelf deletion
 
