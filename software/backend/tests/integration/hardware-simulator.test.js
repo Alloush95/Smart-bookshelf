@@ -7,7 +7,7 @@ import { afterEach, test } from 'node:test';
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testDatabase, testUrlString, verifyTestDatabase,
 } from './test-database.js';
-import { assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent } from './event-stream.js';
+import { assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent, readReturnedFrame } from './event-stream.js';
 
 const script = new URL('../../scripts/hardware-simulator.js', import.meta.url);
 const empty = async (client) => assert.ok(Object.values(await countApplicationRows(client)).every((count) => count === 0));
@@ -376,6 +376,7 @@ test('a selected ambiguity can be confirmed through HTTP before a later simulate
     assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items, []);
     const returned = await change(cli, 'return B');
     assert.equal(returned.queue.processed[0].direction, 'return');
+    await readReturnedFrame(stream, confirmation, fixture.sectionId);
     assert.equal(returned.state.verifiedBaselineGrams, '1400');
     const client = await connectClient(testUrlString);
     try {
@@ -475,7 +476,11 @@ test('interactive lifecycle uses authenticated HTTP, retries an identical lost r
       assert.equal(removed.queue.processed[0].direction, 'removal');
       assert.deepEqual(removed.state.physicalPresent, ['B', 'C']);
       const [unconfirmed] = (await api(fixture, '/borrowings/pending')).body.items;
+      const stream = await openEventStream(fixture.origin);
+      t.after(() => stream.close());
+      await assertEventHandshake(stream);
       const returned = await change(cli, 'return A');
+      await readReturnedFrame(stream, unconfirmed, fixture.sectionId);
       assert.equal(returned.queue.processed[0].direction, 'return');
       assert.equal(returned.state.verifiedBaselineGrams, '1400');
       assert.deepEqual((await api(fixture, '/borrowings/pending')).body.items, []);

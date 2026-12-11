@@ -70,6 +70,12 @@ export function publishBorrowingConfirmed({ borrowingId, copyId }) {
   if (Buffer.byteLength(frame) <= maxFrameBytes) broadcast(frame);
 }
 
+export function publishCopyReturned({ borrowingId, copyId, sectionId }) {
+  if ([borrowingId, copyId, sectionId].some((id) => typeof id !== 'string' || !isInventoryId(id))) return;
+  const frame = `event: copy.returned\ndata: ${JSON.stringify({ borrowingId, copyId, sectionId })}\n\n`;
+  if (Buffer.byteLength(frame) <= maxFrameBytes) broadcast(frame);
+}
+
 export function closeEventStreams() {
   shuttingDown = true;
   for (const response of subscribers) {

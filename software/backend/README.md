@@ -485,6 +485,7 @@ async function refresh() {
 stream.addEventListener('open', refresh);
 stream.addEventListener('borrowing.pending', refresh);
 stream.addEventListener('borrowing.confirmed', refresh);
+stream.addEventListener('copy.returned', refresh);
 stream.addEventListener('error', () => markDataStale());
 
 function dispose() {
@@ -503,7 +504,15 @@ data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
 
 ```
 
-Use the event as an invalidation hint to refresh pending borrowings, affected borrowing details or history, and relevant inventory. PostgreSQL and REST remain authoritative. Selection and confirmation replays, rejected requests, and rolled-back transactions are silent. Notifications are best effort and offer no replay. Return, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
+An automatic return emits one `copy.returned` frame per closed loan after commit, in copy ID order. Confirmed and unconfirmed returns use the same event, including when a single return contains both. The payload identifies the original borrowing, copy, and validated return section.
+
+```text
+event: copy.returned
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-uuid"}
+
+```
+
+Use the confirmation and return events as invalidation hints to refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Read the loan's current lifecycle from REST. PostgreSQL and REST remain authoritative. Retries, duplicate readings, rejected or unresolved returns, and rolled-back transactions are silent. Notifications are best effort and offer no replay. Unresolved-event, inventory, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
 
 Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
 

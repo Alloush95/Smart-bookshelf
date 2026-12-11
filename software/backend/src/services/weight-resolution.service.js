@@ -1,7 +1,7 @@
 import { Prisma } from '../generated/prisma/client.ts';
 import { matchAmbiguousRemoval, matchQueuedWeightReading, matchingLimits } from './weight-matching.service.js';
 import { isInventoryId } from './inventory.service.js';
-import { publishBorrowingPending } from './event-stream.service.js';
+import { publishBorrowingPending, publishCopyReturned } from './event-stream.service.js';
 import { baselineBlockReason, baselineEvidenceBlockReason, activeRegistrationStates } from './weight-detection.service.js';
 import {
   isResolutionLockBusy, lockResolutionSection, lockSectionInventory, lockSectionWeightSensor, lockWeightResolution,
@@ -574,6 +574,7 @@ async function resolveWeightChange(mode, {
       await attachResolutionCopies(transaction, weightEventId, copyIds, eligibleCopies,
         isReturn ? 'available' : 'awaiting_borrower_name');
       let newPendingBorrowings;
+      let closedBorrowings;
       if (isReturn) {
         for (const loan of returns.loans) {
           const closed = await transaction.borrowing.updateMany({
@@ -589,12 +590,18 @@ async function resolveWeightChange(mode, {
           });
           requireCount('borrowing closure', 1, closed.count);
         }
+        closedBorrowings = returns.loans
+          .map(({ borrowingId, copyId }) => ({ borrowingId, copyId, sectionId }))
+          .sort((a, b) => a.copyId.localeCompare(b.copyId));
       } else {
         newPendingBorrowings = await createPendingRemovalBorrowings(transaction, weightEventId, copyIds, reading.measuredAt);
       }
       await markReadingProcessed(transaction, sectionId, readingId);
       await advanceVerifiedBaseline(transaction, sectionId, readingId, reading.weightGrams, verifiedAt);
-      return { outcome: 'resolved', weightEventId, copyIds, ...(queue ? { direction } : {}), newPendingBorrowings };
+      return {
+        outcome: 'resolved', weightEventId, copyIds, ...(queue ? { direction } : {}),
+        newPendingBorrowings, closedBorrowings,
+      };
     }, { isolationLevel: 'ReadCommitted' });
   } catch (error) {
     if (isResolutionLockBusy(error)) {
@@ -602,9 +609,10 @@ async function resolveWeightChange(mode, {
     }
     throw error;
   }
-  const { newPendingBorrowings, ...result } = committed;
+  const { newPendingBorrowings, closedBorrowings, ...result } = committed;
   for (const { borrowingId, copyId } of newPendingBorrowings ?? []) {
     publishBorrowingPending({ borrowingId, copyId, weightEventId: result.weightEventId });
   }
+  for (const borrowing of closedBorrowings ?? []) publishCopyReturned(borrowing);
   return queue ? { ...result, sectionId, ...(readingId ? { readingId } : {}) } : result;
 }

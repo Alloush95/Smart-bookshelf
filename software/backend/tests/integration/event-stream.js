@@ -52,3 +52,9 @@ export async function readConfirmedFrame(stream, { borrowingId, copyId }) {
   assert.equal(frame, `event: borrowing.confirmed\ndata: ${JSON.stringify({ borrowingId, copyId })}`);
   return frame;
 }
+
+export async function readReturnedFrame(stream, { borrowingId, copyId }, sectionId) {
+  const frame = await stream.read();
+  assert.equal(frame, `event: copy.returned\ndata: ${JSON.stringify({ borrowingId, copyId, sectionId })}`);
+  return frame;
+}

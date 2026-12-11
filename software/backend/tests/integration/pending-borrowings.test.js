@@ -8,7 +8,7 @@ import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn 
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
 } from './test-database.js';
-import { assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent } from './event-stream.js';
+import { assertEventHandshake, openEventStream, readConfirmedFrame, readPendingEvent, readReturnedFrame } from './event-stream.js';
 
 const guard = await verifyTestDatabase();
 process.env.DATABASE_URL = testUrlString;
@@ -555,6 +555,7 @@ test('confirmation atomically updates the existing loan and copy and supports a 
   assert.equal((await resolve(42, 1400, resolveUniqueReturn, new Date())).outcome, 'resolved');
   const returned = await details(loan.borrowingId);
   assert.equal(returned.body.lifecycleStatus, 'returned');
+  await Promise.all([first, second].map((stream) => readReturnedFrame(stream, loan, sectionId)));
   assert.equal(returned.body.confirmedAt, response.body.confirmedAt);
   assert.equal(returned.body.borrowerName, borrowerName);
   await assertStreamQuiet(t, first, second);
@@ -623,6 +624,7 @@ test('confirmation rejects terminal history and leaves a new loan for the same c
   assert.equal((await confirmation(current.borrowingId, { borrowerName: 'New name' })).status, 200);
   await readConfirmedFrame(stream, current);
   assert.equal((await resolve(44, 1400, resolveUniqueReturn, new Date())).outcome, 'resolved');
+  await readReturnedFrame(stream, current, sectionId);
   assert.equal((await details(current.borrowingId)).body.lifecycleStatus, 'returned');
   assert.equal((await resolve(45, 1050, resolveUniqueRemoval, new Date())).outcome, 'resolved');
   const pending = await prisma.borrowing.findFirstOrThrow({ where: { copyId: old.copyId, returnedAt: null } });
@@ -713,6 +715,7 @@ test('automatic return wins an actual database lock race against confirmation', 
   assert.equal((await returning).outcome, 'resolved');
   assertConfirmationError(await confirming, 409, 'BORROWING_NOT_CONFIRMABLE');
   assert.equal((await details(loan.borrowingId)).body.lifecycleStatus, 'returned_unconfirmed');
+  await readReturnedFrame(stream, loan, sectionId);
   await assertStreamQuiet(t, stream);
 });
 
@@ -878,6 +881,7 @@ test('single-copy selection publishes once and historical retries remain silent 
   await readConfirmedFrame(stream, chosen.body.borrowings[0]);
   assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
   assert.equal((await resolve(42, 700, resolveUniqueReturn, new Date())).outcome, 'resolved');
+  await readReturnedFrame(stream, chosen.body.borrowings[0], sectionId);
   assert.equal((await select(ambiguous.weightEventId, [id(20)])).status, 200);
   // The next equal-weight removal is a distinct event and loan for the same copy.
   const next = await resolve(43, 350, recordUnresolvedWeightEvent, new Date());
@@ -1196,10 +1200,10 @@ test('two SSE subscribers receive one notification per committed copy and a hist
   t.diagnostic(JSON.stringify({ sseEvidence: { status: first.status, headers: Object.fromEntries(first.headers), seen, next } }));
 });
 
-test('SSE keeps a committed notification when a later queue transaction rolls back', async (t) => {
+test('SSE keeps committed removal and return notifications when a later queue transaction rolls back', async (t) => {
   await addCopy(20, 350);
   await addCopy(21, 450);
-  await prisma.weightReading.createMany({ data: [reading(41, 1050), reading(42, 600)] });
+  await prisma.weightReading.createMany({ data: [reading(41, 1050), reading(42, 1400), reading(43, 600)] });
   const client = await connectClient(testUrlString);
   try {
     await client.query(`
@@ -1214,14 +1218,16 @@ test('SSE keeps a committed notification when a later queue transaction rolls ba
     t.mock.timers.enable({ apis: ['setInterval'] });
     const stream = await subscribe(t);
     const run = await processWeightQueue({ sectionIds: [sectionId] });
-    assert.equal(run.processed.length, 1);
+    assert.deepEqual(run.processed.map(({ direction }) => direction), ['removal', 'return']);
     assert.equal(run.stops[0].reason, 'PROCESSING_FAILED');
     const message = await readPendingEvent(stream);
     assert.equal(message.copyId, id(20));
-    assert.equal((await page()).items.length, 1);
+    await readReturnedFrame(stream, message, sectionId);
+    assert.equal((await details(message.borrowingId)).body.lifecycleStatus, 'returned_unconfirmed');
+    assert.equal((await page()).items.length, 0);
     assert.equal(await prisma.borrowing.count(), 1);
-    assert.equal(await prisma.weightEvent.count(), 1);
-    assert.equal((await prisma.section.findUniqueOrThrow({ where: { sectionId } })).baselineWeightGrams.toString(), '1050');
+    assert.equal(await prisma.weightEvent.count(), 2);
+    assert.equal((await prisma.section.findUniqueOrThrow({ where: { sectionId } })).baselineWeightGrams.toString(), '1400');
     t.mock.timers.tick(15_000);
     assert.equal(await stream.read(), ': keep-alive');
   } finally {
@@ -1229,6 +1235,8 @@ test('SSE keeps a committed notification when a later queue transaction rolls ba
       await client.query('DROP TRIGGER IF EXISTS fail_sse_late_baseline ON sections; DROP FUNCTION IF EXISTS fail_sse_late_baseline();');
     } finally { await client.end(); }
   }
+  const recovered = await processWeightQueue({ sectionIds: [sectionId] });
+  assert.deepEqual(recovered.processed.map(({ direction }) => direction), ['removal']);
 });
 
 test('SSE stays silent for no-change and unresolved readings', async (t) => {

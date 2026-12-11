@@ -532,12 +532,13 @@ For the implemented REST workflow, refresh pending borrowings, details or histor
 |---|---|---|
 | `borrowing.pending` | Implemented. One notification per newly created pending borrowing after an automatically resolved unique removal or a fresh public candidate selection commits. | `borrowingId`, `copyId`, `weightEventId` |
 | `borrowing.confirmed` | Implemented. One notification after borrower confirmation commits the transition from `awaiting_borrower_name` to `borrowed`. | `borrowingId`, `copyId` |
+| `copy.returned` | Implemented. One notification per closed borrowing after an automatic return commits. Multiple-copy returns emit frames in copy ID order. | `borrowingId`, `copyId`, `sectionId` |
 
-On `borrowing.pending`, refresh pending borrowings and relevant inventory. On `borrowing.confirmed`, refresh pending borrowings, the affected borrowing details or history, and relevant inventory. Treat the notifications as invalidation hints and read the current state from REST. The confirmation event contains only the two IDs. Selection and confirmation replays, rejected requests, rolled-back operations, returns, unresolved outcomes, and no-change readings remain silent.
+On `borrowing.pending`, refresh pending borrowings and relevant inventory. On `borrowing.confirmed` and `copy.returned`, refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Treat the notifications as invalidation hints and read the current state from REST. `copy.returned` carries the original borrowing ID, copy ID, and validated return section ID. It covers both `returned` and `returned_unconfirmed`, including mixed multi-copy returns. Historical retries, duplicate reading deliveries, rejected or rolled-back operations, unresolved outcomes, and no-change readings remain silent.
 
-Later notification proposals include `removal.detected`, `copy.returned`, `weight-event.resolution-required`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
+Later notification proposals include `removal.detected`, `weight-event.resolution-required`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
 
-Example SSE frame:
+Example SSE frames
 
 ```text
 event: borrowing.pending
@@ -548,6 +549,12 @@ data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","weightEventId":"weig
 ```text
 event: borrowing.confirmed
 data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
+
+```
+
+```text
+event: copy.returned
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-uuid"}
 
 ```
 
