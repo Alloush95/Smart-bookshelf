@@ -5,7 +5,8 @@ import { authenticateAdmin } from '../middleware/admin-auth.js';
 import { sendError } from '../middleware/error-handler.js';
 import { parseAdminMetadata } from '../middleware/admin-json.js';
 import { deleteAdminDevice, getAdminDevices, postAdminDevice, patchAdminDevice, postMaintenancePulse } from '../controllers/admin-device.controller.js';
-import { getAdminDashboard, getAdminRegistration, getAdminWeightEvent, getAdminWeightEvents, postAdminEventResolution } from '../controllers/admin-operations.controller.js';
+import { getAdminDashboard, getAdminRegistration, getAdminWeightEvent, getAdminWeightEvents, postAdminEventResolution,
+  postRegistration, postRegistrationCancel, postRegistrationComplete } from '../controllers/admin-operations.controller.js';
 
 export function createAdminAuthRouter(isDeviceProvisioned) {
   const router = express.Router();
@@ -32,6 +33,10 @@ export function createAdminAuthRouter(isDeviceProvisioned) {
   router.delete('/devices/:deviceId', authenticateAdmin, deleteAdminDevice);
   router.post('/sections/:sectionId/led', authenticateAdmin, parseAdminMetadata('LED maintenance'), postMaintenancePulse);
   router.get('/registrations/:registrationId', authenticateAdmin, requireEmptyAdminRequest, getAdminRegistration);
+  const parseRegistration = parseAdminMetadata('Registration');
+  router.post('/sections/:sectionId/registrations', authenticateAdmin, parseRegistration, postRegistration);
+  router.post('/registrations/:registrationId/complete', authenticateAdmin, parseRegistration, postRegistrationComplete);
+  router.post('/registrations/:registrationId/cancel', authenticateAdmin, parseRegistration, postRegistrationCancel);
   router.get('/weight-events', authenticateAdmin, getAdminWeightEvents);
   router.get('/weight-events/:weightEventId', authenticateAdmin, requireEmptyAdminRequest, getAdminWeightEvent);
   router.post('/weight-events/:weightEventId/resolve', authenticateAdmin, parseAdminMetadata('Weight event'), postAdminEventResolution);

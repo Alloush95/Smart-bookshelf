@@ -96,11 +96,13 @@ async function fixture(complete = true) {
   return { shelfId, sectionId: sections[0].sectionId, otherSectionId: sections[1]?.sectionId };
 }
 
-function assertError(result, status, code) {
+function assertError(result, status, code, details) {
   assert.equal(result.status, status);
   assert.equal(result.headers.get('cache-control'), 'no-store');
   assert.equal(result.body.error.code, code);
-  assert.deepEqual(Object.keys(result.body.error).sort(), ['code', 'message', 'requestId']);
+  assert.deepEqual(Object.keys(result.body.error).sort(),
+    details ? ['code', 'details', 'message', 'requestId'] : ['code', 'message', 'requestId']);
+  if (details) assert.deepEqual(result.body.error.details, details);
   assert.match(result.body.error.requestId, /^[0-9a-f-]{36}$/);
   if (status === 401) assert.equal(result.headers.get('www-authenticate'), 'Bearer');
 }
@@ -1091,5 +1093,218 @@ test('operator login through hierarchy, simulated controller, maintenance, retir
     assertError(await request('/api/v1/admin/dashboard', { token }), 401, 'ADMIN_AUTH_REQUIRED');
   } finally {
     await new Promise((resolve) => listener.close(resolve));
+  }
+});
+
+async function registrationHardware(t, sectionId) {
+  const scale = await prisma.device.create({ data: sensor(sectionId) });
+  const hardwareApp = express();
+  hardwareApp.use(express.json({ reviver: captureReadingNumbers }));
+  hardwareApp.use('/api/v1/devices', createDeviceRouter(controllerConfig([scale.deviceId])));
+  hardwareApp.use(errorHandler);
+  const listener = hardwareApp.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  t.after(() => new Promise((resolve) => listener.close(resolve)));
+  const base = `http://127.0.0.1:${listener.address().port}`;
+  const send = (suffix, data) => request(`/api/v1/devices/${scale.deviceId}/${suffix}`, {
+    base, token: hardwareToken, method: 'POST', data,
+  });
+  const heartbeat = () => send('heartbeat', {
+    deviceId: scale.deviceId, status: 'online', reportedAt: new Date().toISOString(),
+  });
+  assert.equal((await heartbeat()).status, 200);
+  let sequence = 0;
+  return { ...scale, heartbeat, read: async (weightGrams, extra = {}) => {
+    await delay(5);
+    sequence += 1;
+    return send('readings', {
+      readingId: `registration-${sequence}`, sectionId, deviceId: scale.deviceId, sensorId: 'scale-a',
+      weightGrams, stable: true, sequence, measuredAt: new Date().toISOString(), ...extra,
+    });
+  } };
+}
+
+const registrationStart = (sectionId, token, data) =>
+  request(`/api/v1/admin/sections/${sectionId}/registrations`, { method: 'POST', token, data });
+const registrationWrite = (id, token, data, operation = 'complete') =>
+  request(`/api/v1/admin/registrations/${id}/${operation}`, { method: 'POST', token, data });
+const registrationRead = (id, token) => request(`/api/v1/admin/registrations/${id}`, { token });
+
+test('physical registration initializes a new section and a commissioned section and preserves loan history', async (t) => {
+  const { provisionAdmin } = await import('../../src/services/admin-accounts.js');
+  const email = 'registration-workflow@example.invalid';
+  const password = 'Synthetic registration fixture password';
+  await provisionAdmin(prisma, email, password);
+  const login = () => request('/api/v1/admin/auth/login', { method: 'POST', data: { email, password } });
+  const initialLogin = await login();
+  assert.equal(initialLogin.status, 200);
+  const { accessToken: token, admin: { adminId } } = initialLogin.body;
+  const next = await actor();
+  const { sectionId } = await fixture();
+  const controller = await registrationHardware(t, sectionId);
+  const { processNextQueuedWeightReading } = await import('../../src/services/weight-resolution.service.js');
+  const metadata = { title: 'Physical Registration', author: 'Fixture', isbn: null, physicalInventoryConfirmed: true };
+  const attempts = await Promise.all([registrationStart(sectionId, token, metadata), registrationStart(sectionId, token, metadata)]);
+  const created = attempts.find(({ status }) => status === 201);
+  assert.ok(created, JSON.stringify(attempts.map(({ body }) => body)));
+  const { registrationId, bookId } = created.body;
+  const duplicate = attempts.find(({ status }) => status !== 201);
+  assertError(duplicate, 409, 'REGISTRATION_ACTIVE', { registrationId });
+  assert.equal(await prisma.book.count(), 1);
+  assert.equal(created.headers.get('cache-control'), 'no-store');
+  assert.deepEqual((await registrationRead(registrationId, token)).body, created.body);
+  const action = (action, bearer = token) => registrationWrite(registrationId, bearer, { action });
+  assertError(await action('capture_before'), 409, 'REGISTRATION_EVIDENCE_PENDING');
+  assertError(await retire(token, controller.deviceId), 409, 'SECTION_REGISTRATION_ACTIVE');
+  const before = await controller.read(0);
+  assert.equal(before.status, 201);
+  assert.equal(before.body.processingStatus, 'queued');
+  assert.equal((await processNextQueuedWeightReading({ sectionId })).outcome, 'blocked');
+  const captured = await action('capture_before');
+  assert.equal(captured.status, 200, JSON.stringify(captured.body));
+  assert.equal(captured.body.beforeReadingId, before.body.readingId);
+  assert.equal(captured.body.beforeWeightGrams, '0');
+  await prisma.adminSession.updateMany({ where: { adminId }, data: {
+    issuedAt: new Date(Date.now() - 10_000), expiresAt: new Date(Date.now() - 1_000),
+  } });
+  assertError(await action('placed'), 401, 'ADMIN_AUTH_REQUIRED');
+  const renewed = await login();
+  assert.equal(renewed.status, 200);
+  assert.equal(renewed.body.admin.adminId, adminId);
+  assert.deepEqual((await registrationRead(registrationId, renewed.body.accessToken)).body, captured.body);
+  assert.equal((await controller.read(123.456)).status, 201); // Expected placement can precede confirmation.
+  const placed = await action('placed', renewed.body.accessToken);
+  assert.equal(placed.status, 202, JSON.stringify(placed.body));
+  assert.deepEqual((await action('placed', next.token)).body, placed.body);
+  assertError(await action('finalize', next.token), 409, 'REGISTRATION_EVIDENCE_PENDING');
+  const after = await controller.read(123.456);
+  const results = await Promise.all([action('finalize', next.token), action('finalize', next.token)]);
+  assert.equal(results[0].status, 200, JSON.stringify(results[0].body));
+  assert.deepEqual(results[1].body, results[0].body);
+  const { copyId } = results[0].body;
+  assert.equal(results[0].body.afterReadingId, after.body.readingId);
+  assert.equal(results[0].body.afterWeightGrams, '123.456');
+  assert.equal((await prisma.bookCopy.findUnique({ where: { copyId } })).registeredWeight.toString(), '123.456');
+  let section = await prisma.section.findUnique({ where: { sectionId } });
+  assert.equal(section.baselineReadingId, after.body.readingId);
+  assert.equal(section.requiresReconciliation, false);
+  assert.deepEqual((await prisma.weightReading.findMany({ orderBy: { sequence: 'asc' } }))
+    .map(({ processingStatus }) => processingStatus), ['ignored', 'ignored', 'processed']);
+  assert.equal((await prisma.registrationSession.findUnique({ where: { registrationId } })).adminId, adminId);
+  assert.equal((await prisma.auditLog.findFirst({ where: { entityId: registrationId, reason: 'finalize' } })).adminId, next.adminId);
+
+  assert.equal((await controller.read(0)).status, 201);
+  const removal = await processNextQueuedWeightReading({ sectionId });
+  assert.equal((await prisma.bookCopy.findUnique({ where: { copyId } })).status, 'awaiting_borrower_name', JSON.stringify(removal));
+  const { borrowingId } = await prisma.borrowing.findFirstOrThrow({ where: { copyId } });
+  const confirmation = await request(`/api/v1/borrowings/${borrowingId}/confirm`, {
+    method: 'POST', data: { borrowerName: 'Registration Fixture' },
+  });
+  assert.equal(confirmation.status, 200, JSON.stringify(confirmation.body));
+  assert.equal((await controller.read(123.456)).status, 201);
+  const returned = await processNextQueuedWeightReading({ sectionId });
+  const history = await prisma.borrowing.findUnique({ where: { borrowingId } });
+  assert.equal(history.lifecycleStatus, 'returned', JSON.stringify(returned));
+  const commissioned = await registrationStart(sectionId, next.token, { bookId, physicalInventoryConfirmed: true });
+  assert.equal(commissioned.status, 201, JSON.stringify(commissioned.body));
+  const id = commissioned.body.registrationId;
+  assert.equal((await controller.read(123.456)).status, 201);
+  assert.equal((await registrationWrite(id, next.token, { action: 'capture_before' })).status, 200);
+  assert.equal((await registrationWrite(id, next.token, { action: 'placed' })).status, 202);
+  assert.equal((await controller.read(345.679)).status, 201);
+  const second = await registrationWrite(id, next.token, { action: 'finalize' });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  assert.equal((await prisma.bookCopy.findUnique({ where: { copyId: second.body.copyId } })).registeredWeight.toString(), '222.223');
+  assert.equal(await prisma.bookCopy.count(), 2);
+  assert.deepEqual(await prisma.borrowing.findUnique({ where: { borrowingId } }), history);
+  assertError(await registrationWrite(id, next.token, { reason: 'abandoned' }, 'cancel'), 409, 'REGISTRATION_STATE_CONFLICT');
+  const third = await registrationStart(sectionId, next.token, { bookId, physicalInventoryConfirmed: true });
+  assert.equal(third.status, 201);
+  const thirdId = third.body.registrationId;
+  const retained = await controller.read(345.679);
+  assert.equal(retained.status, 201);
+  assert.equal((await registrationWrite(thirdId, next.token, { action: 'capture_before' })).status, 200);
+  const stopped = await registrationWrite(thirdId, next.token, { reason: 'abandoned' }, 'cancel');
+  assert.equal(stopped.status, 200);
+  assert.equal(stopped.body.beforeReadingId, retained.body.readingId);
+  section = await prisma.section.findUnique({ where: { sectionId } });
+  assert.equal(section.baselineReadingId, second.body.afterReadingId);
+  assert.equal(section.requiresReconciliation, true);
+  assert.equal(await prisma.auditLog.count({ where: { entityId: sectionId, reason: 'registration_cancelled' } }), 1);
+  assert.equal((await prisma.weightReading.findUnique({ where: { readingId: retained.body.readingId } })).processingStatus, 'queued');
+  const late = await controller.read(400, { measuredAt: second.body.completedAt });
+  assert.equal(late.status, 201);
+  assert.equal(late.body.processingStatus, 'review_required');
+  section = await prisma.section.findUnique({ where: { sectionId } });
+  assert.equal(section.baselineReadingId, second.body.afterReadingId);
+  assert.equal(section.requiresReconciliation, true);
+});
+
+test('physical registration rejects stale or unsafe observations, expires, and cancels without losing evidence', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const controller = await registrationHardware(t, sectionId);
+  const payload = { title: 'Expired fixture', author: 'Fixture', physicalInventoryConfirmed: true };
+  assertError(await registrationStart(sectionId, token, { ...payload, weight: 5 }), 400, 'VALIDATION_ERROR');
+  assertError(await registrationStart(sectionId, token, { ...payload, physicalInventoryConfirmed: false }), 400, 'VALIDATION_ERROR');
+  const created = await registrationStart(sectionId, token, payload);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const id = created.body.registrationId;
+  const write = (value, operation) => registrationWrite(id, token, value, operation);
+  assertError(await write({ reason: 'expired' }, 'cancel'), 409, 'REGISTRATION_STATE_CONFLICT');
+  assert.equal((await controller.read(-1)).status, 400);
+  const stale = await controller.read(0, { sequence: 1, measuredAt: new Date(Date.now() - 180_000).toISOString() });
+  assert.equal(stale.status, 201);
+  assert.equal(stale.body.processingStatus, 'review_required');
+  const preserved = await snapshotApplicationRows(guard);
+  assertError(await write({ action: 'capture_before' }), 409, 'REGISTRATION_EVIDENCE_UNSAFE');
+  assert.deepEqual(await snapshotApplicationRows(guard), preserved);
+  await prisma.registrationSession.update({ where: { registrationId: id }, data: { createdAt: new Date(Date.now() - 901_000) } });
+  const expired = await snapshotApplicationRows(guard);
+  assertError(await write({ action: 'capture_before' }), 409, 'REGISTRATION_EXPIRED');
+  assertError(await registrationStart(sectionId, token, payload), 409, 'REGISTRATION_ACTIVE', { registrationId: id });
+  assert.deepEqual(await snapshotApplicationRows(guard), expired);
+  const cancelled = await write({ reason: 'expired' }, 'cancel');
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.equal(cancelled.body.state, 'failed');
+  assert.deepEqual((await write({ reason: 'expired' }, 'cancel')).body, cancelled.body);
+  assert.equal((await prisma.weightReading.findUnique({ where: { readingId: stale.body.readingId } })).processingStatus, 'review_required');
+  assert.equal(await prisma.bookCopy.count(), 0);
+  assert.equal(await prisma.borrowing.count(), 0);
+  assertError(await registrationStart(sectionId, token, payload), 409, 'REGISTRATION_SECTION_UNSAFE');
+});
+
+test('physical registration does not skip conflicting observations and rolls back finalization if auditing fails', async (t) => {
+  const { token } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  for (const [section, contradictory] of [[sectionId, true], [otherSectionId, false]]) {
+    const controller = await registrationHardware(t, section);
+    const start = await registrationStart(section, token, { title: 'Rollback fixture', author: 'Fixture', physicalInventoryConfirmed: true });
+    assert.equal(start.status, 201, JSON.stringify(start.body));
+    const { registrationId } = start.body;
+    const advance = (action) => registrationWrite(registrationId, token, { action });
+    assert.equal((await controller.read(0)).status, 201);
+    assert.equal((await advance('capture_before')).status, 200);
+    assert.equal((await advance('placed')).status, 202);
+    assert.equal((await controller.read(0)).status, 201);
+    assertError(await advance('finalize'), 409, 'REGISTRATION_EVIDENCE_PENDING');
+    assert.equal((await controller.read(100)).status, 201);
+    if (contradictory) {
+      assert.equal((await controller.read(50)).status, 201);
+      assert.equal((await controller.read(100)).status, 201);
+      const before = await snapshotApplicationRows(guard);
+      assertError(await advance('finalize'), 409, 'REGISTRATION_EVIDENCE_UNSAFE');
+      assert.deepEqual(await snapshotApplicationRows(guard), before);
+    } else {
+      await prisma.$executeRaw`ALTER TABLE audit_logs ADD CONSTRAINT registration_audit_fixture CHECK (reason IS DISTINCT FROM 'registration_completed')`;
+      try {
+        const before = await snapshotApplicationRows(guard);
+        assertError(await advance('finalize'), 500, 'INTERNAL_ERROR');
+        assert.deepEqual(await snapshotApplicationRows(guard), before);
+      } finally {
+        await prisma.$executeRaw`ALTER TABLE audit_logs DROP CONSTRAINT registration_audit_fixture`;
+      }
+      assert.equal((await advance('finalize')).status, 200);
+    }
   }
 });

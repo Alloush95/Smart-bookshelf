@@ -60,7 +60,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$devic
 
 Use the next sequence for an existing stream. New submissions return `201` with the database-generated `readingId`, original `deviceMessageId`, server `receivedAt`, and `processingStatus`. An identical retry returns `200` with the original identifiers and receipt time. Resend the same serialized body after a timeout. Persist unacknowledged messages and the contiguous sequence counter across reboot. A sequence conflict or gap must be resolved before proceeding. There is no automatic counter reset.
 
-Use nonnegative grams as a plain JSON decimal with up to three fractional digits. The provisional capacity is configurable through `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and update measured section weight; unstable observations are ignored for processing and still consume their sequence. Unsafe timing is retained for review and requires reconciliation. Active registration readings are also held for review. Verified baselines and inventory remain untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
+Use nonnegative grams as a plain JSON decimal with up to three fractional digits. The provisional capacity is configurable through `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and ordinarily update measured section weight. During audited registration they queue for authenticated review without updating the section measurement. Unstable observations consume their sequence and are ignored for ordinary processing. Unsafe timing is retained for review and requires reconciliation. Ingestion leaves verified baselines and inventory untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
 
 ## Public Locate
 
@@ -326,7 +326,13 @@ Logical registration supplies a UUID and starts offline with null contact and re
 
 ### Administrative inventory and operational review
 
-The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited dismissal and selection of an existing verified removal combination. Use the dashboard for bounded counts and registration detail for observing persisted progress. Physical registration writes, unsupported event decisions, reconciliation completion, and borrowing cancellation require the outstanding decisions in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited dismissal and selection of an existing verified removal combination. Use the dashboard for bounded counts. Unsupported event decisions, reconciliation completion, and borrowing cancellation require the outstanding decisions in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+
+### Physical book registration
+
+With an effectively online sensor and administrator session, start registration with confirmed physical inventory. For a pristine section, start before sending readings and capture a stable zero observation. For a commissioned section, capture a stable weight consistent with its verified baseline. Use the authenticated completion actions `capture_before`, `placed`, and `finalize` in order, and get a new stable reading after `placed`. Each transition returns the persisted registration detail. A retryable evidence conflict calls for another stable observation.
+
+The session lasts 15 minutes. Expiry preserves the evidence and holds the section for authenticated cancellation. Any authorized administrator can resume an unexpired session or cancel it. Cancellation preserves readings and leaves the section on reconciliation hold. Refresh affected REST resources after finalization or cancellation. See the [API contract](../../docs/API_CONTRACT.md#physical-copy-registration-writes).
 
 ### Administrator device corrections and reassignment
 

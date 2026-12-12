@@ -12,6 +12,14 @@ const select = { bookId: true, title: true, author: true, isbn: true };
 const createPolicy = { entityType: 'book', operation: 'create', idField: 'bookId', fields };
 const updatePolicy = { ...createPolicy, operation: 'update' };
 
+export async function createAuditedBook(transaction, authorization, data) {
+  const book = await transaction.book.create({ data, select });
+  await recordAdminAudit(transaction, authorization, createPolicy, {
+    entityId: book.bookId, previousData: null, newData: book,
+  });
+  return book;
+}
+
 export async function saveBookMetadata(context, data, bookId) {
   const { prisma } = await import('../config/database.js');
   try {
@@ -32,9 +40,7 @@ export async function saveBookMetadata(context, data, bookId) {
         previousData = await transaction.book.findUniqueOrThrow({ where, select });
         if (Object.entries(data).every(([key, value]) => previousData[key] === value)) return { book: previousData };
         book = await transaction.book.update({ where, data, select });
-      } else {
-        book = await transaction.book.create({ data, select });
-      }
+      } else return { book: await createAuditedBook(transaction, authorization, data) };
 
       await recordAdminAudit(transaction, authorization, bookId ? updatePolicy : createPolicy, {
         entityId: book.bookId, previousData, newData: book,

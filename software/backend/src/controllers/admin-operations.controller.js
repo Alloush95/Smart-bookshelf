@@ -10,6 +10,8 @@ import { queryIssue } from './query-validation.js';
 import { selectAmbiguousRemoval } from '../services/weight-resolution.service.js';
 import { matchingLimits } from '../services/weight-matching.service.js';
 import { readAdminDashboard } from '../services/admin-dashboard.service.js';
+import { advanceRegistration, registrationSelect, startRegistration } from '../services/admin-registration.service.js';
+import { bookMetadataLimits } from './admin-book.controller.js';
 
 const copyErrors = {
   missing: [404, 'COPY_NOT_FOUND', 'Copy not found.'],
@@ -42,15 +44,74 @@ export async function getAdminRegistration(request, response) {
   const { prisma } = await import('../config/database.js');
   const registration = await prisma.registrationSession.findUnique({
     where: { registrationId },
-    select: {
-      registrationId: true, sectionId: true, bookId: true, copyId: true, state: true, beforeReadingId: true,
-      afterReadingId: true, beforeWeightGrams: true, afterWeightGrams: true, createdAt: true,
-      completionRequestedAt: true, completedAt: true, failedAt: true,
-    },
+    select: registrationSelect,
   });
   if (!registration) return sendError(response, 404, 'REGISTRATION_NOT_FOUND', 'Registration not found.');
   return response.status(200).json(registration);
 }
+
+const registrationErrors = {
+  active: [409, 'REGISTRATION_ACTIVE', 'A registration is already active.'],
+  expired: [409, 'REGISTRATION_EXPIRED', 'The registration has expired. Cancel it to release the section.'],
+  state: [409, 'REGISTRATION_STATE_CONFLICT', 'The operation is incompatible with the registration state.'],
+  sensor: [409, 'REGISTRATION_SENSOR_UNAVAILABLE', 'An effectively online configured weight sensor is required.'],
+  sectionUnsafe: [409, 'REGISTRATION_SECTION_UNSAFE', 'The section is ineligible for registration.'],
+  pending: [409, 'REGISTRATION_EVIDENCE_PENDING', 'Wait for fresh stable registration evidence.'],
+  unsafeEvidence: [409, 'REGISTRATION_EVIDENCE_UNSAFE', 'The registration evidence requires reconciliation.'],
+  busy: [503, 'SERVICE_UNAVAILABLE', 'Registration is temporarily unavailable.'],
+  missing: [404, 'REGISTRATION_NOT_FOUND', 'Registration not found.'],
+  sectionMissing: [404, 'SECTION_NOT_FOUND', 'Section not found.'],
+  bookMissing: [404, 'BOOK_NOT_FOUND', 'Book not found.'],
+};
+
+function registrationResult(response, result) {
+  if (result.outcome === 'unauthorized') return adminAuthRequired(response);
+  if (result.outcome) {
+    const [status, code, message] = registrationErrors[result.outcome];
+    return sendError(response, status, code, message, result.details);
+  }
+  return response.status(result.status).json(result.registration);
+}
+
+function invalidRegistration(response) {
+  return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid registration request.');
+}
+
+export async function postRegistration(request, response) {
+  const { sectionId } = request.params;
+  const { body, query } = request;
+  if (!isInventoryId(sectionId) || !request.is('application/json') || Object.keys(query).length ||
+      !body || Object.getPrototypeOf(body) !== Object.prototype || body.physicalInventoryConfirmed !== true) {
+    return invalidRegistration(response);
+  }
+  const { physicalInventoryConfirmed: _confirmed, ...metadata } = body;
+  let data;
+  if (Object.hasOwn(metadata, 'bookId')) {
+    if (Object.keys(metadata).length !== 1 || !isInventoryId(metadata.bookId)) return invalidRegistration(response);
+    data = { bookId: metadata.bookId.toLowerCase() };
+  } else {
+    data = validatedMetadata({ body: metadata, query, is: request.is.bind(request) },
+      bookMetadataLimits, ['title', 'author'], 'isbn');
+    if (!data) return invalidRegistration(response);
+  }
+  return registrationResult(response, await startRegistration(response.locals.adminAuth, sectionId.toLowerCase(), data));
+}
+
+const registrationActions = ['capture_before', 'placed', 'finalize'];
+const cancellationReasons = ['abandoned', 'expired', 'incorrect_placement', 'sensor_failure'];
+function registrationAction(field, allowed) {
+  return async (request, response) => {
+    const { registrationId } = request.params;
+    const { body } = request;
+    if (!isInventoryId(registrationId) || !request.is('application/json') || Object.keys(request.query).length ||
+        !body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 1 ||
+        !allowed.includes(body[field])) return invalidRegistration(response);
+    return registrationResult(response, await advanceRegistration(response.locals.adminAuth,
+      registrationId.toLowerCase(), { [field]: body[field] }));
+  };
+}
+export const postRegistrationComplete = registrationAction('action', registrationActions);
+export const postRegistrationCancel = registrationAction('reason', cancellationReasons);
 
 const eventQuery = new Set(['sectionId', 'resolutionStatus', 'from', 'to', 'limit', 'cursor']);
 const eventStatuses = new Set([...openEventStatuses, 'resolved', 'dismissed']);

@@ -4,11 +4,11 @@ import { saveBookMetadata } from '../services/admin-book.service.js';
 import { isInventoryId } from '../services/inventory.service.js';
 import { validatedMetadata } from './metadata-validation.js';
 
-const limits = new Map([['title', 300], ['author', 200], ['isbn', 32]]);
+export const bookMetadataLimits = new Map([['title', 300], ['author', 200], ['isbn', 32]]);
 
 async function writeMetadata(request, response, isUpdate) {
   const { bookId } = request.params;
-  const data = validatedMetadata(request, limits, isUpdate ? [] : ['title', 'author'], 'isbn');
+  const data = validatedMetadata(request, bookMetadataLimits, isUpdate ? [] : ['title', 'author'], 'isbn');
   if (!data || (isUpdate && !isInventoryId(bookId))) {
     return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid book metadata request.');
   }

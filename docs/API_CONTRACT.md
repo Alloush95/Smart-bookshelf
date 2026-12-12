@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 is partially complete. The backend implements 45 versioned routes plus the unversioned health check. Physical registration writes, some administrative event decisions, reconciliation completion, and borrowing cancellation remain blocked.
+**Status:** Phase 6 is partially complete. The backend implements 48 versioned routes plus the unversioned health check. Some administrative event decisions, reconciliation completion, borrowing cancellation, and early LED OFF remain blocked.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -70,6 +70,9 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `DELETE /api/v1/admin/devices/{deviceId}` | Admin | — | — | 204 retired device or idempotent retry. Errors in section 7. |
 | `POST /api/v1/admin/sections/{sectionId}/led` | Admin | — | Required JSON | 202 queued timed pulse. Errors in section 4. |
 | `GET /api/v1/admin/registrations/{registrationId}` | Admin | — | — | 200 persisted registration detail. Errors in section 7. |
+| `POST /api/v1/admin/sections/{sectionId}/registrations` | Admin | — | Required JSON | 201 registration detail. |
+| `POST /api/v1/admin/registrations/{registrationId}/complete` | Admin | — | Required JSON | 200 registration detail or 202 placement recorded. |
+| `POST /api/v1/admin/registrations/{registrationId}/cancel` | Admin | — | Required JSON | 200 failed registration detail. |
 | `GET /api/v1/admin/weight-events` | Admin | `resolutionStatus, sectionId, from, to, limit, cursor` | — | 200 event page. See section 7. |
 | `GET /api/v1/admin/weight-events/{weightEventId}` | Admin | — | — | 200 persisted event evidence. See section 7. |
 | `POST /api/v1/admin/weight-events/{weightEventId}/resolve` | Admin | — | Required JSON | 200 audited offered removal selection or dismissal. See section 7. |
@@ -575,7 +578,7 @@ The HTTP request, bounds, ordering and receipt below are provisional pending har
 - `weightGrams` is a nonnegative plain JSON decimal literal with up to three fractional digits and nine whole-number digits, without an exponent. The service validates the original literal and persists the exact decimal. `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` sets the inclusive capacity in that format. It defaults to `20000` grams for local testing. These values are provisional software settings. Capacity and precision for physical hardware require calibration.
 - `readingId` in the request is an opaque hardware message ID and is stored as `deviceMessageId`. The server generates an independent UUID for the persisted reading. `sequence` is a plain nonnegative JSON safe integer, stored as PostgreSQL BigInt. The first accepted reading for a logical device may start at any valid sequence. Later new submissions must be contiguous, including unstable or review-required readings. A gap or reuse of a sequence with a different message is rejected before persistence.
 - `measuredAt` uses UTC with a trailing `Z` and up to three fractional-second digits. `receivedAt` is the server receipt time. The provisional window includes reports up to 120 seconds old and 5 seconds ahead. A structurally valid new message outside that window, or older than the last trustworthy sensor timestamp or current section observation, is stored as `review_required`. It consumes its sequence, leaves the last trustworthy observation and baseline intact, and sets `requiresReconciliation`. A later trustworthy observation may refresh the observed weight while reconciliation is still required. Equal timestamps are allowed when sequence advances.
-- A timely, ordered stable reading is `queued` and updates the latest measured section weight and its timestamp. A timely, ordered unstable reading is `ignored` and leaves that measurement unchanged. A timely stable reading during active registration is retained as `review_required` and leaves the observation and baseline unchanged. Active registration alone does not set the reconciliation flag. Registration readings must be explicitly classified before future processing.
+- A timely, ordered stable reading is `queued` and ordinarily updates the latest measured section weight and its timestamp. A timely, ordered unstable reading is `ignored` and leaves that measurement unchanged. During an audited active registration, a timely stable reading is queued for authenticated registration review and leaves the section measurement and baseline unchanged. Stable readings from legacy active registrations without a start audit remain `review_required`. Late observations from a completed registration interval are `review_required` and set a reconciliation hold. Active registration alone does not set that flag.
 
 `201 Created` returns the durable receipt:
 
@@ -810,7 +813,7 @@ The workflow is online heartbeat → public Locate → authenticated poll → su
 
 Only the administrator signs in. Readers do not need accounts.
 
-The authentication, device, and inventory rows marked implemented are available. Physical-copy registration and other proposed administrative operations remain future work.
+The authentication, device, and inventory rows marked implemented are available. Physical-copy registration is implemented. Other proposed administrative operations remain future work.
 
 | Method and path | Access | Purpose |
 |---|---|---|
@@ -824,9 +827,10 @@ The authentication, device, and inventory rows marked implemented are available.
 | `DELETE /admin/devices/{deviceId}` | Admin token | Retire a logical device and retain its history. |
 | `GET /admin/weight-events` | Admin token | Review unresolved and historical weight events; filter by `resolutionStatus`, `sectionId`, and time range. |
 | `GET /admin/weight-events/{weightEventId}` | Admin token | Review one weight event, its candidate combinations, readings, and resolution history. |
-| `POST /admin/sections/{sectionId}/registrations` | Admin token | Blocked. Start physical-copy registration. |
-| `POST /admin/registrations/{registrationId}/complete` | Admin token | Blocked. Signal placement and complete from a trustworthy reading. |
+| `POST /admin/sections/{sectionId}/registrations` | Admin token | Implemented. Start physical-copy registration. |
+| `POST /admin/registrations/{registrationId}/complete` | Admin token | Implemented. Authenticated capture, placement confirmation, and finalization. |
 | `GET /admin/registrations/{registrationId}` | Admin token | Read persisted registration progress and provenance. |
+| `POST /admin/registrations/{registrationId}/cancel` | Admin token | Implemented. Close an active session and preserve evidence on hold. |
 
 ### Administrator device listing and logical registration
 
@@ -1087,16 +1091,23 @@ Use the operation-specific policy and snapshot rules in the [backend audit docum
 }
 ```
 
-#### Proposed physical-copy registration writes
+#### Physical-copy registration writes
 
-Registration is admin-only and a separate operating mode from automatic return detection:
+All three writes require administrator Bearer authentication, a UUID path parameter, no query parameters, and uncompressed UTF-8 JSON up to 8 KiB. Responses use `Cache-Control: no-store`. Successful responses use the exact GET projection above. UUID and timestamp fields are strings or null where applicable. Weight snapshots are exact decimal strings or null.
 
-1. Start registration for a section, identifying either existing book metadata with `bookId` or new metadata (`title`, `author`, `isbn`). The backend waits for and stores a stable section weight **before** the new physical book is added.
-2. After the baseline is returned, the administrator adds one copy and calls the completion endpoint.
-3. The backend takes the next stable section reading and calculates `registeredWeight = afterWeightGrams - beforeWeightGrams`. It creates a BookCopy only for a valid positive difference and returns its `copyId`. Normal registration does not ask an administrator to type a weight.
-4. While a registration session is active, its weight change is attributed to registration, not interpreted as a borrow or return. Registration must not run concurrently with another registration or return matching in the same section.
+Start accepts exactly `{"bookId":"<uuid>","physicalInventoryConfirmed":true}` or new metadata with `title`, `author`, optional nullable `isbn`, and `physicalInventoryConfirmed: true`. The confirmation is an operator assertion. A successful start returns 201 in `awaiting_baseline`. An active registration takes precedence over section eligibility or book lookup and returns 409 `REGISTRATION_ACTIVE` with `details.registrationId`, without creating metadata. An eligible section has a configured, effectively online sensor and either trusted baseline and consistent inventory or pristine empty history. The latter must demonstrate a tared zero before placement.
 
-Registration state values such as `awaiting_baseline`, `awaiting_book`, `awaiting_stable_reading`, `completed`, and `failed` are registration-session states, not BookCopy statuses. Manual weight entry, if ever needed for a correction, is not the normal registration workflow and must be an explicit, audited admin action.
+Complete accepts exactly one `action`: `capture_before` (200, `awaiting_baseline → awaiting_book`), `placed` (202, `awaiting_book → awaiting_stable_reading`, recording the server placement boundary), or `finalize` (200, `awaiting_stable_reading → completed`). Retrying an action whose transition already succeeded returns the persisted projection and that action's original status without writing. An active session expires 15 minutes after creation. Expiry takes precedence over progression and successful action replay while the session is active.
+
+Cancel accepts exactly one `reason`: `abandoned`, `expired`, `incorrect_placement`, or `sensor_failure`. Cancel changes an active registration to `failed` and places the section on reconciliation hold. The `expired` reason requires the deadline to have passed. An identical cancellation retry returns 200. Other terminal state or reason conflicts return 409. Expiry alone writes nothing and does not release the section. Any currently authenticated administrator can advance or cancel a session, subject to the deadline and evidence checks.
+
+Error order is authentication, input validation, transaction authorization and resource lookup, active registration or terminal/expiry checks, then sensor and evidence checks. Invalid requests return 400 `VALIDATION_ERROR`, missing authentication returns 401 `ADMIN_AUTH_REQUIRED` with a Bearer challenge, and missing resources return 404 `SECTION_NOT_FOUND`, `BOOK_NOT_FOUND`, or `REGISTRATION_NOT_FOUND`. Conflicts return 409 `REGISTRATION_ACTIVE`, `REGISTRATION_EXPIRED`, `REGISTRATION_STATE_CONFLICT`, `REGISTRATION_SECTION_UNSAFE`, `REGISTRATION_SENSOR_UNAVAILABLE`, `REGISTRATION_EVIDENCE_PENDING` (retry after a fresh stable observation), or `REGISTRATION_EVIDENCE_UNSAFE` (cancel and reconcile). Contention returns 503 `SERVICE_UNAVAILABLE`. Unexpected errors remain sanitized.
+
+Stable, timely in-session observations are queued for authenticated review, with ordinary resolution blocked. Unsafe observations retain `review_required`. Finalization validates the contiguous interval, current assignment, chronology, capacity and the pre- and post-placement weight plateaus. Covered queued observations become `ignored`, except the selected after reading becomes `processed` and anchors the completed registration. Unsafe observations are never reclassified. Cancellation leaves observations untouched.
+
+Effective writes record registration create/update audits, plus book creation where applicable, copy creation on finalization, and actual section baseline or hold changes. The current administrator is the audit actor. Refresh registration detail after a write and the catalog after creating new book metadata. Refresh inventory, hierarchy, section and dashboard REST views after finalization or cancellation. No SSE is emitted.
+
+For pristine sections, start before sending readings. The section must have no prior weight readings, registrations, weight events, copies, retired sensors, or stored weight measurements. After start, submit a fresh stable zero reading before the operator places a book. For commissioned sections the captured weight must be within the configured noise tolerance of the trusted baseline. The observation window is bounded to 512 rows. Eligible readings use the current sensor assignment and must be received and measured after start. The before and after readings must be no more than 120 seconds old at selection. Finalization requires a fresh stable latest observation after the placement boundary and a positive change above noise. A reading from the registration interval that arrives after finalization is held for review.
 
 ## 8. Real-time events
 
@@ -1347,65 +1358,20 @@ Unknown filter UUIDs on the standalone copy list yield an empty result. Inventor
 }
 ```
 
-### Proposed physical-copy registration example
+### Physical-copy registration example
 
-`POST /admin/sections/44444444-4444-4444-8444-444444444444/registrations` for new metadata:
-
-```json
-{
-  "book": {
-    "title": "The Left Hand of Darkness",
-    "author": "Ursula K. Le Guin",
-    "isbn": "9780441478125"
-  }
-}
-```
-
-For another physical copy of existing metadata, supply `{ "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b" }` instead of `book`.
-
-`201 Created` after a stable pre-add reading:
+`POST /api/v1/admin/sections/44444444-4444-4444-8444-444444444444/registrations`
 
 ```json
 {
-  "registrationId": "78fa9201-6a66-45a9-ae55-000000000016",
-  "sectionId": "44444444-4444-4444-8444-444444444444",
-  "state": "awaiting_book",
-  "beforeWeightGrams": 846.2,
-  "instruction": "Add one physical copy, then complete this registration."
+  "title": "The Left Hand of Darkness",
+  "author": "Ursula K. Le Guin",
+  "isbn": "9780441478125",
+  "physicalInventoryConfirmed": true
 }
 ```
 
-After adding one book:
-
-`POST /admin/registrations/78fa9201-6a66-45a9-ae55-000000000016/complete`
-
-```json
-{}
-```
-
-`202 Accepted`; the backend waits for the next stable reading. `GET /admin/registrations/78fa9201-6a66-45a9-ae55-000000000016` returns the completed result:
-
-```json
-{
-  "registrationId": "78fa9201-6a66-45a9-ae55-000000000016",
-  "sectionId": "44444444-4444-4444-8444-444444444444",
-  "state": "completed",
-  "beforeWeightGrams": 846.2,
-  "afterWeightGrams": 1158.6,
-  "copy": {
-    "copyId": "11111111-1111-4111-8111-111111111111",
-    "bookId": "ab66047c-6e25-41a6-a2ed-9f4fbd76e48b",
-    "sectionId": "44444444-4444-4444-8444-444444444444",
-    "registeredWeight": 312.4,
-    "status": "available",
-    "archive": {
-      "archivedAt": null,
-      "archivedByAdminId": null,
-      "reason": null
-    }
-  }
-}
-```
+Use the returned `registrationId` for all three calls to `POST /api/v1/admin/registrations/{registrationId}/complete`. After a stable pre-add reading, send `{"action":"capture_before"}`. Place one book, then send `{"action":"placed"}`. After another stable reading measured after placement confirmation, send `{"action":"finalize"}`. Use the `copyId` from the final registration projection to look up the copy and its registered weight.
 
 ### Retrieve pending removals after page load/reconnect (public)
 

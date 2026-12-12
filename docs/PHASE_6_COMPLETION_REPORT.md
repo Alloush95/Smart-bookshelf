@@ -1,31 +1,34 @@
 # Phase 6 backend completion report
 
-The branch started this work with Steps 1–6.2 complete and 365 previously verified tests across 33 files. Nine additional routes bring the implemented total to 46. The three planned routes outside that total are both physical registration writes and borrowing cancellation. The implemented event action supports offered removal selection and invalid detection dismissal. Full Phase 6 implementation and its full physical registration-to-return workflow remain blocked.
+The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 adds the two physical registration writes and the authorized cancellation route, bringing the total to 49. The implemented event action supports offered removal selection and invalid detection dismissal. Full Phase 6 remains open on additional event resolution and reconciliation, borrowing cancellation, and early LED OFF.
 
 | Step | Remaining scope | Status |
 |---|---|---|
 | 6.3 | DELETE administrator device | Implemented. All 16 device tests passed on disposable PostgreSQL. |
 | 6.4 | POST administrator section LED | Implemented timed ON. All 44 focused device, Locate and polling tests passed. Early OFF needs an acknowledged firmware protocol. |
-| 7 | POST section registration, POST registration completion, GET registration detail | Read-only detail verified by one focused test. Writes blocked on progression, attribution and abandonment rules. |
+| 7 | Start, advance, read, and cancel physical registrations | Implemented, including authenticated progression and cancellation with retained evidence. |
 | 8 | PATCH copy, POST copy archive | Implemented. Five focused copy tests passed on disposable PostgreSQL, including three checkpoint evidence regressions. |
 | 9 | GET event list and detail, POST event resolution | Implemented reads, offered removal selection, and audited dismissal. Two focused tests passed. Other decisions and clearing holds remain blocked. |
 | 10 | POST borrowing cancellation | Blocked on the disposition of a copy whose open loan is cancelled while its physical presence is uncertain. |
 | 11 | GET administrator dashboard | Implemented and verified on empty and populated data by one focused test. |
 | 12 | Public SSE semantics and frontend refresh review | Reviewed all four publishers and documented administrator REST invalidation. Committed administrator removal selection reuses borrowing.pending. |
-| 13 | Combined backend integration verification | Supported path passed from operator login through hierarchy, simulated controllers, maintenance, retirement, replacement, dashboard and logout. The physical-registration-to-return path remains blocked at registration. |
+| 13 | Combined backend integration verification | The checkpoint covered login through hierarchy, simulated controllers, maintenance, retirement, replacement, dashboard and logout. Step 7 adds controlled physical registration through removal, confirmation and return. |
 | 14 | Independent audit and final disposable-database verification | Source and contract review complete for the implemented subset. Full suite passed. Phase completion remains blocked. |
 
 Use the implemented route reference as the endpoint inventory. Only verified disposable PostgreSQL receives test writes. The owner performs all Git and GitHub writes.
 
 ## Implemented endpoint inventory
 
-The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 46 implemented endpoints. This work adds nine:
+The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 49 implemented endpoints. The checkpoint and Step 7 added these routes:
 
 | Method and path | Behavior |
 |---|---|
 | `DELETE /api/v1/admin/devices/{deviceId}` | Soft retirement and replacement eligibility. |
 | `POST /api/v1/admin/sections/{sectionId}/led` | Queues the existing timed ON pulse. |
 | `GET /api/v1/admin/registrations/{registrationId}` | Reads persisted registration progress. |
+| `POST /api/v1/admin/sections/{sectionId}/registrations` | Starts a registration with confirmed physical inventory. |
+| `POST /api/v1/admin/registrations/{registrationId}/complete` | Captures the pre-add reading, records placement, or finalizes from fresh evidence. |
+| `POST /api/v1/admin/registrations/{registrationId}/cancel` | Fails an abandoned or expired registration and places the section on hold. |
 | `PATCH /api/v1/copies/{copyId}` | Corrects an eligible recorded section assignment and places affected sections on hold. |
 | `POST /api/v1/copies/{copyId}/archive` | Archives an eligible copy with administrator attribution. |
 | `GET /api/v1/admin/weight-events` | Lists bounded, filtered event summaries. |
@@ -42,7 +45,7 @@ The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 46 imp
 - Physical LED OFF and early cancellation need a controller acknowledgement protocol that can establish the actual effect. Device credential provisioning remains a separate operator action. The REST refresh matrix documents what clients can recover on reconnect and which state is visible only in administrative views.
 - A PostgreSQL driver deprecation warning appeared during relational event-detail verification with the current dependency version. The focused tests passed. Dependency vulnerability status remains unverified because npm returned `ENOTFOUND` for the registry.
 
-## Final verification
+## Partial checkpoint verification
 
 The partial checkpoint review identified three corrections:
 
@@ -61,15 +64,19 @@ Created the completion report, `src/controllers/admin-operations.controller.js`,
 
 Modified the API contract, backend README, admin device controller, admin authentication and metadata routers, admin device, hierarchy deletion and section services, device command and health services, weight-resolution service, and `tests/integration/admin-device.test.js`.
 
-The corrected subset is safe to preserve in a partial Phase 6 checkpoint. Full Phase 6 merge readiness remains blocked on the four outstanding designs. The repository owner controls commit, push, PR and merge decisions.
+The corrected subset was preserved in the partial Phase 6 checkpoint. The repository owner controls commit, push, PR and merge decisions.
 
 Final read-only Git inspection showed `feature/backend-admin` even with its locally recorded upstream, with 12 modified tracked files, five untracked files and no staged changes. The implementation introduced no schema, migration, dependency, lockfile, frontend or firmware changes.
 
-## Physical registration decision
+## Step 7 physical registration
 
-The existing registration fields store the initiating Admin and selected before/after reading IDs. They do not authorize a later sensor request to act as that administrator. Ingestion puts both stable registration observations and unsafe observations into `review_required`, without a durable per-reading registration attribution. Starting a session would also block the section indefinitely if a client vanished, because there is no approved abandonment writer with an audit actor. Approve an authenticated advancement and expiry workflow that can prove the selected before/after readings and release abandoned sessions with durable attribution. An alternative is an explicitly authorized backend actor and persisted reading attribution. Neither a sensor credential nor an Admin foreign key substitutes for the live transaction-bound proof used by business audits.
+The start audit records the sensor assignment and previous reading boundary. An exclusive active session, database timestamps, ordered reading evidence, and the explicit before/after references identify the reviewed interval. Ingestion leaves registration progress and its actor to authenticated administrator requests. Finalization writes the copy, registration, reading dispositions, verified baseline and business audits together. Controlled removal, confirmation, and return exercise the new baseline through ordinary matching.
 
-An option for review is to require authenticated advancement after each capture, including an explicit finalization replay after a stable post-add reading arrives. The contract would define attribution to an active registration, require freshness and contiguous sequence checks under lock, and specify who can expire a session after a bounded deadline. Fully asynchronous finalization instead needs a durable actor and an evidence link that survive session expiry and process restart.
+The operator confirms physical inventory and placement. The sensor evidence establishes the measured change, and the system cannot independently count books with the same aggregate weight. A pristine section must start before its first reading and produce stable zero before placement. Contradictions or observations beyond the bounded evidence window require cancellation and reconciliation. Expiry alone performs no writes. No live hardware, frontend, or unattended progression was verified.
+
+The full Step 7 regression run passed **382 tests across 33 files** (377 host and five seed), including the 379-test checkpoint baseline. There were no failures, cancellations or skips. Prisma validation passed, and the three existing migrations deployed and reported up to date on both disposable PostgreSQL databases. The original development volume's read-only content fingerprints matched. Syntax checks passed for 96 JavaScript files, 54 JSON contract examples parsed, and the 49 documented method-and-path pairs matched the route definitions. Whitespace checks passed.
+
+The final focused rerun passed all three registration tests, including same-administrator reauthentication, cancellation of a commissioned registration with retained evidence, and audit rollback. The PostgreSQL driver emitted its existing concurrent-query deprecation warning during the tests.
 
 ## Physical reconciliation gap
 
