@@ -183,12 +183,17 @@ test('records an exact hold audit once, preserves the public projection and exis
   const stream = await openEventStream(origin);
   try {
     await assertEventHandshake(stream);
+    const [{ now: beforeHold }] = await prisma.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
     assertHeld(await hold(sectionId, token), fixture);
+    const [{ now: afterHold }] = await prisma.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
     assertHeld(await hold(sectionId, token), fixture);
     const [audit] = await prisma.auditLog.findMany();
-    const previousData = { sectionId, shelfId, position: 1, side: 'left', requiresReconciliation: false };
+    const previousData = { sectionId, shelfId, position: 1, side: 'left', requiresReconciliation: false,
+      baselineReadingId: fixture.baselineReadingId, heldAt: null };
+    const heldAt = Date.parse(audit.newData.heldAt);
+    assert.ok(heldAt >= beforeHold.getTime() && heldAt <= afterHold.getTime());
     assert.deepEqual(audit, { auditId: audit.auditId, adminId, action: 'section.update', entityType: 'section',
-      entityId: sectionId, previousData, newData: { ...previousData, requiresReconciliation: true },
+      entityId: sectionId, previousData, newData: { ...previousData, requiresReconciliation: true, heldAt: audit.newData.heldAt },
       reason: 'manual_reconciliation_required', createdAt: audit.createdAt,
     });
     const after = await snapshotApplicationRows(guard);

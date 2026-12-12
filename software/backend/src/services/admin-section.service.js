@@ -10,6 +10,22 @@ const policy = { entityType: 'section', operation: 'update', idField: 'sectionId
   sectionId: { type: 'uuid' }, shelfId: { type: 'uuid' }, position: { type: 'number' },
   side: { type: 'text' }, requiresReconciliation: { type: 'boolean' },
 } };
+const manualHoldReason = 'manual_reconciliation_required';
+const manualHoldPolicy = { ...policy, fields: {
+  ...policy.fields, baselineReadingId: { type: 'uuid', nullable: true },
+  heldAt: { type: 'timestamp', nullable: true },
+} };
+
+export async function manualHoldBoundary(transaction, sectionId, baselineReadingId) {
+  const audit = await transaction.auditLog.findFirst({
+    where: { entityType: 'section', entityId: sectionId, action: 'section.update', reason: manualHoldReason },
+    orderBy: [{ createdAt: 'desc' }, { auditId: 'desc' }], select: { newData: true },
+  });
+  const evidence = audit?.newData;
+  if (evidence?.requiresReconciliation !== true || evidence.baselineReadingId !== baselineReadingId) return null;
+  const time = Date.parse(evidence.heldAt);
+  return Number.isFinite(time) ? new Date(time) : null;
+}
 
 export async function lockAdminSections(transaction, sectionIds) {
   const where = { sectionId: { in: sectionIds } };
@@ -74,7 +90,26 @@ export async function holdSection(context, sectionId) {
         where: { sectionId, state: { in: activeRegistrationStates } }, select: { registrationId: true },
       });
       if (registration) return { outcome: 'registrationActive' };
-      return { section: await setSectionReconciliation(transaction, authorization, locked.section, 'manual_reconciliation_required') };
+      const previous = locked.section;
+      const where = { sectionId };
+      const { baselineReadingId } = await transaction.section.findUniqueOrThrow({ where, select: { baselineReadingId: true } });
+      if (previous.requiresReconciliation) {
+        if (await manualHoldBoundary(transaction, sectionId, baselineReadingId)) return { section: previous };
+        const openLoan = await transaction.borrowing.findFirst({
+          where: { copy: { sectionId }, lifecycleStatus: { in: ['awaiting_borrower_name', 'borrowed'] } },
+          select: { borrowingId: true },
+        });
+        if (!openLoan) return { section: previous };
+      }
+      const section = previous.requiresReconciliation ? previous :
+        await transaction.section.update({ where, data: { requiresReconciliation: true }, select });
+      const [{ heldAt }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS "heldAt"`;
+      await recordAdminAudit(transaction, authorization, manualHoldPolicy, {
+        entityId: sectionId, reason: manualHoldReason,
+        previousData: { ...previous, baselineReadingId, heldAt: null },
+        newData: { ...section, baselineReadingId, heldAt },
+      });
+      return { section };
     }, { isolationLevel: 'ReadCommitted', maxWait: 2000, timeout: 5000 });
   } catch (error) {
     if (isResolutionLockBusy(error) || ['P2028', 'P2034'].includes(error.code)) return { outcome: 'busy' };

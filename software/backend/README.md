@@ -326,7 +326,7 @@ Logical registration supplies a UUID and starts offline with null contact and re
 
 ### Administrative inventory and operational review
 
-The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited invalid-detection dismissal, selection of an offered removal, selection of an offered original-section return, and confirmation of restored physical inventory. Use the dashboard for bounded counts. Borrowing cancellation and early LED OFF remain open in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited invalid-detection dismissal, selection of an offered removal, selection of an offered original-section return, and confirmation of restored physical inventory. Use the dashboard for bounded counts. Early LED OFF remains open in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
 
 For an ambiguous return, the operator verifies exactly one complete offered set with `select_return`. All selected copies must come from the detecting section and have open loans from that section. The backend rechecks the full candidate search and the original evidence before closing the loans. Refresh the event, section, inventory and borrowing views after a fresh decision.
 
@@ -337,6 +337,12 @@ For a misplaced return, remove the book from the detecting section and use `conf
 After confirming the recorded inventory is physically present, obtain an administrator preview from `GET /api/v1/admin/sections/{sectionId}/reconciliation`. Compare individual copy IDs, review outstanding readings, resolve open weight events separately, and wait for a fresh stable observation from the current sensor. POST the preview's snapshot token, selected reading ID, exact present-copy IDs and reviewed-reading IDs, with explicit physical inventory confirmation. Empty sets are valid. A conflicting preview requires a fresh GET.
 
 A successful confirmation establishes a new baseline and clears the hold. It keeps all readings and events, audits each reading disposition and the confirmed inventory, and leaves copies and loans unchanged. Refresh section, hierarchy, inventory, review and dashboard views after success. An incomplete preview is blocked at 32 entries per collection. See the [API contract](../../docs/API_CONTRACT.md#administrator-section-reconciliation).
+
+### Borrowing cancellation
+
+For an erroneous pending or confirmed loan, explicitly hold its original section using the existing administrative Section endpoint. Obtain a fresh stable reading and use the reconciliation preview to verify the exact physical inventory with the loaned copy included. Send the reading, verified copy IDs, confirmation, and reason `incorrect_borrowing` to `POST /api/v1/admin/borrowings/{borrowingId}/cancel`. The copy must be physically present. A copy brought back after a legitimate borrowing uses ordinary return processing.
+
+Cancellation preserves the original loan history and leaves the section on hold. After cancellation, obtain a new reading and reconcile before ordinary weight matching resumes. Refresh borrowing, pending, inventory, section, and reconciliation REST views. See the [API contract](../../docs/API_CONTRACT.md#administrator-borrowing-cancellation).
 
 ### Physical book registration
 

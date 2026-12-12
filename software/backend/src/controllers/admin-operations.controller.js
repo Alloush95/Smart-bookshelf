@@ -13,6 +13,7 @@ import { readAdminDashboard } from '../services/admin-dashboard.service.js';
 import { advanceRegistration, registrationSelect, startRegistration } from '../services/admin-registration.service.js';
 import { bookMetadataLimits } from './admin-book.controller.js';
 import { confirmReconciliation, previewReconciliation, reconciliationLimit } from '../services/admin-reconciliation.service.js';
+import { borrowingCancellationReason, cancelAdminBorrowing } from '../services/admin-borrowing.service.js';
 
 const copyErrors = {
   missing: [404, 'COPY_NOT_FOUND', 'Copy not found.'],
@@ -137,6 +138,28 @@ function reconciliationIds(values) {
   if (!Array.isArray(values) || values.length > reconciliationLimit || !values.every(isInventoryId)) return null;
   const ids = values.map((value) => value.toLowerCase()).sort();
   return new Set(ids).size === ids.length ? ids : null;
+}
+
+export async function postBorrowingCancellation(request, response) {
+  const { borrowingId } = request.params;
+  const { body } = request;
+  if (!isInventoryId(borrowingId) || !request.is('application/json') || Object.keys(request.query).length ||
+      !body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 4 ||
+      body.reason !== borrowingCancellationReason || !isInventoryId(body.readingId) ||
+      body.physicalInventoryConfirmed !== true) {
+    return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid borrowing cancellation request.');
+  }
+  const presentCopyIds = reconciliationIds(body.presentCopyIds);
+  if (!presentCopyIds?.length) return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid present-copy IDs.');
+  const { outcome, receipt } = await cancelAdminBorrowing(response.locals.adminAuth, borrowingId.toLowerCase(), {
+    reason: borrowingCancellationReason, readingId: body.readingId.toLowerCase(), presentCopyIds,
+  });
+  if (outcome === 'unauthorized') return adminAuthRequired(response);
+  if (outcome === 'missing') return sendError(response, 404, 'BORROWING_NOT_FOUND', 'Borrowing not found.');
+  if (outcome === 'busy') return sendError(response, 503, 'SERVICE_UNAVAILABLE', 'Borrowing cancellation is temporarily unavailable.');
+  if (outcome === 'conflict') return sendError(response, 409, 'BORROWING_CANCELLATION_CONFLICT',
+    'The borrowing or physical inventory evidence is ineligible for cancellation.');
+  return response.status(200).json(receipt);
 }
 
 export async function getSectionReconciliation(request, response) {

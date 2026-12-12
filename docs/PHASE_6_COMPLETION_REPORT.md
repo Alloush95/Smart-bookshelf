@@ -1,6 +1,6 @@
 # Phase 6 backend completion report
 
-The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 brought the total to 49 with physical registration. Section reconciliation adds preview and confirmation, bringing the total to 51. Advanced weight-event decisions extend the existing resolution route. Full Phase 6 remains open on borrowing cancellation and early LED OFF.
+The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 brought the total to 49 with physical registration. Section reconciliation brought the total to 51. Advanced weight-event decisions extend the existing resolution route. Borrowing cancellation adds one route, bringing the total to 52. Full Phase 6 remains open on early LED OFF.
 
 | Step | Remaining scope | Status |
 |---|---|---|
@@ -10,7 +10,7 @@ The partial checkpoint shipped 46 implemented routes and 379 passing tests acros
 | 8 | PATCH copy, POST copy archive | Implemented. Five focused copy tests passed on disposable PostgreSQL, including three checkpoint evidence regressions. |
 | 9 | GET event list and detail, POST event resolution | Implemented reads, removal selection, original-section return selection, physical inventory restoration, and audited invalid-detection dismissal. |
 | Reconciliation | GET section preview, POST section confirmation | Implemented physical inventory verification and an audited baseline reset with explicit reading dispositions. |
-| 10 | POST borrowing cancellation | Blocked on the disposition of a copy whose open loan is cancelled while its physical presence is uncertain. |
+| 10 | POST borrowing cancellation | Implemented for eligible pending and confirmed loans with verified physical presence. |
 | 11 | GET administrator dashboard | Implemented and verified on empty and populated data by one focused test. |
 | 12 | Public SSE semantics and frontend refresh review | Reviewed all four publishers and documented administrator REST invalidation. Committed administrator removal selection reuses borrowing.pending. |
 | 13 | Combined backend integration verification | The checkpoint covered login through hierarchy, simulated controllers, maintenance, retirement, replacement, dashboard and logout. Step 7 adds controlled physical registration through removal, confirmation and return. |
@@ -20,7 +20,7 @@ Use the implemented route reference as the endpoint inventory. Only verified dis
 
 ## Implemented endpoint inventory
 
-The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 51 implemented endpoints. This tranche of Phase 6 added these routes:
+The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 52 implemented endpoints. This tranche of Phase 6 added these routes:
 
 | Method and path | Behavior |
 |---|---|
@@ -32,11 +32,12 @@ The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 51 imp
 | `POST /api/v1/admin/registrations/{registrationId}/cancel` | Fails an abandoned or expired registration and places the section on hold. |
 | `GET /api/v1/admin/sections/{sectionId}/reconciliation` | Previews recorded inventory, current sensor evidence, loans, and blockers without writing. |
 | `POST /api/v1/admin/sections/{sectionId}/reconciliation` | Verifies the exact inventory assertion and reviewed evidence, establishes the baseline, and clears the hold. |
+| `POST /api/v1/admin/borrowings/{borrowingId}/cancel` | Cancels an erroneous open loan with verified physical inventory and retains the hold. |
 | `PATCH /api/v1/copies/{copyId}` | Corrects an eligible recorded section assignment and places affected sections on hold. |
 | `POST /api/v1/copies/{copyId}/archive` | Archives an eligible copy with administrator attribution. |
 | `GET /api/v1/admin/weight-events` | Lists bounded, filtered event summaries. |
 | `GET /api/v1/admin/weight-events/{weightEventId}` | Reads persisted measurement, candidate, association and audit evidence. |
-| `POST /api/v1/admin/weight-events/{weightEventId}/resolve` | Selects a verified offered removal set or dismisses an invalid detection. |
+| `POST /api/v1/admin/weight-events/{weightEventId}/resolve` | Selects a verified offered removal or return, confirms restored inventory, or dismisses an invalid detection. |
 | `GET /api/v1/admin/dashboard` | Reads bounded operational counts from one database snapshot. |
 
 ## Audit and handover
@@ -112,6 +113,14 @@ The final full regression run passed **390 tests across 33 files** (385 host and
 
 Prisma validation and deployment of all three existing migrations passed on two disposable PostgreSQL databases, both reporting up to date. The original development volume's read-only content fingerprint matched. Syntax passed for 97 JavaScript files, 57 JSON contract examples parsed, all 51 method-and-path pairs matched route definitions, and whitespace checks passed. The existing PostgreSQL driver deprecation warning remains. Git inspection was read-only. There are 12 modified tracked files and nothing staged.
 
-## Borrowing cancellation gap
+## Borrowing cancellation
 
-The database permits cancelling a pending or confirmed loan that has no return record. The copy model offers available, awaiting borrower name, borrowed, and archived states. A cancellation without verified physical presence cannot safely assert availability, and keeping a borrowed or pending copy without an open loan breaks matching assumptions. Archiving the copy would remove a distinct inventory record from active circulation without an archival decision. Approve a copy disposition that remains represented and protected until verified reconciliation, or require verified presence in a supported reconciliation workflow before cancellation. An API that fabricates a return or silently changes physical availability remains outside scope.
+An authorized administrator can cancel an erroneous open loan when the section is on a timed administrative hold and a fresh observation supports the exact confirmed inventory with the target copy included. The original borrowing, borrower name, removal event and reading history remain intact. The copy becomes available, and matching stays blocked until a separate reconciliation uses an observation measured and received after cancellation. Identical retries return the stored receipt. The operation creates no return event or SSE notification.
+
+The existing Section hold endpoint records a database-clock boundary against the current baseline. On a section already held without a timed manual boundary, an explicit request records that boundary if there is an open loan. Established hold retries keep the original timestamp. Cancellation remains blocked when inventory cannot be verified or the existing 32-entry evidence limits are exceeded.
+
+The implementation adds `software/backend/src/services/admin-borrowing.service.js`. It updates `src/routes/admin-auth.routes.js`, `src/controllers/admin-operations.controller.js`, `src/services/admin-section.service.js`, `src/services/admin-reconciliation.service.js`, `tests/integration/admin-device.test.js`, and `tests/integration/admin-section.test.js` under `software/backend/`. The API contract, backend README, and this report document preview reuse, the cancellation receipt, and subsequent reconciliation.
+
+The final regression run passed **394 tests across 33 files** (389 host and five seed), including the 390-test baseline. The four focused cancellation tests and manual-hold audit test also passed separately. They covered pending and confirmed loans, absent and equal-weight substitute inventory, unsafe evidence, concurrency, audit rollback, and ordinary borrowing and return after fresh reconciliation. Testing used simulated controllers.
+
+Prisma validation and deployment of all three existing migrations passed, and both disposable PostgreSQL databases reported up to date. The original development volume's read-only content fingerprint matched. Syntax passed for 98 JavaScript files, 58 JSON contract examples parsed, all 52 documented method-and-path pairs matched route definitions, and whitespace checks passed. Git inspection was read-only. There are nine modified tracked files and one untracked implementation file, with nothing staged.

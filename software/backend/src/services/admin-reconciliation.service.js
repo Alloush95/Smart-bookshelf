@@ -78,7 +78,10 @@ async function safeAnchor(transaction, section, sensor, candidate, now, capacity
     SELECT GREATEST(
       (SELECT max(failed_at) FROM registration_sessions WHERE section_id = ${section.sectionId}::uuid),
       (SELECT max(resolved_at) FROM weight_events WHERE section_id = ${section.sectionId}::uuid),
-      (SELECT max(created_at) FROM audit_logs WHERE entity_type = 'section'
+      (SELECT max(loan.cancelled_at) FROM borrowings AS loan
+        JOIN weight_events AS removal ON removal.weight_event_id = loan.removal_event_id
+        WHERE removal.section_id = ${section.sectionId}::uuid AND loan.lifecycle_status = 'cancelled'),
+      (SELECT max(COALESCE((new_data->>'heldAt')::timestamptz, created_at)) FROM audit_logs WHERE entity_type = 'section'
         AND entity_id = ${section.sectionId}::uuid AND new_data->>'requiresReconciliation' = 'true')
     ) AS boundary
   `;
@@ -92,7 +95,7 @@ async function safeAnchor(transaction, section, sensor, candidate, now, capacity
   return !event && !registration;
 }
 
-async function snapshot(transaction, sectionId, now, restorationEventId) {
+async function snapshot(transaction, sectionId, now, { restorationEventId, cancelledCopyId } = {}) {
   const section = await transaction.section.findUnique({ where: { sectionId }, select: baselineSelect });
   if (!section) return bad('missing');
   const device = await transaction.device.findFirst({
@@ -154,7 +157,7 @@ async function snapshot(transaction, sectionId, now, restorationEventId) {
       copy.registeredWeight.gt(0) && (copy.status === 'available' ? !loansByCopy.has(copy.copyId)
         : loansByCopy.get(copy.copyId)?.lifecycleStatus === copy.status));
 
-  const presentCopies = copies.filter(({ status }) => status === 'available')
+  const presentCopies = copies.filter(({ status, copyId }) => status === 'available' || copyId === cancelledCopyId)
     .map(({ copyId, registeredWeight }) => ({ copyId, registeredWeight: registeredWeight.toFixed() }));
   const total = bounded && validInventory ? presentCopies.reduce(
     (sum, copy) => sum.plus(copy.registeredWeight), new decimal(0),
@@ -180,7 +183,7 @@ async function snapshot(transaction, sectionId, now, restorationEventId) {
     expectedWeightGrams: total?.toFixed() ?? null, differenceGrams: difference?.toFixed() ?? null,
     readingsToReview: readings.slice(0, reconciliationLimit).map(readingView),
     weightEvents: events.slice(0, reconciliationLimit), eligible: blockers.length === 0, blockingReasons: blockers };
-  const snapshotToken = view.eligible && !restorationEventId ? createHash('sha256')
+  const snapshotToken = view.eligible && !restorationEventId && !cancelledCopyId ? createHash('sha256')
     .update(JSON.stringify({ view, copies: copies.map(({ copyId, status, registeredWeight }) =>
       [copyId, status, registeredWeight.toFixed()]), policy: [capacity.toString(), noise] })).digest('hex') : null;
   return { preview: { ...view, snapshotToken }, section, current, readings };
@@ -188,22 +191,38 @@ async function snapshot(transaction, sectionId, now, restorationEventId) {
 
 // The event writer holds the shared resolution and Section locks. The assessment
 // consumes no observations and cannot establish a baseline.
-export async function verifyRestoredInventory(transaction, event, request) {
-  const { sectionId, weightEventId, detectedAt } = event;
+async function lockEvidenceInventory(transaction, sectionId, readingId) {
   await transaction.$queryRaw`
     SELECT device_id FROM devices WHERE section_id = ${sectionId}::uuid AND type = 'weight_sensor'
       AND retired_at IS NULL FOR UPDATE NOWAIT
   `;
   const [reading] = await transaction.$queryRaw`
-    SELECT reading_id FROM weight_readings WHERE reading_id = ${request.readingId}::uuid
+    SELECT reading_id FROM weight_readings WHERE reading_id = ${readingId}::uuid
       AND section_id = ${sectionId}::uuid FOR UPDATE NOWAIT
   `;
   if (!reading) return false;
   await lockSectionInventory(transaction, sectionId);
-  const { preview, current } = await snapshot(transaction, sectionId, await dbNow(transaction), weightEventId);
+  return true;
+}
+
+export async function verifyRestoredInventory(transaction, event, request) {
+  const { sectionId, weightEventId, detectedAt } = event;
+  if (!await lockEvidenceInventory(transaction, sectionId, request.readingId)) return false;
+  const { preview, current } = await snapshot(transaction, sectionId, await dbNow(transaction), { restorationEventId: weightEventId });
   return preview.eligible && current.readingId === request.readingId &&
     current.measuredAt > detectedAt && current.receivedAt > detectedAt &&
     sameIds(request.presentCopyIds, preview.presentCopies.map(({ copyId }) => copyId));
+}
+
+// The cancellation writer already holds the resolution and Section locks.
+export async function verifyCancellationInventory(transaction, { sectionId, copyId, boundary }, request) {
+  if (!await lockEvidenceInventory(transaction, sectionId, request.readingId)) return null;
+  const { preview, current } = await snapshot(transaction, sectionId, await dbNow(transaction), { cancelledCopyId: copyId });
+  if (!preview.eligible || current.readingId !== request.readingId ||
+      current.measuredAt <= boundary || current.receivedAt <= boundary ||
+      !request.presentCopyIds.includes(copyId) ||
+      !sameIds(request.presentCopyIds, preview.presentCopies.map(({ copyId: id }) => id))) return null;
+  return current;
 }
 
 export async function previewReconciliation(sectionId) {

@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 is partially complete. The backend implements 50 versioned routes plus the unversioned health check. Borrowing cancellation and early LED OFF remain blocked.
+**Status:** Phase 6 is partially complete. The backend implements 51 versioned routes plus the unversioned health check. Early LED OFF remains blocked.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -73,6 +73,7 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `POST /api/v1/admin/sections/{sectionId}/registrations` | Admin | — | Required JSON | 201 registration detail. |
 | `POST /api/v1/admin/registrations/{registrationId}/complete` | Admin | — | Required JSON | 200 registration detail or 202 placement recorded. |
 | `POST /api/v1/admin/registrations/{registrationId}/cancel` | Admin | — | Required JSON | 200 failed registration detail. |
+| `POST /api/v1/admin/borrowings/{borrowingId}/cancel` | Admin | — | Required JSON | 200 audited cancellation receipt. |
 | `GET /api/v1/admin/weight-events` | Admin | `resolutionStatus, sectionId, from, to, limit, cursor` | — | 200 event page. See section 7. |
 | `GET /api/v1/admin/weight-events/{weightEventId}` | Admin | — | — | 200 persisted event evidence. See section 7. |
 | `POST /api/v1/admin/weight-events/{weightEventId}/resolve` | Admin | — | Required JSON | 200 audited removal selection, original-section return selection, inventory restoration, or invalid-detection dismissal. See section 7. |
@@ -340,7 +341,7 @@ All responses use `Cache-Control: no-store`. Standalone section creation and del
 
 The original design leaves API boundaries and device mapping for team agreement. This operation requests reconciliation by setting the existing flag. Logical device registration, eligible corrections and retirement use dedicated device APIs. Reconciliation completion and baseline establishment require a later workflow. The hold provides no physical verification and does not shut down hardware.
 
-The transaction revalidates the administrator, then locks weight resolution, the Bookcase, Shelf, and Section in that order. Active registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` takes precedence over an already-held no-op. A transition commits with `section.update` audit snapshots and reason `manual_reconciliation_required`. An eligible section already on hold returns its current projection without another audit row. The audit evidence continues to block later shelf deletion under the historical-use rule.
+The transaction revalidates the administrator, then locks weight resolution, the Bookcase, Shelf, and Section in that order. Active registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` takes precedence. A transition commits with `section.update` audit snapshots, reason `manual_reconciliation_required`, the current baseline reading UUID, and a database-generated `heldAt` after locking. If a section is already on hold and an open loan exists, the first explicit request without a timed hold for the current baseline records that same boundary. Other eligible retries return the existing projection without another audit row. The audit evidence continues to block later shelf deletion under the historical-use rule.
 
 After commit, existing guards block ordinary classification, matching, automatic loan transitions, fresh candidate selection, and fresh borrowing confirmation where applicable. Existing guards can also defer cross-section return decisions when evidence in another section is unsafe. Previously committed work and idempotent retries retain their existing behavior. Sensor ingestion continues under its normal rules, including recording new measurements and queued readings. The PATCH itself preserves measurements, baseline provenance, assignments, inventory, borrowings, registrations, LED commands, readings, and events.
 
@@ -457,7 +458,7 @@ POST accepts uncompressed UTF-8 JSON up to 8 KiB with exactly `readingId` (UUID)
 }
 ```
 
-The selected reading must be the newest observation from the current configured, effectively online sensor. It must be stable, queued, fresh within 120 seconds, and safe for its sequence and timestamps. Its measurement and receipt must follow the prior verification and relevant hold, cancellation, or event disposition. Its measured weight must be within the configured noise tolerance of the exact sum of available copies. The operator verifies copy identities. No borrowings, copy assignments, statuses, registered weights or events are changed. Open events must be resolved separately. Review explicitly covers other queued and review-required readings and unanchored processed evidence. Reviewed queued or unsafe readings become `ignored` with individual audits and cannot become trusted ordering references. Reviewed processed readings retain their status and are acknowledged by audit. The selected reading becomes `processed` and the verified baseline. All records remain available. Measurements delayed from before the reconciliation boundary require review.
+The selected reading must be the newest observation from the current configured, effectively online sensor. It must be stable, queued, fresh within 120 seconds, and safe for its sequence and timestamps. Its measurement and receipt must follow the prior verification and relevant hold, failed registration, borrowing cancellation, or event disposition. Its measured weight must be within the configured noise tolerance of the exact sum of available copies. The operator verifies copy identities. No borrowings, copy assignments, statuses, registered weights or events are changed. Open events must be resolved separately. Review explicitly covers other queued and review-required readings and unanchored processed evidence. Reviewed queued or unsafe readings become `ignored` with individual audits and cannot become trusted ordering references. Reviewed processed readings retain their status and are acknowledged by audit. The selected reading becomes `processed` and the verified baseline. All records remain available. Measurements delayed from before the reconciliation boundary require review.
 
 Success returns 200 with `sectionId`, `requiresReconciliation: false`, `baseline` (reading UUID, exact weight and verification timestamp), `presentCopyIds`, and `reviewedReadingIds`. Invalid inputs return 400, invalid authentication 401 with Bearer challenge, and unknown sections 404 `SECTION_NOT_FOUND`. Under lock, an already verified section returns 409 `SECTION_NOT_ON_HOLD`, a blocked section returns 409 `RECONCILIATION_BLOCKED` with blocking reasons, a changed preview that remains eligible returns 409 `RECONCILIATION_SNAPSHOT_CHANGED`, and a differing selection returns 409 `RECONCILIATION_SELECTION_MISMATCH`. Retry conflicts with a fresh preview. A retry of a successful POST finds the hold cleared and writes nothing. Contention returns sanitized 503. Audit failure rolls back the entire confirmation. Refresh section, hierarchy, inventory, review and dashboard REST views after success. No SSE is emitted.
 
@@ -547,7 +548,28 @@ An additive bookcase device summary, direct public section toggles, cross-sectio
 | `GET /borrowings/{borrowingId}` | Public | Read a borrowing lifecycle record. |
 | `GET /borrowings/history` | Public | Read public borrowing history; supports `copyId`, `from`, `to`, `limit`, and `cursor`. |
 | `POST /admin/weight-events/{weightEventId}/resolve` | Admin | Select an offered removal or original-section return, confirm restored inventory, or dismiss an invalid detection. |
-| `POST /admin/borrowings/{borrowingId}/cancel` | Admin | Blocked on safe copy disposition without verified physical presence. |
+| `POST /admin/borrowings/{borrowingId}/cancel` | Admin | Cancel an erroneous borrowing after verifying the copy is physically present. |
+
+### Administrator borrowing cancellation
+
+`POST /api/v1/admin/borrowings/{borrowingId}/cancel` requires an administrator Bearer token, a Borrowing UUID, no query parameters, and uncompressed UTF-8 JSON up to 8 KiB. Responses use `Cache-Control: no-store`. The body accepts exactly these fields:
+
+```json
+{
+  "reason": "incorrect_borrowing",
+  "readingId": "11111111-1111-4111-8111-111111111111",
+  "presentCopyIds": ["22222222-2222-4222-8222-222222222222"],
+  "physicalInventoryConfirmed": true
+}
+```
+
+`reason` is the literal `incorrect_borrowing`. Supply a reading UUID, 1–32 distinct copy UUIDs including the target copy, and literal true. Copy order and UUID letter case do not affect replay. To prepare the request, use the existing Section hold action, then obtain a fresh observation and the existing reconciliation preview. Use its candidate reading and add the target copy to the preview's recorded present-copy set only after physically verifying the exact set. A preview with a weight mismatch can be expected because the open loan still excludes the target copy. The cancellation transaction independently checks the hypothetical inventory with the target included.
+
+The open loan must be pending or confirmed, with a consistent copy in its original removal section and resolved removal evidence. The section must have a current timed administrative hold. An explicit hold request can establish this evidence on an already-held section with an open loan. Repeating an established hold does not move its boundary. The latest candidate must be stable, queued, trustworthy, and fresh within 120 seconds on the current configured online sensor. Its measurement and receipt must follow the hold, removal, and applicable confirmation boundaries. Reconciliation's limits and evidence checks apply, including consistent inventory and loans, a measured total within the configured noise tolerance, and no active registration or unresolved event. An absent copy or a different set of equal weight does not qualify.
+
+Success returns 200 with `borrowingId`, `copyId`, `sectionId`, `removalEventId`, `lifecycleStatus: "cancelled"`, UTC `removedAt`, nullable UTC `confirmedAt`, `returnedAt: null`, `returnEventId: null`, UTC `cancelledAt`, `cancelledByAdminId`, `cancellationReason`, `readingId`, sorted `presentCopyIds`, `copyStatus: "available"`, and `requiresReconciliation: true`. The receipt describes the committed cancellation. The transaction preserves the name and removal history, records an audit with the before and after loan and copy statuses and the verified evidence, and keeps the hold. Reconcile separately using a new observation both measured and received after cancellation. No baseline is advanced and no reading is consumed by cancellation. Refresh borrowing, pending, inventory, section, and reconciliation REST views. No SSE is emitted.
+
+After authentication and body validation, the transaction checks resource existence, then committed replay or loan eligibility, then administrative hold and current evidence. Errors are 400 `VALIDATION_ERROR`, 413 `PAYLOAD_TOO_LARGE`, 401 `ADMIN_AUTH_REQUIRED` with a Bearer challenge, 404 `BORROWING_NOT_FOUND`, 409 `BORROWING_CANCELLATION_CONFLICT` for incompatible loans, evidence or retries, and 503 `SERVICE_UNAVAILABLE` for contention. An identical audited replay returns the same 200 receipt without rechecking live inventory or writing. Audit failure rolls back the cancellation.
 
 Weight events have a separate `resolutionStatus`: `awaiting_candidate_selection`, `unmatched`, `awaiting_admin_resolution`, `resolved`, or `dismissed`. Weight matching evaluates both individual registered weights and combinations of weights for multiple physical copies. A weight event can therefore identify multiple copies. If exactly one combination matches, it can be resolved automatically; if more than one combination matches, the event is ambiguous and the system must not guess. Public users can select the correct candidate combination for an ambiguous **removal**; this is not an inventory correction. Administrative corrections remain admin-only. An open borrowing is one whose `returnedAt` is null and whose lifecycle is `awaiting_borrower_name` or `borrowed`; at most one such record may exist per `copyId`.
 

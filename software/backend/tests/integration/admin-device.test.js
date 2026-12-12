@@ -1719,3 +1719,226 @@ test('advanced weight event verifies restoration of an unmatched change and roll
   assert.equal(await prisma.borrowing.count(), 0);
   assert.equal((await prisma.weightEvent.findUnique({ where: { weightEventId: event.weightEventId } })).resolutionStatus, 'dismissed');
 });
+
+const cancelLoan = (borrowingId, token, data) =>
+  request(`/api/v1/admin/borrowings/${borrowingId}/cancel`, { method: 'POST', token, data });
+const cancellationInput = (readingId, presentCopyIds) =>
+  ({ reason: 'incorrect_borrowing', readingId, presentCopyIds, physicalInventoryConfirmed: true });
+const placeCancellationHold = (sectionId, token) => request(`/api/v1/sections/${sectionId}`, {
+  method: 'PATCH', token, data: { requiresReconciliation: true },
+});
+
+test('borrowing cancellation corrects a pending loan atomically and requires fresh reconciliation', async (t) => {
+  const { token, adminId } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  const { hardware, copies: [target, present] } = await eventSection(t, token, sectionId, [145, 310]);
+  const { copies: [substitute] } = await eventSection(t, token, otherSectionId, [145]);
+  const removed = await eventRead(hardware, 310);
+  assert.equal(removed.outcome, 'resolved');
+  const loan = await prisma.borrowing.findFirstOrThrow({ where: { copyId: target.copyId } });
+  const ids = [target.copyId, present.copyId];
+  const early = await hardware.read(455);
+  const oldInput = cancellationInput(early.body.readingId, ids);
+  assertError(await cancelLoan(loan.borrowingId, token, oldInput), 409, 'BORROWING_CANCELLATION_CONFLICT');
+  assert.equal((await placeCancellationHold(sectionId, token)).status, 200);
+  assertError(await cancelLoan(loan.borrowingId, token, oldInput), 409, 'BORROWING_CANCELLATION_CONFLICT');
+  const absent = await hardware.read(310);
+  assertError(await cancelLoan(loan.borrowingId, token, cancellationInput(absent.body.readingId, ids)),
+    409, 'BORROWING_CANCELLATION_CONFLICT');
+  const observed = await hardware.read(455);
+  const data = cancellationInput(observed.body.readingId, ids);
+  const beforeCancellation = await reconciliationPreview(sectionId, token);
+  assert.equal(beforeCancellation.body.reading.readingId, data.readingId);
+  assert.deepEqual(beforeCancellation.body.presentCopies.map(({ copyId }) => copyId), [present.copyId]);
+  assert.ok(beforeCancellation.body.blockingReasons.includes('WEIGHT_MISMATCH'));
+  assertError(await cancelLoan(loan.borrowingId, null, data), 401, 'ADMIN_AUTH_REQUIRED');
+  assertError(await cancelLoan(loan.borrowingId, hardwareToken, data), 401, 'ADMIN_AUTH_REQUIRED');
+  assertError(await cancelLoan(randomUUID(), token, data), 404, 'BORROWING_NOT_FOUND');
+  assertError(await cancelLoan(loan.borrowingId, token, { ...data, presentCopyIds: [target.copyId, target.copyId.toUpperCase()] }),
+    400, 'VALIDATION_ERROR');
+  assertError(await cancelLoan(loan.borrowingId, token, { ...data, presentCopyIds: [substitute.copyId, present.copyId] }),
+    409, 'BORROWING_CANCELLATION_CONFLICT');
+  assert.deepEqual(await prisma.borrowing.findUnique({ where: { borrowingId: loan.borrowingId } }), loan);
+
+  const stream = await openEventStream(origin);
+  let receipt;
+  try {
+    await assertEventHandshake(stream);
+    await prisma.$executeRaw`ALTER TABLE audit_logs ADD CONSTRAINT cancellation_audit_fixture
+      CHECK (reason IS DISTINCT FROM 'incorrect_borrowing')`;
+    const before = await snapshotApplicationRows(guard);
+    try {
+      assertError(await cancelLoan(loan.borrowingId, token, data), 500, 'INTERNAL_ERROR');
+      assert.deepEqual(await snapshotApplicationRows(guard), before);
+    } finally {
+      await prisma.$executeRaw`ALTER TABLE audit_logs DROP CONSTRAINT cancellation_audit_fixture`;
+    }
+    const replies = await Promise.all([cancelLoan(loan.borrowingId, token, data),
+      cancelLoan(loan.borrowingId, token, { ...data, presentCopyIds: [...ids].reverse() })]);
+    assert.equal(replies[0].status, 200, JSON.stringify(replies[0].body));
+    assert.deepEqual(replies[1].body, replies[0].body);
+    receipt = replies[0].body;
+    assert.equal(receipt.cancelledByAdminId, adminId);
+    assert.equal(receipt.copyStatus, 'available');
+    assert.equal(receipt.requiresReconciliation, true);
+    assert.equal(receipt.lifecycleStatus, 'cancelled');
+    assert.equal(receipt.returnEventId, null);
+    assert.equal(receipt.returnedAt, null);
+    assert.equal(receipt.cancellationReason, 'incorrect_borrowing');
+    assert.equal(receipt.removalEventId, loan.removalEventId);
+    assert.equal(receipt.readingId, observed.body.readingId);
+    assertError(await cancelLoan(loan.borrowingId, token, oldInput), 409, 'BORROWING_CANCELLATION_CONFLICT');
+    const marker = { borrowingId: randomUUID(), copyId: randomUUID(), weightEventId: randomUUID() };
+    publishBorrowingPending(marker);
+    assert.deepEqual(await readPendingEvent(stream), marker);
+  } finally {
+    stream.close();
+  }
+
+  const stored = await prisma.borrowing.findUnique({ where: { borrowingId: loan.borrowingId } });
+  assert.deepEqual(stored, { ...loan, lifecycleStatus: 'cancelled',
+    cancelledByAdminId: adminId, cancelledAt: new Date(receipt.cancelledAt), cancellationReason: data.reason });
+  const [audit] = await prisma.auditLog.findMany({ where: { entityId: loan.borrowingId, reason: data.reason } });
+  assert.equal(audit.adminId, adminId);
+  assert.equal(audit.previousData.lifecycleStatus, 'awaiting_borrower_name');
+  assert.equal(audit.previousData.copyStatus, 'awaiting_borrower_name');
+  assert.equal(audit.newData.copyStatus, 'available');
+  assert.equal(audit.newData.deviceId, hardware.deviceId);
+  assert.equal(audit.newData.sensorId, hardware.sensorId);
+  assert.deepEqual(audit.newData.presentCopyIds.split(','), [...ids].sort());
+  assert.equal(await prisma.auditLog.count({ where: { entityId: loan.borrowingId, reason: data.reason } }), 1);
+  assert.equal(await prisma.weightEvent.count({ where: { sectionId } }), 1);
+  assert.equal((await prisma.section.findUnique({ where: { sectionId } })).baselineReadingId, removed.readingId);
+  assert.equal((await prisma.weightReading.findUnique({ where: { readingId: data.readingId } })).processingStatus, 'queued');
+  assert.equal((await reconciliationPreview(sectionId, token)).body.reading, null);
+  const { resolveUniqueRemoval } = await import('../../src/services/weight-resolution.service.js');
+  assert.equal((await resolveUniqueRemoval({ sectionId, readingId: removed.readingId })).outcome, 'already_resolved');
+  assert.equal((await hardware.read(455)).status, 201);
+  const preview = await reconciliationPreview(sectionId, token);
+  assert.equal(preview.body.eligible, true, JSON.stringify(preview.body));
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(preview.body))).status, 200);
+  assert.equal((await eventRead(hardware, 310)).outcome, 'resolved');
+  assert.equal((await eventRead(hardware, 455)).outcome, 'resolved');
+  assert.equal(await prisma.borrowing.count({ where: { copyId: target.copyId, lifecycleStatus: 'returned_unconfirmed' } }), 1);
+  assert.deepEqual((await cancelLoan(loan.borrowingId, token, data)).body, receipt);
+});
+
+test('borrowing cancellation preserves confirmed names and can explicitly establish a timed hold on a held section', async (t) => {
+  const { token, adminId } = await actor();
+  const { token: otherToken } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  const { hardware, copies: [copy] } = await eventSection(t, token, sectionId, [200]);
+  const { hardware: other } = await eventSection(t, token, otherSectionId, []);
+  const elsewhere = await other.read(0);
+  assert.equal((await eventRead(hardware, 0)).outcome, 'resolved');
+  const pending = await prisma.borrowing.findFirstOrThrow({ where: { copyId: copy.copyId } });
+  const { borrowingId } = pending;
+  assert.equal((await request(`/api/v1/borrowings/${borrowingId}/confirm`, {
+    method: 'POST', data: { borrowerName: 'Confirmed Cancellation Fixture' },
+  })).status, 200);
+  const original = await prisma.borrowing.findUnique({ where: { borrowingId } });
+  const unsafe = await hardware.read(200, { measuredAt: new Date(Date.now() - 150_000).toISOString() });
+  assert.equal(unsafe.body.processingStatus, 'review_required');
+  const early = await hardware.read(200);
+  assertError(await cancelLoan(borrowingId, token, cancellationInput(early.body.readingId, [copy.copyId])),
+    409, 'BORROWING_CANCELLATION_CONFLICT');
+  assert.equal((await placeCancellationHold(sectionId, token)).status, 200);
+  assert.equal((await placeCancellationHold(sectionId, token)).status, 200);
+  assert.equal(await prisma.auditLog.count({ where: { entityId: sectionId, reason: 'manual_reconciliation_required' } }), 1);
+  assertError(await cancelLoan(borrowingId, token, cancellationInput(elsewhere.body.readingId, [copy.copyId])),
+    409, 'BORROWING_CANCELLATION_CONFLICT');
+  const unstable = await hardware.read(200, { stable: false });
+  assertError(await cancelLoan(borrowingId, token, cancellationInput(unstable.body.readingId, [copy.copyId])),
+    409, 'BORROWING_CANCELLATION_CONFLICT');
+  const future = await hardware.read(200, { measuredAt: new Date(Date.now() + 30_000).toISOString() });
+  assert.equal(future.body.processingStatus, 'review_required');
+  assertError(await cancelLoan(borrowingId, token, cancellationInput(future.body.readingId, [copy.copyId])),
+    409, 'BORROWING_CANCELLATION_CONFLICT');
+  const fresh = await hardware.read(200);
+  const data = cancellationInput(fresh.body.readingId, [copy.copyId]);
+  const response = await cancelLoan(borrowingId, token, data);
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.deepEqual(await prisma.borrowing.findUnique({ where: { borrowingId } }), {
+    ...original, lifecycleStatus: 'cancelled', cancellationReason: data.reason,
+    cancelledByAdminId: adminId, cancelledAt: new Date(response.body.cancelledAt),
+  });
+  const audit = await prisma.auditLog.findFirstOrThrow({ where: { entityId: borrowingId, reason: data.reason } });
+  assert.equal(audit.adminId, adminId);
+  assert.equal(audit.previousData.lifecycleStatus, 'borrowed');
+  assert.equal(audit.previousData.copyStatus, 'borrowed');
+  assert.equal(Object.keys(audit.previousData).some((key) => /borrowerName/.test(key)), false);
+  assert.equal(Object.hasOwn(response.body, 'borrowerName'), false);
+  assert.deepEqual((await cancelLoan(borrowingId, otherToken, data)).body, response.body);
+});
+
+test('borrowing cancellation rejects returned loans, active registration, unresolved events and newer incompatible evidence', async (t) => {
+  const { token, adminId } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  const { hardware, copies: [copy] } = await eventSection(t, token, sectionId, [120]);
+  const { hardware: other, copies: [otherCopy] } = await eventSection(t, token, otherSectionId, [130]);
+  assert.equal((await eventRead(other, 0)).outcome, 'resolved');
+  const returnedReading = await eventRead(other, 130);
+  assert.equal(returnedReading.outcome, 'resolved');
+  const returned = await prisma.borrowing.findFirstOrThrow({ where: { copyId: otherCopy.copyId } });
+  assertError(await cancelLoan(returned.borrowingId, token, cancellationInput(returnedReading.readingId, [otherCopy.copyId])),
+    409, 'BORROWING_CANCELLATION_CONFLICT');
+
+  assert.equal((await eventRead(hardware, 0)).outcome, 'resolved');
+  const open = await prisma.borrowing.findFirstOrThrow({ where: { copyId: copy.copyId } });
+  const unresolved = await eventRead(hardware, 159);
+  assert.equal(unresolved.outcome, 'recorded');
+  assert.equal((await placeCancellationHold(sectionId, token)).status, 200);
+  const observed = await hardware.read(120);
+  const action = cancellationInput(observed.body.readingId, [copy.copyId]);
+  const before = await snapshotApplicationRows(guard);
+  assertError(await cancelLoan(open.borrowingId, token, action), 409, 'BORROWING_CANCELLATION_CONFLICT');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  const restored = await hardware.read(0);
+  assert.equal((await resolveAdminEvent(unresolved.weightEventId, token, restoredCopies(restored.body.readingId))).status, 200);
+
+  const evidence = await hardware.read(120);
+  const fresh = cancellationInput(evidence.body.readingId, [copy.copyId]);
+  const registration = await prisma.registrationSession.create({ data: { adminId, sectionId, bookId: copy.bookId } });
+  const active = await snapshotApplicationRows(guard);
+  assertError(await cancelLoan(open.borrowingId, token, fresh), 409, 'BORROWING_CANCELLATION_CONFLICT');
+  assert.deepEqual(await snapshotApplicationRows(guard), active);
+  await prisma.registrationSession.delete({ where: { registrationId: registration.registrationId } });
+  const newer = await hardware.read(0);
+  assert.equal(newer.status, 201);
+  assertError(await cancelLoan(open.borrowingId, token, fresh), 409, 'BORROWING_CANCELLATION_CONFLICT');
+  assert.deepEqual(await prisma.borrowing.findUnique({ where: { borrowingId: open.borrowingId } }), open);
+});
+
+test('borrowing cancellation serializes against confirmation, ordinary return and newer ingestion', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { hardware, copies: [copy] } = await eventSection(t, token, sectionId, [125]);
+  assert.equal((await eventRead(hardware, 0)).outcome, 'resolved');
+  const { borrowingId } = await prisma.borrowing.findFirstOrThrow({ where: { copyId: copy.copyId } });
+  assert.equal((await placeCancellationHold(sectionId, token)).status, 200);
+  const selected = await hardware.read(125);
+  const previous = cancellationInput(selected.body.readingId, [copy.copyId]);
+  const { resolveUniqueReturn } = await import('../../src/services/weight-resolution.service.js');
+  const [cancellation, confirmation, ordinary, newer] = await Promise.all([
+    cancelLoan(borrowingId, token, previous),
+    request(`/api/v1/borrowings/${borrowingId}/confirm`, { method: 'POST', data: { borrowerName: 'Racing fixture' } }),
+    resolveUniqueReturn({ sectionId, readingId: previous.readingId }),
+    hardware.read(125),
+  ]);
+  assert.equal(confirmation.status, 409);
+  assert.equal(ordinary.reason, 'RECONCILIATION_REQUIRED');
+  assert.equal(newer.status, 201);
+  if (cancellation.status === 409) {
+    assert.equal((await prisma.borrowing.findUnique({ where: { borrowingId } })).lifecycleStatus, 'awaiting_borrower_name');
+    const recovered = await cancelLoan(borrowingId, token, cancellationInput(newer.body.readingId, [copy.copyId]));
+    assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+  } else {
+    assert.equal(cancellation.status, 200, JSON.stringify(cancellation.body));
+  }
+  assert.equal(await prisma.auditLog.count({ where: { entityId: borrowingId, reason: 'incorrect_borrowing' } }), 1);
+  const loan = await prisma.borrowing.findUnique({ where: { borrowingId } });
+  assert.equal(loan.lifecycleStatus, 'cancelled');
+  assert.equal(loan.confirmedAt, null);
+  assert.equal(loan.returnedAt, null);
+  assert.equal((await prisma.section.findUnique({ where: { sectionId } })).requiresReconciliation, true);
+});
