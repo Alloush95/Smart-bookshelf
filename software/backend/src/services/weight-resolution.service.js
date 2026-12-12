@@ -329,7 +329,38 @@ export async function hasUnanchoredProcessedReading(transaction, sectionId, nois
   return Boolean(unanchored);
 }
 
-async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGrams) {
+function isUniqueLocalReturn(match) {
+  return match.direction === 'return' && match.outcome === 'unique' && match.searchComplete &&
+    match.disposition === 'possible_correct_section_return' && match.combinations.length === 1 &&
+    match.combinations[0].copyIds.length > 0;
+}
+
+async function isIndependentQueuedReturn(transaction, reading, localCopyIds, tolerances) {
+  const { sectionId, readingId, measuredAt, receivedAt, hasEvent } = reading;
+  const now = new Date();
+  if (hasEvent || measuredAt > now || receivedAt > now) return false;
+
+  // The matcher locks this sensor again. Take the lock without waiting first,
+  // since the transaction already holds the other section locks.
+  await transaction.$queryRaw`
+    SELECT device_id FROM devices WHERE section_id = ${sectionId}::uuid
+      AND type = 'weight_sensor' AND retired_at IS NULL FOR UPDATE NOWAIT
+  `;
+  const match = await matchQueuedWeightReading(transaction, { sectionId, readingId, ...tolerances });
+  if (!isUniqueLocalReturn(match)) return false;
+
+  // Resolving this return can only remove its own copies from the open-loan
+  // candidate set. It cannot add candidates or remove any used by the local match.
+  const { copyIds } = match.combinations[0];
+  if (copyIds.some((copyId) => localCopyIds.includes(copyId))) return false;
+  const copies = await transaction.bookCopy.findMany({
+    where: eligibleReturnCopies(sectionId, copyIds), select: { copyId: true, status: true },
+  });
+  return copies.length === copyIds.length &&
+    !(await loadReturnBorrowings(transaction, copies, sectionId, measuredAt)).reason;
+}
+
+async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGrams, independentReturn) {
   // Ingestion takes the section lock first. Read evidence after locking, and keep
   // the locks through commit. NOWAIT avoids cycles with other section users.
   await transaction.$queryRaw`
@@ -342,16 +373,27 @@ async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGr
   });
   if (unresolvedRemoval) return 'FOREIGN_UNRESOLVED_REMOVAL';
 
-  const [pending] = await transaction.$queryRaw`
-    SELECT reading.reading_id FROM weight_readings AS reading
+  const pending = await transaction.$queryRaw`
+    SELECT reading.reading_id AS "readingId", reading.section_id AS "sectionId",
+      reading.measured_at AS "measuredAt", reading.received_at AS "receivedAt",
+      reading.processing_status::text AS "status",
+      EXISTS (SELECT 1 FROM weight_events WHERE reading_id = reading.reading_id) AS "hasEvent"
+    FROM weight_readings AS reading
     JOIN sections AS section ON section.section_id = reading.section_id
     WHERE section.section_id <> ${sectionId}::uuid
       AND ((reading.processing_status = 'queued') OR
         (reading.processing_status = 'review_required' AND
           reading.reading_id IS DISTINCT FROM section.baseline_reading_id))
-    LIMIT 1
+    ORDER BY reading.section_id, reading.reading_id
+    LIMIT ${matchingLimits.candidates + 1}
   `;
-  if (pending) return 'FOREIGN_READING_PENDING';
+  // Each independently matched return consumes at least one distinct candidate.
+  // Extra queued evidence in any one section has not been proven independent.
+  if ((!independentReturn && pending.length) || pending.length > matchingLimits.candidates ||
+      pending.some(({ status }) => status !== 'queued') ||
+      new Set(pending.map(({ sectionId }) => sectionId)).size !== pending.length) {
+    return 'FOREIGN_READING_PENDING';
+  }
 
   const activeSensor = { type: 'weight_sensor', retiredAt: null };
   const sections = await transaction.section.findMany({
@@ -376,7 +418,14 @@ async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGr
         !sensor.sensorId?.trim() || baselineBlockReason(section, section.baselineReading, sensor) ||
         await baselineEvidenceBlockReason(transaction, section, section.baselineReading))) ||
         await hasUnanchoredProcessedReading(transaction, section.sectionId, noiseToleranceGrams)) {
-      return 'FOREIGN_SECTION_UNSAFE';
+      return pending.length ? 'FOREIGN_READING_PENDING' : 'FOREIGN_SECTION_UNSAFE';
+    }
+  }
+  for (const reading of pending) {
+    if (!await isIndependentQueuedReturn(transaction, reading, independentReturn.copyIds, {
+      noiseToleranceGrams, matchingToleranceGrams: independentReturn.matchingToleranceGrams,
+    })) {
+      return 'FOREIGN_READING_PENDING';
     }
   }
   return null;
@@ -733,7 +782,9 @@ async function resolveWeightChange(mode, {
       }
       if (isReturn) {
         contentionReason = 'FOREIGN_SECTION_LOCK_BUSY';
-        const reason = await foreignReturnBlockReason(transaction, sectionId, noiseToleranceGrams);
+        const reason = await foreignReturnBlockReason(transaction, sectionId, noiseToleranceGrams, {
+          copyIds: match.combinations[0].copyIds, matchingToleranceGrams,
+        });
         if (reason) return { outcome: 'deferred', reason };
         contentionReason = 'INVENTORY_LOCK_BUSY';
       }
