@@ -310,6 +310,14 @@ The server generates all IDs. Position 1 is left and position 2 is right. New se
 
 Hierarchy writers acquire the administrator lock through transactional authorization, then the Bookcase row, then the Shelf row where applicable. PATCH reads the parent identifier before locking and rechecks the association under lock. Frontends refresh the relevant REST views after saving. Standalone section creation and deletion and device management remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-shelf-creation-and-renumbering).
 
+### Administrator device listing and registration
+
+`GET /api/v1/admin/devices` lists logical devices with recorded and effective health. Send the administrator Bearer token and omit the body. The optional filters are `sectionId`, `type`, and `lifecycle` (defaults to `active`). Pages sort by ascending device UUID and use a filter-bound cursor. Retired devices retain their recorded history and report effective status offline.
+
+`POST /api/v1/admin/devices` requires the administrator Bearer token, uncompressed UTF-8 JSON up to 8 KiB, and no query parameters. A valid two-section shelf and a free active type slot are required. The transaction locks the administrator, weight resolution, Bookcase, Shelf, and Section in that order. Active physical-copy registration blocks the write. A sensor puts the section on reconciliation hold and preserves its observed weight and baseline provenance. An LED preserves the existing weight state. The logical device and its audit row commit with any resulting section audit row.
+
+Logical registration supplies a UUID and starts offline with null contact and retirement timestamps. An operator must separately add that UUID to the approved controller scope in `SMART_BOOKSHELF_DEVICE_CONTROLLERS` and reload the backend configuration before the controller can use the hardware routes. Physical installation, heartbeat, calibration, and baseline reconciliation have separate requirements. Future reassignment must preserve historical-use evidence on the original section. Device updates, reassignment, retirement, and manual LED maintenance remain proposed. Refresh the device and inventory REST views after registration. See the [complete contract](../../docs/API_CONTRACT.md#administrator-device-listing-and-logical-registration).
+
 ### Administrator section reconciliation hold
 
 `PATCH /api/v1/sections/{sectionId}` accepts only `{"requiresReconciliation":true}`. Send the administrator Bearer token and uncompressed UTF-8 JSON up to 8 KiB, with no query parameters. The 200 response contains `sectionId`, `shelfId`, `position`, `side`, and `requiresReconciliation`. An active registration returns `409 SECTION_REGISTRATION_ACTIVE`, even when the flag is already set.

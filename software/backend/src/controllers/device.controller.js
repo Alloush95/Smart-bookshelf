@@ -2,14 +2,13 @@ import { sendError } from '../middleware/error-handler.js';
 import { recordHeartbeat } from '../services/device.service.js';
 import { acknowledgeDeviceCommand, listQueuedLedCommands } from '../services/device-command.service.js';
 import { isInventoryId } from '../services/inventory.service.js';
-import { ingestWeightReading, parseReadingNumbers } from '../services/weight-reading.service.js';
+import { ingestWeightReading, parseReadingNumbers, sourceIdentifier } from '../services/weight-reading.service.js';
 
 const fields = new Set(['deviceId', 'firmwareVersion', 'status', 'reportedAt']);
 const liveStatuses = new Set(['online', 'error']);
 const readingFields = new Set([
   'readingId', 'deviceId', 'sectionId', 'sensorId', 'weightGrams', 'stable', 'sequence', 'measuredAt',
 ]);
-const sourceIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const readingErrors = {
   VALIDATION_ERROR: [400, 'Weight exceeds the configured measurement capacity.'],
   DEVICE_NOT_FOUND: [404, 'Device not found.'],

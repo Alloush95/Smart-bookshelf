@@ -6,6 +6,7 @@ const sequenceLiteral = /^(0|[1-9]\d{0,15})$/;
 const numericLiterals = new WeakMap();
 const activeRegistrationStates = ['awaiting_baseline', 'awaiting_book', 'awaiting_stable_reading'];
 const receiptFields = { readingId: true, deviceMessageId: true, processingStatus: true, receivedAt: true };
+export const sourceIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 // JSON.parse exposes the original token even when its JavaScript Number was rounded.
 export function captureReadingNumbers(key, value, context) {

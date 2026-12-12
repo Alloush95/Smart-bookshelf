@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 Step 5.4. The backend implements 33 versioned routes plus the unversioned health check. Implemented administrative routes include the section reconciliation hold. Device management and reconciliation completion remain proposed.
+**Status:** Phase 6 Step 6.1. The backend implements 35 versioned routes plus the unversioned health check. Administrative device listing and logical registration are implemented. Device updates, reassignment, retirement, manual LED maintenance, and reconciliation completion remain proposed.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -62,6 +62,8 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `POST /api/v1/admin/auth/login` | Public | — | Required JSON | 200 login and new session. Errors in section 7. |
 | `GET /api/v1/admin/me` | Admin | — | — | 200 administrator profile. Errors in section 7. |
 | `POST /api/v1/admin/auth/logout` | Admin | — | — | 204, revokes the current session. Errors in section 7. |
+| `GET /api/v1/admin/devices` | Admin | `sectionId, type, lifecycle, limit, cursor` | — | 200 device page. Errors in section 7. |
+| `POST /api/v1/admin/devices` | Admin | — | Required JSON | 201 logical device. Errors in section 7. |
 
 `GET /api/health` returns the following response without checking PostgreSQL.
 
@@ -303,7 +305,7 @@ All responses use `Cache-Control: no-store`. Standalone section creation and del
 }
 ```
 
-The original design leaves API boundaries and device mapping for team agreement. This operation requests reconciliation by setting the existing flag. Device provisioning, reassignment, and retirement belong to the dedicated Step 6 APIs. Reconciliation completion and baseline establishment require a later workflow. The hold provides no physical verification and does not shut down hardware.
+The original design leaves API boundaries and device mapping for team agreement. This operation requests reconciliation by setting the existing flag. Logical device registration uses its dedicated API. Device reassignment and retirement remain proposed. Reconciliation completion and baseline establishment require a later workflow. The hold provides no physical verification and does not shut down hardware.
 
 The transaction revalidates the administrator, then locks weight resolution, the Bookcase, Shelf, and Section in that order. Active registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` takes precedence over an already-held no-op. A transition commits with `section.update` audit snapshots and reason `manual_reconciliation_required`. An eligible section already on hold returns its current projection without another audit row. The audit evidence continues to block later shelf deletion under the historical-use rule.
 
@@ -772,7 +774,7 @@ The workflow is online heartbeat → public Locate → authenticated poll → su
 
 Only the administrator signs in. Readers do not need accounts.
 
-The three authentication rows marked implemented and the book, bookcase, and shelf operations marked implemented in sections 2 and 3 are available. The remaining administrative operations, including registration, are proposed.
+The authentication, device, and inventory rows marked implemented are available. Physical-copy registration and other proposed administrative operations remain future work.
 
 | Method and path | Access | Purpose |
 |---|---|---|
@@ -780,15 +782,88 @@ The three authentication rows marked implemented and the book, bookcase, and she
 | `GET /admin/me` | Admin token | Implemented. Return the authenticated admin profile. |
 | `POST /admin/auth/logout` | Admin token | Implemented. Revoke the current session. |
 | `GET /admin/dashboard` | Admin token | Return inventory, device health, and borrowing summaries. |
-| `GET /admin/devices` | Admin token | List registered devices and health/last-seen status. |
-| `POST /admin/devices` | Admin token | Register a device and associate it with a section. |
-| `PATCH /admin/devices/{deviceId}` | Admin token | Update device assignment/status. |
-| `DELETE /admin/devices/{deviceId}` | Admin token | Retire a device. |
+| `GET /admin/devices` | Admin token | Implemented. List registered devices and health. |
+| `POST /admin/devices` | Admin token | Implemented. Register a logical device in a section. |
+| `PATCH /admin/devices/{deviceId}` | Admin token | Proposed. Update or reassign a device. |
+| `DELETE /admin/devices/{deviceId}` | Admin token | Proposed. Retire a device. |
 | `GET /admin/weight-events` | Admin token | Review unresolved and historical weight events; filter by `resolutionStatus`, `sectionId`, and time range. |
 | `GET /admin/weight-events/{weightEventId}` | Admin token | Review one weight event, its candidate combinations, readings, and resolution history. |
 | `POST /admin/sections/{sectionId}/registrations` | Admin token | Start normal physical-copy registration and capture the stable pre-add weight. |
 | `POST /admin/registrations/{registrationId}/complete` | Admin token | Signal that one book has been placed; capture the next stable weight. |
 | `GET /admin/registrations/{registrationId}` | Admin token | Read registration progress/result. |
+
+### Administrator device listing and logical registration
+
+Both routes require `Authorization: Bearer <accessToken>`. Responses use `Cache-Control: no-store`. There are no path parameters.
+
+`GET /api/v1/admin/devices` accepts no body. Optional single-valued query parameters are `sectionId` (UUID), `type` (`weight_sensor` or `led`), `lifecycle` (`active`, `retired`, or `all`, default `active`), `limit` (integer 1–100, default 20), and an opaque `cursor` from this collection. Filters combine. Devices sort by ascending UUID. Continue using the same normalized filters, with the option to change page size. Invalid or repeated parameters and cursors from other filters or collections are rejected. No matches return `{"items":[],"nextCursor":null}`.
+
+Example `200 OK` for a device with fresh contact:
+
+```json
+{
+  "items": [
+    {
+      "deviceId": "22222222-2222-4222-8222-222222222222",
+      "sectionId": "44444444-4444-4444-8444-444444444444",
+      "type": "weight_sensor",
+      "hardwareAddress": "arduino-01",
+      "sensorId": "sensor-a",
+      "status": "online",
+      "effectiveStatus": "online",
+      "lastSeenAt": "2026-12-11T12:00:00Z",
+      "retiredAt": null
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+Each item exposes recorded status and nullable UTC timestamps. Effective status uses one observation time per response. No contact, contact older than 30 seconds, and retirement yield `offline`. Exactly 30 seconds is fresh, and fresh active devices retain their recorded status. Listing writes no data or audit history.
+
+`POST /api/v1/admin/devices` accepts uncompressed UTF-8 `Content-Type: application/json` up to 8 KiB, with no query parameters. The only supported fields are `sectionId`, `type`, `hardwareAddress`, and `sensorId`. The first three are required. The server trims `hardwareAddress` and requires 1–128 Unicode code points, without malformed Unicode, controls, or bidi formatting. A weight sensor requires a 1–128 character sensor ID that starts with an ASCII letter or digit and continues with ASCII letters, digits, dot, underscore, colon, or hyphen. An LED accepts omitted or null `sensorId`.
+
+```json
+{ "sectionId": "44444444-4444-4444-8444-444444444444", "type": "weight_sensor", "hardwareAddress": "arduino-01", "sensorId": "sensor-a" }
+```
+
+```json
+{ "sectionId": "44444444-4444-4444-8444-444444444444", "type": "led", "hardwareAddress": "arduino-01" }
+```
+
+Example `201 Created` for a weight sensor. An LED uses the same fields with `type: "led"` and `sensorId: null`.
+
+```json
+{
+  "deviceId": "22222222-2222-4222-8222-222222222222",
+  "sectionId": "44444444-4444-4444-8444-444444444444",
+  "type": "weight_sensor",
+  "hardwareAddress": "arduino-01",
+  "sensorId": "sensor-a",
+  "status": "offline",
+  "effectiveStatus": "offline",
+  "lastSeenAt": null,
+  "retiredAt": null
+}
+```
+
+The target must belong to a valid two-section shelf. Active physical-copy registration blocks a device registration. PostgreSQL allows at most one active device of each type per section. Retired devices leave the active slot usable. Sensor registration sets the reconciliation flag and preserves measurements, baseline provenance, pending work, and inventory. LED registration preserves the weight and reconciliation state. Registration commits with a `device.create` audit snapshot. A sensor that changes the reconciliation flag also commits a `section.update` audit row. Future reassignment must preserve historical-use evidence on the original section.
+
+Logical registration generates a database UUID only. Hardware addresses are non-secret descriptive identifiers. Multiple logical devices can share a controller address, and neither hardware addresses nor sensor IDs are globally unique. Operators must separately map the new UUID to its controller in `SMART_BOOKSHELF_DEVICE_CONTROLLERS` and restart backend processes before using the hardware API. Agree on physical channel mapping and unique logical ownership during provisioning. Physical installation, heartbeat, calibration, and baseline reconciliation are separate steps. These routes expose no credentials and emit no SSE events. Refresh the device and inventory REST views after registering.
+
+| HTTP | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid query, UUID, body, encoding, or field. |
+| 401 | `ADMIN_AUTH_REQUIRED` | Absent or invalid administrator session. Includes `WWW-Authenticate: Bearer`. |
+| 404 | `SECTION_NOT_FOUND` | POST target section is absent. |
+| 409 | `SHELF_STRUCTURE_INVALID` | POST target belongs to an incomplete or inconsistent shelf. |
+| 409 | `SECTION_REGISTRATION_ACTIVE` | Active physical-copy registration blocks the write. |
+| 409 | `DEVICE_ASSIGNMENT_CONFLICT` | Active device of this type already occupies the section slot. |
+| 413 | `PAYLOAD_TOO_LARGE` | POST body exceeds 8 KiB. |
+| 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction failure. |
+| 500 | `INTERNAL_ERROR` | Unexpected failure, including audit insertion failure. |
+
+### Administrator authentication
 
 The approved admin authentication design uses individual email and password credentials, asynchronous Node.js scrypt password hashing, and high-entropy opaque tokens intended for `Authorization: Bearer <token>`. Login issues independent sessions with a 60-minute absolute lifetime. The design has no refresh tokens or reader accounts. Operator-only provisioning, password reset, and deactivation are implemented through the backend CLI. Reset and deactivation revoke existing unrevoked sessions for the affected account in the same transaction. Admin authentication stays separate from device authentication.
 

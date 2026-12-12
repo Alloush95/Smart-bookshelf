@@ -67,7 +67,7 @@ function cursorFingerprint(scope) {
   return createHash('sha256').update(scope).digest('hex');
 }
 
-function encodeCursor(id, scope) {
+export function encodeCursor(id, scope) {
   return Buffer.from(`1:${id}:${cursorFingerprint(scope)}`).toString('base64url');
 }
 
