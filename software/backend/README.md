@@ -346,6 +346,8 @@ After confirming the recorded inventory is physically present, obtain an adminis
 
 A successful confirmation establishes a new baseline and clears the hold. It keeps all readings and events, audits each reading disposition and the confirmed inventory, and leaves copies and loans unchanged. Refresh section, hierarchy, inventory, review and dashboard views after success. An incomplete preview is blocked at 32 entries per collection. See the [API contract](../../docs/API_CONTRACT.md#administrator-section-reconciliation).
 
+If queued reading evidence exceeds 32 entries, inspect the optional `historicalReview` offer. For each offered batch, review those readings and POST `operation: "review_history"`, the nested snapshot token, and the exact offered reading UUIDs to the same reconciliation endpoint. Each batch audits at most 32 dispositions, preserves the readings, and keeps the section on hold. Refetch after each successful batch or conflict. Once the remaining evidence fits, wait for a stable observation measured and received after the last batch, verify the physical inventory, and submit the normal final confirmation. Protected evidence, open events, and other collection limits still apply.
+
 ### Borrowing cancellation
 
 For an erroneous pending or confirmed loan, explicitly hold its original section using the existing administrative Section endpoint. Obtain a fresh stable reading and use the reconciliation preview to verify the exact physical inventory with the loaned copy included. Send the reading, verified copy IDs, confirmation, and reason `incorrect_borrowing` to `POST /api/v1/admin/borrowings/{borrowingId}/cancel`. The copy must be physically present. A copy brought back after a legitimate borrowing uses ordinary return processing.

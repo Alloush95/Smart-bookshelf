@@ -36,6 +36,10 @@ const sectionPolicy = { entityType: 'section', operation: 'update', idField: 'se
     reviewedReadingIds: nullable(text),
     physicalInventoryConfirmed: nullable({ type: 'boolean' }),
     currentWeightGrams: nullable(text), weightMeasuredAt: nullable(instant) } };
+const historyReviewReason = 'reconciliation_history_reviewed';
+const historyPolicy = { entityType: 'section', operation: 'update', idField: 'sectionId',
+  reasons: [historyReviewReason],
+  fields: { sectionId: uuid, reviewedAt: nullable(instant), reviewedReadingIds: nullable(text) } };
 
 const bad = (outcome, details) => ({ outcome, details });
 const isBusy = (error) => isResolutionLockBusy(error) || ['P2028', 'P2034'].includes(error.code);
@@ -82,7 +86,9 @@ async function safeAnchor(transaction, section, sensor, candidate, now, capacity
         JOIN weight_events AS removal ON removal.weight_event_id = loan.removal_event_id
         WHERE removal.section_id = ${section.sectionId}::uuid AND loan.lifecycle_status = 'cancelled'),
       (SELECT max(COALESCE((new_data->>'heldAt')::timestamptz, created_at)) FROM audit_logs WHERE entity_type = 'section'
-        AND entity_id = ${section.sectionId}::uuid AND new_data->>'requiresReconciliation' = 'true')
+        AND entity_id = ${section.sectionId}::uuid AND new_data->>'requiresReconciliation' = 'true'),
+      (SELECT max((new_data->>'reviewedAt')::timestamptz) FROM audit_logs WHERE entity_type = 'section'
+        AND entity_id = ${section.sectionId}::uuid AND reason = ${historyReviewReason})
     ) AS boundary
   `;
   if (cutover.boundary && (candidate.measuredAt <= cutover.boundary || candidate.receivedAt <= cutover.boundary)) return false;
@@ -95,7 +101,23 @@ async function safeAnchor(transaction, section, sensor, candidate, now, capacity
   return !event && !registration;
 }
 
-async function snapshot(transaction, sectionId, now, { restorationEventId, cancelledCopyId } = {}) {
+function historyToken(section, sensor, rows) {
+  return createHash('sha256').update(JSON.stringify({
+    operation: 'review_history', sectionId: section.sectionId, baseline: baselineView(section),
+    deviceId: sensor?.deviceId, sensorId: sensor?.sensorId, readings: rows.map(readingView),
+  })).digest('hex');
+}
+
+function historicalReadings(transaction, sectionId, current) {
+  return transaction.weightReading.findMany({
+    where: { sectionId, processingStatus: pending, ...(current && { readingId: { not: current.readingId } }),
+      weightEvent: null, verifiedBaselineFor: null,
+      registrationsBefore: { none: {} }, registrationsAfter: { none: {} } },
+    orderBy: [{ receivedAt: 'asc' }, { readingId: 'asc' }], take: reconciliationLimit, select: readingSelect,
+  });
+}
+
+async function snapshot(transaction, sectionId, now, { restorationEventId, cancelledCopyId, history = false } = {}) {
   const section = await transaction.section.findUnique({ where: { sectionId }, select: baselineSelect });
   if (!section) return bad('missing');
   const device = await transaction.device.findFirst({
@@ -186,7 +208,13 @@ async function snapshot(transaction, sectionId, now, { restorationEventId, cance
   const snapshotToken = view.eligible && !restorationEventId && !cancelledCopyId ? createHash('sha256')
     .update(JSON.stringify({ view, copies: copies.map(({ copyId, status, registeredWeight }) =>
       [copyId, status, registeredWeight.toFixed()]), policy: [capacity.toString(), noise] })).digest('hex') : null;
-  return { preview: { ...view, snapshotToken }, section, current, readings };
+  const historyRows = history && section.requiresReconciliation && !active && readings.length > reconciliationLimit
+    ? await historicalReadings(transaction, sectionId, current) : [];
+  const historicalReview = historyRows.length ? {
+    readings: historyRows.map(readingView), snapshotToken: historyToken(section, sensor, historyRows),
+  } : null;
+  return { preview: { ...view, snapshotToken, ...(historicalReview && { historicalReview }) },
+    section, current, readings, historyRows };
 }
 
 // The event writer holds the shared resolution and Section locks. The assessment
@@ -230,7 +258,7 @@ export async function previewReconciliation(sectionId) {
   try {
     return await prisma.$transaction(async (transaction) => {
       await transaction.$queryRaw`SET TRANSACTION READ ONLY`;
-      const state = await snapshot(transaction, sectionId, await dbNow(transaction));
+      const state = await snapshot(transaction, sectionId, await dbNow(transaction), { history: true });
       return state.outcome ? state : { preview: state.preview };
     }, { isolationLevel: 'RepeatableRead', maxWait: 2000, timeout: 5000 });
   } catch (error) {
@@ -262,6 +290,32 @@ function sectionAudit(section, reading, request) {
     currentWeightGrams: section.currentWeightGrams?.toFixed() ?? null, weightMeasuredAt: section.weightMeasuredAt };
 }
 
+async function reviewHistory(transaction, proof, state, request) {
+  const { section, preview, historyRows } = state;
+  const sectionId = section.sectionId;
+  if (preview.blockingReasons.includes('ACTIVE_REGISTRATION')) {
+    return bad('blocked', { blockingReasons: ['ACTIVE_REGISTRATION'] });
+  }
+  // Newer arrivals may extend the offer. Only the exact oldest prefix
+  // previously reviewed by the administrator must remain unchanged.
+  const rows = historyRows.slice(0, request.reviewedReadingIds.length);
+  const ids = rows.map(({ readingId }) => readingId).sort();
+  if (!sameIds(ids, request.reviewedReadingIds) ||
+      historyToken(section, preview.sensor, rows) !== request.snapshotToken) return bad('changed');
+  await transaction.$queryRaw`
+    SELECT reading_id FROM weight_readings WHERE reading_id = ANY(${ids}::uuid[])
+    ORDER BY reading_id FOR UPDATE NOWAIT
+  `;
+  for (const row of rows) await writeReading(transaction, proof, row, 'ignored', reconciliationReviewReason);
+  const reviewedAt = await dbNow(transaction);
+  await recordAdminAudit(transaction, proof, historyPolicy, { entityId: sectionId, reason: historyReviewReason,
+    previousData: { sectionId, reviewedAt: null, reviewedReadingIds: null },
+    newData: { sectionId, reviewedAt, reviewedReadingIds: ids.join(',') } });
+  const remainingPendingReadings = await transaction.weightReading.count({ where: { sectionId, processingStatus: pending } });
+  return { receipt: { operation: 'review_history', sectionId, requiresReconciliation: true,
+    reviewedReadingIds: ids, reviewedAt, remainingPendingReadings } };
+}
+
 export async function confirmReconciliation(context, sectionId, request) {
   const { prisma } = await import('../config/database.js');
   try {
@@ -279,7 +333,10 @@ export async function confirmReconciliation(context, sectionId, request) {
       `;
       await lockSectionInventory(transaction, sectionId);
       const now = await dbNow(transaction);
-      const { preview, section, current, readings } = await snapshot(transaction, sectionId, now);
+      const history = request.operation === 'review_history';
+      const state = await snapshot(transaction, sectionId, now, { history });
+      if (history) return reviewHistory(transaction, proof, state, request);
+      const { preview, section, current, readings } = state;
       if (!preview.eligible) return bad('blocked', { blockingReasons: preview.blockingReasons });
       if (request.snapshotToken !== preview.snapshotToken) return bad('changed');
       const presentCopyIds = preview.presentCopies.map(({ copyId }) => copyId);

@@ -172,13 +172,21 @@ export async function postSectionReconciliation(request, response) {
   const { sectionId } = request.params;
   const { body } = request;
   if (!isInventoryId(sectionId) || !request.is('application/json') || Object.keys(request.query).length ||
-      !body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 5 ||
-      !isInventoryId(body.readingId) || body.physicalInventoryConfirmed !== true ||
+      !body || Object.getPrototypeOf(body) !== Object.prototype ||
       typeof body.snapshotToken !== 'string' || !/^[a-f0-9]{64}$/.test(body.snapshotToken)) {
     return invalidReconciliation(response);
   }
-  const presentCopyIds = reconciliationIds(body.presentCopyIds);
   const reviewedReadingIds = reconciliationIds(body.reviewedReadingIds);
+  if (body.operation === 'review_history') {
+    if (Object.keys(body).length !== 3 || !reviewedReadingIds?.length) return invalidReconciliation(response);
+    return reconciliationResponse(response, await confirmReconciliation(response.locals.adminAuth, sectionId.toLowerCase(), {
+      operation: body.operation, snapshotToken: body.snapshotToken, reviewedReadingIds,
+    }));
+  }
+  if (Object.keys(body).length !== 5 || !isInventoryId(body.readingId) || body.physicalInventoryConfirmed !== true) {
+    return invalidReconciliation(response);
+  }
+  const presentCopyIds = reconciliationIds(body.presentCopyIds);
   if (!presentCopyIds || !reviewedReadingIds) return invalidReconciliation(response);
   const result = await confirmReconciliation(response.locals.adminAuth, sectionId.toLowerCase(), {
     readingId: body.readingId.toLowerCase(), presentCopyIds, reviewedReadingIds, snapshotToken: body.snapshotToken,
