@@ -2261,3 +2261,184 @@ test('LED lifecycle ignores unacknowledged Locate and borrowing without Locate a
   await hardware.heartbeat();
   assert.equal(await prisma.deviceCommand.count({ where: { deviceId: hardware.deviceId } }), 2);
 });
+
+test('Phase 6 connected HTTP setup, registered inventory, Locate, borrowing, and return', async (t) => {
+  const { provisionAdmin } = await import('../../src/services/admin-accounts.js');
+  const { readConfirmedFrame } = await import('./event-stream.js');
+  const { processNextQueuedWeightReading } = await import('../../src/services/weight-resolution.service.js');
+  const email = 'connected-phase-six@example.invalid';
+  const password = 'Synthetic connected workflow password';
+  await provisionAdmin(prisma, email, password);
+  const api = async (path, status, options) => {
+    const response = await request('/api/v1' + path, options);
+    assert.equal(response.status, status, JSON.stringify(response.body));
+    return response.body;
+  };
+  const write = (path, status, data, token) => api(path, status, { method: 'POST', data, token });
+  const { accessToken: token, admin: { adminId } } = await write('/admin/auth/login', 200, { email, password });
+  const { bookcaseId } = await write('/bookcases', 201, { name: 'Connected workflow bookcase' }, token);
+  const sections = [];
+  for (const shelfNumber of [1, 2]) {
+    const shelf = await write('/bookcases/' + bookcaseId + '/shelves', 201, { shelfNumber }, token);
+    assert.deepEqual(shelf.sections.map(({ position, side }) => [position, side]), [[1, 'left'], [2, 'right']]);
+    sections.push(...shelf.sections);
+  }
+
+  const devices = [];
+  for (const { sectionId } of sections) {
+    const scale = assertCreated(await post(token, sensor(sectionId)), sensor(sectionId));
+    const light = assertCreated(await post(token, led(sectionId)), led(sectionId));
+    devices.push({ scale, light });
+  }
+  const main = devices[0];
+  const configuration = controllerConfig(devices.flatMap(({ scale, light }) => [scale.deviceId, light.deviceId]));
+  const previous = [process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS, process.env.SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS];
+  process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = configuration;
+  process.env.SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS = JSON.stringify([main.light.deviceId]);
+  t.after(() => {
+    for (const [index, name] of ['SMART_BOOKSHELF_DEVICE_CONTROLLERS', 'SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS'].entries()) {
+      if (previous[index] === undefined) delete process.env[name];
+      else process.env[name] = previous[index];
+    }
+  });
+  const controller = express();
+  controller.use(express.json({ reviver: captureReadingNumbers }));
+  controller.use('/api/v1/devices', createDeviceRouter(configuration));
+  controller.use(errorHandler);
+  const listener = controller.listen(0, '127.0.0.1');
+  t.after(() => new Promise((resolve) => listener.close(resolve)));
+  await once(listener, 'listening');
+  const base = 'http://127.0.0.1:' + listener.address().port;
+  const deviceApi = (device, path, status, data) => api('/devices/' + device.deviceId + path, status,
+    { base, token: hardwareToken, ...(data !== undefined && { method: 'POST', data }) });
+  const heartbeat = (device) => deviceApi(device, '/heartbeat', 200, {
+    deviceId: device.deviceId, reportedAt: new Date().toISOString(), status: 'online',
+  });
+  const sequences = new Map();
+  const reading = async (scale, weightGrams) => {
+    await delay(5);
+    const sequence = (sequences.get(scale.deviceId) ?? 0) + 1;
+    sequences.set(scale.deviceId, sequence);
+    return deviceApi(scale, '/readings', 201, {
+      deviceId: scale.deviceId, sectionId: scale.sectionId, sensorId: scale.sensorId,
+      readingId: 'connected-' + sequence, sequence, weightGrams, stable: true, measuredAt: new Date().toISOString(),
+    });
+  };
+  for (const { scale, light } of devices) {
+    await heartbeat(scale);
+    await heartbeat(light);
+    const initial = await reading(scale, 0);
+    const preview = await reconciliationPreview(scale.sectionId, token);
+    assert.equal(preview.body.eligible, true, JSON.stringify(preview.body));
+    assert.equal(preview.body.reading.readingId, initial.readingId);
+    assert.equal((await reconcile(scale.sectionId, token, reconciliationSelection(preview.body))).status, 200);
+  }
+  const listed = await list(token);
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.items.length, 8);
+  assert.ok(listed.body.items.every(({ effectiveStatus }) => effectiveStatus === 'online'));
+
+  const { sectionId } = main.scale;
+  const registered = [];
+  for (const [title, beforeWeight, afterWeight, expectedWeight] of [
+    ['Connected First Book', 0, 123.456, '123.456'],
+    ['Connected Second Book', 123.456, 345.679, '222.223'],
+  ]) {
+    const start = await registrationStart(sectionId, token, {
+      title, author: 'Connected fixture', physicalInventoryConfirmed: true,
+    });
+    assert.equal(start.status, 201, JSON.stringify(start.body));
+    const { registrationId, bookId } = start.body;
+    const advance = (action) => registrationWrite(registrationId, token, { action });
+    await reading(main.scale, beforeWeight);
+    assert.equal((await advance('capture_before')).status, 200);
+    assert.equal((await advance('placed')).status, 202);
+    await reading(main.scale, afterWeight);
+    const finalized = await advance('finalize');
+    assert.equal(finalized.status, 200, JSON.stringify(finalized.body));
+    const { copyId } = finalized.body;
+    assert.deepEqual(await prisma.bookCopy.findUnique({ where: { copyId }, select: {
+      sectionId: true, status: true, registeredWeight: true,
+    } }).then(({ registeredWeight, ...copy }) => ({ ...copy, registeredWeight: registeredWeight.toFixed() })),
+    { sectionId, status: 'available', registeredWeight: expectedWeight });
+    assert.equal(await prisma.auditLog.count({ where: { adminId, entityId: registrationId } }), 4);
+    assert.equal(await prisma.auditLog.count({ where: { adminId, entityId: copyId, action: 'book_copy.create' } }), 1);
+    registered.push({ bookId, copyId });
+  }
+
+  const { bookId, copyId } = registered[0];
+  const search = await api('/books?q=connected%20first', 200);
+  assert.deepEqual(search.items.map((book) => book.bookId), [bookId]);
+  const location = await api('/copies/' + copyId + '/location', 200);
+  assert.equal(location.sectionId, sectionId);
+  assert.equal(location.status, 'available');
+  assert.equal((await api('/copies/' + copyId, 200)).status, 'available');
+  assert.equal(await prisma.deviceCommand.count(), 0);
+  const poll = async () => (await deviceApi(main.light, '/commands', 200)).items;
+  const simulator = simulatedLed();
+  const apply = async (command) => {
+    const now = Date.now();
+    const acknowledge = (status) => deviceApi(main.light, '/commands/' + command.commandId + '/ack', 200, { status });
+    await acknowledge('accepted');
+    assert.equal(simulator.apply(command, now), true);
+    await acknowledge('completed');
+  };
+  const locatePath = '/copies/' + copyId + '/locate';
+  const located = await write(locatePath, 202);
+  assert.deepEqual(await write(locatePath, 202), located);
+  const [on] = await poll();
+  assert.equal(on.commandId, located.commandId);
+  assert.equal(on.payload.copyId, copyId);
+  await apply(on);
+  assert.equal(simulator.illuminated(Date.now()), true);
+
+  const firstStream = await openEventStream(origin);
+  t.after(() => firstStream.close());
+  await assertEventHandshake(firstStream);
+  await reading(main.scale, 222.223);
+  const removal = await processNextQueuedWeightReading({ sectionId });
+  assert.equal(removal.outcome, 'resolved', JSON.stringify(removal));
+  const pending = await readPendingEvent(firstStream);
+  assert.equal(pending.copyId, copyId);
+  assert.equal(pending.weightEventId, removal.weightEventId);
+  firstStream.close();
+  assert.ok((await api('/borrowings/pending', 200)).items.some(({ borrowingId }) => borrowingId === pending.borrowingId));
+  assert.equal((await api('/copies/' + copyId, 200)).status, 'awaiting_borrower_name');
+  await heartbeat(main.light);
+  const [hold] = await poll();
+  assert.equal(hold.payload.revision, 1);
+  await apply(hold);
+  assert.equal(simulator.illuminated(Date.now()), true);
+
+  const secondStream = await openEventStream(origin);
+  t.after(() => secondStream.close());
+  await assertEventHandshake(secondStream);
+  const confirmation = '/borrowings/' + pending.borrowingId + '/confirm';
+  const borrower = { borrowerName: 'Connected fixture borrower' };
+  const confirmed = await write(confirmation, 200, borrower);
+  await readConfirmedFrame(secondStream, pending);
+  assert.deepEqual(await write(confirmation, 200, borrower), confirmed);
+  assert.equal((await api('/copies/' + copyId, 200)).status, 'borrowed');
+  const history = () => api('/borrowings/history?copyId=' + copyId, 200);
+  assert.equal((await history()).items[0].lifecycleStatus, 'borrowed');
+  await heartbeat(main.light);
+  const [off] = await poll();
+  assert.deepEqual(off.payload, { state: 'off', mode: 'locate_release', targetCommandId: on.commandId,
+    generation: on.payload.generation, revision: 2 });
+  await apply(off);
+  assert.equal(simulator.illuminated(Date.now()), false);
+
+  const returnedReading = await reading(main.scale, 345.679);
+  const returned = await processNextQueuedWeightReading({ sectionId });
+  assert.equal(returned.outcome, 'resolved', JSON.stringify(returned));
+  await readReturnedFrame(secondStream, pending, sectionId);
+  secondStream.close();
+  assert.equal((await api('/copies/' + copyId, 200)).status, 'available');
+  assert.equal((await history()).items[0].lifecycleStatus, 'returned');
+  assert.equal((await history()).items[0].borrowingId, pending.borrowingId);
+  const baseline = await prisma.section.findUniqueOrThrow({ where: { sectionId } });
+  assert.equal(baseline.baselineReadingId, returnedReading.readingId);
+  assert.equal(baseline.baselineWeightGrams.toFixed(), '345.679');
+  assert.equal(await prisma.weightEventCopy.count({ where: { weightEventId: returned.weightEventId, copyId } }), 1);
+  assert.equal(await prisma.deviceCommand.count({ where: { deviceId: main.light.deviceId, status: 'completed' } }), 3);
+});

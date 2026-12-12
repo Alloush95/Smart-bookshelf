@@ -14,8 +14,8 @@ The partial checkpoint shipped 46 implemented routes and 379 passing tests acros
 | 10 | POST borrowing cancellation | Implemented for eligible pending and confirmed loans with verified physical presence. |
 | 11 | GET administrator dashboard | Implemented and verified on empty and populated data by one focused test. |
 | 12 | Public SSE semantics and frontend refresh review | Reviewed all four publishers and documented administrator REST invalidation. Committed administrator removal selection reuses borrowing.pending. |
-| 13 | Combined backend integration verification | The checkpoint covered login through hierarchy, simulated controllers, maintenance, retirement, replacement, dashboard and logout. Step 7 adds controlled physical registration through removal, confirmation and return. |
-| 14 | Independent audit and final disposable-database verification | Source and contract review complete for the implemented subset. Full suite passed. Phase completion remains blocked. |
+| 13 | Combined backend integration verification | The connected suite covers setup across two shelves through physical registration, Locate, confirmation, guarded LED release, and return using the same API-created inventory. |
+| 14 | Independent audit and final disposable-database verification | Final backend integration verification passed. The backend is ready for an independent final audit. |
 
 Use the implemented route reference as the endpoint inventory. Only verified disposable PostgreSQL receives test writes. The owner performs all Git and GitHub writes.
 
@@ -139,3 +139,26 @@ The Arduino team must qualify the local timer, UTC conversion, persistent genera
 The final rerun passed **399 tests across 33 files** (394 host and five seed), including the 394-test baseline. All five focused LED tests also passed separately. They verified the four scenarios with simulated controllers, including the 20-to-140-second pending timer example, overdue return delivery, a fresh backend process, forced command-write failures, legacy capability gating, acknowledgement replay, and generation ordering.
 
 Prisma validation passed and all three existing migrations deployed successfully on both disposable PostgreSQL databases, which reported up to date. The original development volume's read-only fingerprint matched before and after the full run. Syntax passed for 99 JavaScript files, 62 JSON examples parsed, all 52 documented route pairs matched their definitions, and whitespace checks passed. The checkout has eight modified tracked files and one untracked implementation file, with nothing staged.
+
+## Final end-to-end backend integration
+
+The checkout started clean on `feature/backend-admin` at `064cc58ee928e3810feb18a706d57c966368cf60`. A read-only remote lookup confirmed the same commit.
+
+One connected case was added to [the existing admin-device integration suite](../software/backend/tests/integration/admin-device.test.js). It provisions the test administrator through the existing account service, then uses HTTP for login, bookcase creation, two shelves with two sections each, device registration, authenticated heartbeats, and reconciliation of all four initial baselines. It uses two measured before/after registrations and verifies exact registered weights, availability, assignments and audit attribution. The controller credential and capability lists are test-process configuration. Direct PostgreSQL reads verify outcomes. Existing test infrastructure owns disposable setup and cleanup.
+
+The same API-created inventory is searched, located, removed, confirmed, and returned. The simulated controller applies and acknowledges the upgraded ON, pending deadline, and guarded OFF commands. The existing controlled processor resolves weight readings and creates the removal and return records. The test verifies pending, confirmed, and returned SSE notifications, REST snapshot recovery across an SSE disconnect, repeat confirmation, history, restored availability, and the final baseline reading.
+
+| Existing coverage reused in the regression |
+|---|
+| `admin-device.test.js` covers the four LED scenarios, legacy capability gating, superseded commands, failed command writes, and recovery in a fresh backend process. |
+| `admin-device.test.js` and `unresolved-weight-event.test.js` cover ambiguous removal and return decisions, wrong-section restoration, reconciliation, and preservation of unresolved evidence. |
+| `admin-device.test.js` covers failed and cancelled registrations, incorrect borrowing cancellation followed by fresh reconciliation, copy correction and archival, and device retirement and replacement. |
+| `weight-reading.test.js`, `polling.test.js`, `pending-borrowings.test.js`, and `weight-http-harness.test.js` cover reading order and retries, heartbeat recovery, concurrent requests, authorization, SSE reconnect and REST refresh, restart recovery, and rollback. |
+
+This verifies the backend with simulated controllers and direct HTTP clients. Integrated browser workflows and physical Arduino calibration, clock conversion, GPIO execution, power-loss behavior and acknowledgement still require real system verification.
+
+The clean checkpoint passed **399 tests** (394 host and five seed). The connected test passed independently and the final full run passed **400 tests across 33 files** (395 host and five seed), with zero failures, cancellations or skips. No backend defects were reproduced. The existing PostgreSQL driver concurrent-query deprecation warning remains.
+
+Prisma validation passed. All three existing migrations deployed successfully on both clean disposable PostgreSQL databases, which reported up to date. The stopped development volume's read-only content fingerprint matched before and after the runs. Syntax checks passed for 99 JavaScript files, 62 documented JSON examples parsed, and all 52 documented routes matched their method and path in code. The schema remains at 15 models and 11 enums, and four public SSE event types remain. Whitespace checks passed. The API contract and production source were unchanged from the verified checkpoint.
+
+The working tree contains two modified tracked files, this report and `software/backend/tests/integration/admin-device.test.js`. There are no new files and nothing staged. Git and GitHub inspection remained read-only.
