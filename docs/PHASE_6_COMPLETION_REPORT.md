@@ -183,6 +183,17 @@ The existing reconciliation GET now offers the oldest eligible historical eviden
 
 Final confirmation still requires the complete inventory and evidence snapshot. Its anchor must now also be measured and received after the last historical batch. The API contract documents the 34-reading recovery sequence, including the fresh anchor and final physical inventory verification. The original caps on inventory, open loans, event evidence, and processed or protected readings remain. Excess in those collections can still block the existing final workflow and this operation does not retire or hide it.
 
-Three focused PostgreSQL cases cover ordinary recovery after HTTP overflow, three bounded batches for a 100-reading backlog, incoming observations and concurrent retries, authentication and selection errors, audit rollback, and preservation of protected evidence and unresolved events. P6-01 was left intact. P6-03 and P6-04 remain open.
+Three focused PostgreSQL cases cover ordinary recovery after HTTP overflow, three bounded batches for a 100-reading backlog, incoming observations and concurrent retries, authentication and selection errors, audit rollback, and preservation of protected evidence and unresolved events.
+
+## Independent audit finding dispositions
+
+| Finding | Disposition |
+|---|---|
+| P6-01 | Corrected and regression-tested for independent simultaneous returns. |
+| P6-02 | Corrected and regression-tested for eligible historical reading backlogs. The separate reconciliation collection limits still apply. |
+| P6-03 | Documentation corrected. Upgraded generations protect delivery and actuation, and old command rows can still accumulate. The controlled university lab accepts this limitation. Agree on a request-rate or command-creation limit before wider deployment. |
+| P6-04 | Documentation corrected. Controller retry guidance now points to administrator-only reconciliation, bounded historical review, and final confirmation. Automatic stream and sequence resets remain unavailable. |
+
+The previously verified baseline is 409 tests across 33 files. The documentation-only corrections are ready for independent follow-up audit.
 
 All three focused tests passed. The affected suites passed 91 tests. The full regression passed **409 tests across 33 files** (404 host and five seed), with zero failures, skips, or cancellations. Prisma validation passed and all three existing migrations deployed to both clean disposable PostgreSQL 17 databases, which reported up to date. The disposable resources were removed and the stopped development volume's read-only fingerprint matched before and after the runs. All 99 JavaScript files passed syntax checks, 62 documented JSON examples parsed, all 52 route pairs matched their definitions, and whitespace checks passed. The schema remains at 15 models and 11 enums with three migrations, and the application still publishes four public SSE event types. The working tree includes six modified tracked files and nothing staged or untracked.
