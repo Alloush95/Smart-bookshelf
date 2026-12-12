@@ -1308,3 +1308,225 @@ test('physical registration does not skip conflicting observations and rolls bac
     }
   }
 });
+
+const reconciliationPath = (sectionId) => `/api/v1/admin/sections/${sectionId}/reconciliation`;
+const reconciliationPreview = (sectionId, token) => request(reconciliationPath(sectionId), { token });
+const reconciliationSelection = (preview) => ({
+  readingId: preview.reading.readingId, snapshotToken: preview.snapshotToken,
+  presentCopyIds: preview.presentCopies.map(({ copyId }) => copyId),
+  reviewedReadingIds: preview.readingsToReview.map(({ readingId }) => readingId),
+  physicalInventoryConfirmed: true,
+});
+const reconcile = (sectionId, token, data) =>
+  request(reconciliationPath(sectionId), { method: 'POST', token, data });
+
+test('section reconciliation of an empty section detects stale snapshots and audits reviewed readings atomically', async (t) => {
+  const { token, adminId } = await actor();
+  const { sectionId } = await fixture();
+  const controller = await registrationHardware(t, sectionId);
+  assertError(await reconciliationPreview(sectionId), 401, 'ADMIN_AUTH_REQUIRED');
+  assertError(await request(reconciliationPath(sectionId) + '?extra=1', { token }), 400, 'VALIDATION_ERROR');
+  const unsafe = await controller.read(0, { measuredAt: new Date(Date.now() - 150_000).toISOString() });
+  assert.equal(unsafe.body.processingStatus, 'review_required');
+  const future = await controller.read(0, { measuredAt: new Date(Date.now() + 30_000).toISOString() });
+  assert.equal(future.body.processingStatus, 'review_required');
+  const untrusted = await reconciliationPreview(sectionId, token);
+  assert.equal(untrusted.body.eligible, false);
+  assert.ok(untrusted.body.blockingReasons.includes('UNSAFE_READING_EVIDENCE'));
+  assert.ok(untrusted.body.readingsToReview.some(({ readingId }) => readingId === unsafe.body.readingId));
+  const unstable = await controller.read(0, { stable: false });
+  assert.equal(unstable.body.processingStatus, 'ignored');
+  assert.ok((await reconciliationPreview(sectionId, token)).body.blockingReasons.includes('STABLE_READING_UNAVAILABLE'));
+  const earlier = await controller.read(0);
+  assert.equal(earlier.status, 201);
+  const old = await reconciliationPreview(sectionId, token);
+  assert.equal(old.body.eligible, true, JSON.stringify(old.body));
+  const current = await controller.read(0);
+  assert.equal(current.status, 201);
+  const before = await snapshotApplicationRows(guard);
+  assertError(await reconcile(sectionId, token, reconciliationSelection(old.body)), 409, 'RECONCILIATION_SNAPSHOT_CHANGED');
+  const preview = await reconciliationPreview(sectionId, token);
+  assert.equal(preview.headers.get('cache-control'), 'no-store');
+  assert.equal(preview.body.expectedWeightGrams, '0');
+  assert.equal(preview.body.differenceGrams, '0');
+  const selection = reconciliationSelection(preview.body);
+  assert.deepEqual(new Set(selection.reviewedReadingIds), new Set([unsafe.body.readingId, future.body.readingId, earlier.body.readingId]));
+  assertError(await reconcile(sectionId, token, { ...selection, reviewedReadingIds: [] }),
+    409, 'RECONCILIATION_SELECTION_MISMATCH');
+  assertError(await reconcile(sectionId, token, { ...selection,
+    reviewedReadingIds: [unsafe.body.readingId, unsafe.body.readingId.toUpperCase()] }), 400, 'VALIDATION_ERROR');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await prisma.$executeRaw`ALTER TABLE audit_logs ADD CONSTRAINT reconciliation_fixture
+    CHECK (entity_type <> 'section' OR reason IS DISTINCT FROM 'section_reconciled')`;
+  try {
+    assertError(await reconcile(sectionId, token, selection), 500, 'INTERNAL_ERROR');
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  } finally {
+    await prisma.$executeRaw`ALTER TABLE audit_logs DROP CONSTRAINT reconciliation_fixture`;
+  }
+  const done = await reconcile(sectionId, token, selection);
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.baseline.readingId, current.body.readingId);
+  assert.equal(done.body.requiresReconciliation, false);
+  assertError(await reconcile(sectionId, token, selection), 409, 'SECTION_NOT_ON_HOLD');
+  const records = await prisma.weightReading.findMany({ orderBy: { sequence: 'asc' } });
+  assert.deepEqual(records.map(({ processingStatus }) => processingStatus), ['ignored', 'ignored', 'ignored', 'ignored', 'processed']);
+  const audits = await prisma.auditLog.findMany({ where: { entityType: 'weight_reading' } });
+  assert.equal(audits.length, 4);
+  assert.deepEqual(new Set(audits.map((row) => row.adminId)), new Set([adminId]));
+  const reviewed = audits.find(({ entityId }) => entityId === unsafe.body.readingId);
+  assert.equal(reviewed.previousData.processingStatus, 'review_required');
+  assert.equal(reviewed.newData.processingStatus, 'ignored');
+  assert.equal((await controller.read(0)).body.processingStatus, 'queued');
+  const late = await controller.read(75, { measuredAt: done.body.baseline.verifiedAt });
+  assert.equal(late.body.processingStatus, 'review_required');
+  assert.equal((await prisma.section.findUnique({ where: { sectionId } })).requiresReconciliation, true);
+});
+
+test('section reconciliation requires exact identities, distinguishes open loans, and resumes ordinary matching', async (t) => {
+  const { token } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  const controller = await registrationHardware(t, sectionId);
+  const { bookId } = await prisma.book.create({ data: { title: 'Reconciliation matching fixture', author: 'Fixture' } });
+  const a = await prisma.bookCopy.create({ data: { bookId, sectionId, registeredWeight: '100.125' } });
+  const b = await prisma.bookCopy.create({ data: { bookId, sectionId, registeredWeight: '250.375' } });
+  const c = await prisma.bookCopy.create({ data: { bookId, sectionId: otherSectionId, registeredWeight: '100.125' } });
+  await controller.read(500);
+  const wrongWeight = await reconciliationPreview(sectionId, token);
+  assert.equal(wrongWeight.body.eligible, false);
+  assert.ok(wrongWeight.body.blockingReasons.includes('WEIGHT_MISMATCH'));
+  await controller.read(350.5);
+  const first = await reconciliationPreview(sectionId, token);
+  assert.equal(first.body.eligible, true, JSON.stringify(first.body));
+  assert.equal(first.body.expectedWeightGrams, '350.5');
+  const selection = reconciliationSelection(first.body);
+  assertError(await reconcile(sectionId, token, { ...selection, presentCopyIds: [b.copyId, c.copyId] }),
+    409, 'RECONCILIATION_SELECTION_MISMATCH');
+  assert.equal((await reconcile(sectionId, token, selection)).status, 200);
+
+  const { processNextQueuedWeightReading } = await import('../../src/services/weight-resolution.service.js');
+  assert.equal((await controller.read(250.375)).status, 201);
+  assert.equal((await processNextQueuedWeightReading({ sectionId })).outcome, 'resolved');
+  const { borrowingId } = await prisma.borrowing.findFirstOrThrow({ where: { copyId: a.copyId } });
+  const confirmed = await request(`/api/v1/borrowings/${borrowingId}/confirm`, {
+    method: 'POST', data: { borrowerName: 'Reconciliation Fixture' },
+  });
+  assert.equal(confirmed.status, 200);
+  const hold = await request(`/api/v1/sections/${sectionId}`, {
+    method: 'PATCH', token, data: { requiresReconciliation: true },
+  });
+  assert.equal(hold.status, 200, JSON.stringify(hold.body));
+  await controller.read(250.375);
+  const borrowed = await reconciliationPreview(sectionId, token);
+  assert.equal(borrowed.body.eligible, true, JSON.stringify(borrowed.body));
+  assert.deepEqual(borrowed.body.presentCopies, [{ copyId: b.copyId, registeredWeight: '250.375' }]);
+  assert.deepEqual(borrowed.body.openBorrowings, [{ copyId: a.copyId, borrowingId, lifecycleStatus: 'borrowed' }]);
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(borrowed.body))).status, 200);
+
+  // The spare copy is on another populated section. Give its section a verified anchor
+  // so ordinary cross-section safety gates can also be evaluated.
+  const spare = await registrationHardware(t, otherSectionId);
+  await spare.read(100.125);
+  const sparePreview = await reconciliationPreview(otherSectionId, token);
+  assert.equal((await reconcile(otherSectionId, token, reconciliationSelection(sparePreview.body))).status, 200);
+  assert.equal((await controller.read(350.5)).status, 201);
+  assert.equal((await processNextQueuedWeightReading({ sectionId })).outcome, 'resolved');
+  assert.equal((await prisma.borrowing.findUnique({ where: { borrowingId } })).lifecycleStatus, 'returned');
+
+  const archived = await request(`/api/v1/copies/${a.copyId}/archive`, {
+    method: 'POST', token, data: { reason: 'Audit fixture withdraws the copy' },
+  });
+  assert.equal(archived.status, 200, JSON.stringify(archived.body));
+  await controller.read(250.375);
+  const corrected = await reconciliationPreview(sectionId, token);
+  assert.equal(corrected.body.eligible, true, JSON.stringify(corrected.body));
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(corrected.body))).status, 200);
+  assert.equal((await prisma.bookCopy.findUnique({ where: { copyId: a.copyId } })).status, 'archived');
+  assert.equal((await prisma.borrowing.findUnique({ where: { borrowingId } })).lifecycleStatus, 'returned');
+});
+
+test('section reconciliation recovers cancelled registration and retired-sensor evidence but blocks open events', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const old = await registrationHardware(t, sectionId);
+  const started = await registrationStart(sectionId, token, {
+    title: 'Reconciliation recovery fixture', author: 'Fixture', physicalInventoryConfirmed: true,
+  });
+  assert.equal(started.status, 201);
+  const reading = await old.read(0);
+  assert.ok((await reconciliationPreview(sectionId, token)).body.blockingReasons.includes('ACTIVE_REGISTRATION'));
+  const cancelled = await registrationWrite(started.body.registrationId, token, { reason: 'sensor_failure' }, 'cancel');
+  assert.equal(cancelled.status, 200);
+  assert.equal((await reconciliationPreview(sectionId, token)).body.reading, null);
+  assert.equal((await retire(token, old.deviceId)).status, 204);
+  const replacement = await registrationHardware(t, sectionId);
+  await replacement.read(0);
+  const preview = await reconciliationPreview(sectionId, token);
+  assert.equal(preview.body.eligible, true, JSON.stringify(preview.body));
+  assert.deepEqual(preview.body.readingsToReview.map(({ readingId }) => readingId), [reading.body.readingId]);
+  assertError(await reconcile(sectionId, token, { ...reconciliationSelection(preview.body), readingId: reading.body.readingId }),
+    409, 'RECONCILIATION_SELECTION_MISMATCH');
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(preview.body))).status, 200);
+  assert.equal((await prisma.weightReading.findUnique({ where: { readingId: reading.body.readingId } })).processingStatus, 'ignored');
+
+  await replacement.read(100);
+  const { processNextQueuedWeightReading } = await import('../../src/services/weight-resolution.service.js');
+  const event = await processNextQueuedWeightReading({ sectionId });
+  assert.equal(event.outcome, 'recorded');
+  await replacement.read(0);
+  const open = await reconciliationPreview(sectionId, token);
+  assert.equal(open.body.eligible, false);
+  assert.ok(open.body.blockingReasons.includes('UNRESOLVED_WEIGHT_EVENT'));
+  const dismissed = await request(`/api/v1/admin/weight-events/${event.weightEventId}/resolve`, {
+    method: 'POST', token, data: { action: 'dismiss', reason: 'invalid_detection' },
+  });
+  assert.equal(dismissed.status, 200, JSON.stringify(dismissed.body));
+  await replacement.read(0);
+  const reviewed = await reconciliationPreview(sectionId, token);
+  assert.equal(reviewed.body.eligible, true, JSON.stringify(reviewed.body));
+  assert.ok(reviewed.body.weightEvents.some(({ weightEventId }) => weightEventId === event.weightEventId));
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(reviewed.body))).status, 200);
+  const preserved = await prisma.weightEvent.findUnique({ where: { weightEventId: event.weightEventId } });
+  assert.equal(preserved.resolutionStatus, 'dismissed');
+  assert.equal((await prisma.weightReading.findUnique({ where: { readingId: preserved.readingId } })).processingStatus, 'processed');
+});
+
+test('section reconciliation blocks incomplete previews and serializes with live ingestion', async (t) => {
+  const { token } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  const controller = await registrationHardware(t, sectionId);
+  const overloaded = await registrationHardware(t, otherSectionId);
+  const first = await controller.read(0);
+  assert.equal(first.status, 201);
+  const preview = await reconciliationPreview(sectionId, token);
+  const selection = reconciliationSelection(preview.body);
+  const [submitted, newer] = await Promise.all([reconcile(sectionId, token, selection), controller.read(0)]);
+  assert.equal(newer.status, 201);
+  const state = await prisma.section.findUnique({ where: { sectionId } });
+  if (submitted.status === 200) {
+    assert.equal(state.baselineReadingId, first.body.readingId);
+    assert.equal((await prisma.weightReading.findUnique({ where: { readingId: newer.body.readingId } }))
+      .processingStatus, newer.body.processingStatus);
+  } else {
+    assertError(submitted, 409, 'RECONCILIATION_SNAPSHOT_CHANGED');
+    assert.equal(state.baselineReadingId, null);
+    assert.equal(state.requiresReconciliation, true);
+  }
+  const time = new Date(Date.now() - 1_000);
+  await prisma.weightReading.createMany({ data: Array.from({ length: 34 }, (_, index) => ({
+    sectionId: otherSectionId, deviceId: overloaded.deviceId, sensorId: overloaded.sensorId,
+    weightGrams: 0, stable: true, processingStatus: 'queued', measuredAt: time, receivedAt: time,
+    sequence: BigInt(index + 1), deviceMessageId: `bounded-${index}`,
+  })) });
+  const overflow = await reconciliationPreview(otherSectionId, token);
+  assert.equal(overflow.body.eligible, false);
+  assert.equal(overflow.body.snapshotToken, null);
+  assert.equal(overflow.body.readingsToReview.length, 32);
+  assert.ok(overflow.body.blockingReasons.includes('EVIDENCE_LIMIT_EXCEEDED'));
+  const all = await snapshotApplicationRows(guard);
+  assertError(await reconcile(otherSectionId, token, {
+    readingId: overflow.body.reading.readingId, snapshotToken: 'a'.repeat(64),
+    presentCopyIds: [], reviewedReadingIds: [], physicalInventoryConfirmed: true,
+  }), 409, 'RECONCILIATION_BLOCKED', { blockingReasons: overflow.body.blockingReasons });
+  assert.deepEqual(await snapshotApplicationRows(guard), all);
+});

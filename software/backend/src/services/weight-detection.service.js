@@ -1,4 +1,5 @@
 import { Prisma } from '../generated/prisma/client.ts';
+import { reconciliationAnchorReason } from './weight-reading.service.js';
 
 // PostgreSQL stores weights as DECIMAL(65,30). Use enough precision for subtraction.
 const ExactDecimal = Prisma.Decimal.clone({ precision: 66 });
@@ -81,6 +82,23 @@ export async function baselineEvidenceBlockReason(transaction, section, baseline
           !copyIds.has(copyId) || (removal ? removedAt : returnedAt)?.getTime() !== baseline.measuredAt.getTime())) {
       return 'BASELINE_PROVENANCE';
     }
+  }
+  const reconciliation = await transaction.auditLog.findFirst({
+    where: { entityType: 'weight_reading', entityId: baseline.readingId, reason: reconciliationAnchorReason },
+    select: { adminId: true, previousData: true, newData: true },
+  });
+  if (reconciliation) {
+    const sectionAudit = await transaction.auditLog.findFirst({
+      where: { entityType: 'section', entityId: section.sectionId, adminId: reconciliation.adminId,
+        reason: reconciliationAnchorReason, newData: { path: ['baselineReadingId'], equals: baseline.readingId } },
+      select: { newData: true },
+    });
+    const evidence = sectionAudit?.newData;
+    if (reconciliation.previousData?.processingStatus !== 'queued' ||
+        reconciliation.newData?.processingStatus !== 'processed' || evidence?.requiresReconciliation !== false ||
+        evidence.deviceId !== baseline.deviceId || evidence.sensorId !== baseline.sensorId ||
+        evidence.baselineWeightGrams !== baseline.weightGrams.toFixed() ||
+        evidence.baselineVerifiedAt !== section.baselineVerifiedAt.toISOString()) return 'BASELINE_PROVENANCE';
   }
   return null;
 }

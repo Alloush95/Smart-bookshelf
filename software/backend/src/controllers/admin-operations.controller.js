@@ -12,6 +12,7 @@ import { matchingLimits } from '../services/weight-matching.service.js';
 import { readAdminDashboard } from '../services/admin-dashboard.service.js';
 import { advanceRegistration, registrationSelect, startRegistration } from '../services/admin-registration.service.js';
 import { bookMetadataLimits } from './admin-book.controller.js';
+import { confirmReconciliation, previewReconciliation, reconciliationLimit } from '../services/admin-reconciliation.service.js';
 
 const copyErrors = {
   missing: [404, 'COPY_NOT_FOUND', 'Copy not found.'],
@@ -112,6 +113,55 @@ function registrationAction(field, allowed) {
 }
 export const postRegistrationComplete = registrationAction('action', registrationActions);
 export const postRegistrationCancel = registrationAction('reason', cancellationReasons);
+
+const reconciliationErrors = {
+  missing: [404, 'SECTION_NOT_FOUND', 'Section not found.'],
+  busy: [503, 'SERVICE_UNAVAILABLE', 'Reconciliation is temporarily unavailable.'],
+  notOnHold: [409, 'SECTION_NOT_ON_HOLD', 'The section does not require reconciliation.'],
+  blocked: [409, 'RECONCILIATION_BLOCKED', 'The section evidence prevents reconciliation.'],
+  changed: [409, 'RECONCILIATION_SNAPSHOT_CHANGED', 'The section evidence has changed. Request a new preview.'],
+  selection: [409, 'RECONCILIATION_SELECTION_MISMATCH', 'The confirmed selection differs from the preview.'],
+};
+
+function reconciliationResponse(response, result) {
+  if (result.outcome === 'unauthorized') return adminAuthRequired(response);
+  if (result.outcome) return sendError(response, ...reconciliationErrors[result.outcome], result.details);
+  return response.status(200).json(result.preview ?? result.receipt);
+}
+
+function invalidReconciliation(response) {
+  return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid reconciliation request.');
+}
+
+function reconciliationIds(values) {
+  if (!Array.isArray(values) || values.length > reconciliationLimit || !values.every(isInventoryId)) return null;
+  const ids = values.map((value) => value.toLowerCase()).sort();
+  return new Set(ids).size === ids.length ? ids : null;
+}
+
+export async function getSectionReconciliation(request, response) {
+  const { sectionId } = request.params;
+  if (!isInventoryId(sectionId)) return invalidReconciliation(response);
+  return reconciliationResponse(response, await previewReconciliation(sectionId.toLowerCase()));
+}
+
+export async function postSectionReconciliation(request, response) {
+  const { sectionId } = request.params;
+  const { body } = request;
+  if (!isInventoryId(sectionId) || !request.is('application/json') || Object.keys(request.query).length ||
+      !body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 5 ||
+      !isInventoryId(body.readingId) || body.physicalInventoryConfirmed !== true ||
+      typeof body.snapshotToken !== 'string' || !/^[a-f0-9]{64}$/.test(body.snapshotToken)) {
+    return invalidReconciliation(response);
+  }
+  const presentCopyIds = reconciliationIds(body.presentCopyIds);
+  const reviewedReadingIds = reconciliationIds(body.reviewedReadingIds);
+  if (!presentCopyIds || !reviewedReadingIds) return invalidReconciliation(response);
+  const result = await confirmReconciliation(response.locals.adminAuth, sectionId.toLowerCase(), {
+    readingId: body.readingId.toLowerCase(), presentCopyIds, reviewedReadingIds, snapshotToken: body.snapshotToken,
+  });
+  return reconciliationResponse(response, result);
+}
 
 const eventQuery = new Set(['sectionId', 'resolutionStatus', 'from', 'to', 'limit', 'cursor']);
 const eventStatuses = new Set([...openEventStatuses, 'resolved', 'dismissed']);

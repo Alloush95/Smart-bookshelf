@@ -6,6 +6,8 @@ const sequenceLiteral = /^(0|[1-9]\d{0,15})$/;
 const numericLiterals = new WeakMap();
 const activeRegistrationStates = ['awaiting_baseline', 'awaiting_book', 'awaiting_stable_reading'];
 export const registrationStartAuditReason = 'physical_inventory_confirmed';
+export const reconciliationAnchorReason = 'section_reconciled';
+export const reconciliationReviewReason = 'reconciliation_reading_reviewed';
 const receiptFields = { readingId: true, deviceMessageId: true, processingStatus: true, receivedAt: true };
 export const sourceIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -52,6 +54,21 @@ function receipt(reading) {
   return { readingId, deviceMessageId, processingStatus, receivedAt };
 }
 
+export async function findTrustedReadingClock(transaction, deviceId, beforeSequence) {
+  const [reading] = await transaction.$queryRaw`
+    SELECT reading.measured_at AS "measuredAt", reading.received_at AS "receivedAt"
+    FROM weight_readings AS reading
+    WHERE reading.device_id = ${deviceId}::uuid AND reading.sequence < ${beforeSequence}::bigint
+      AND reading.processing_status <> 'review_required'
+      AND (reading.processing_status <> 'ignored' OR NOT EXISTS (
+        SELECT FROM audit_logs AS audit WHERE audit.entity_type = 'weight_reading'
+          AND audit.entity_id = reading.reading_id AND audit.reason = ${reconciliationReviewReason}
+      ))
+    ORDER BY reading.sequence DESC LIMIT 1
+  `;
+  return reading;
+}
+
 export async function ingestWeightReading(reading, weightMilligrams) {
   const capacity = weightCapacityMilligrams();
   if (capacity === null) return { error: 'READING_SERVICE_UNAVAILABLE' };
@@ -95,11 +112,8 @@ export async function ingestWeightReading(reading, weightMilligrams) {
     if (prior && sequence !== prior.sequence + 1n) return { error: 'READING_SEQUENCE_GAP' };
 
     // Unsafe observations consume their sequence but must not become an ordering reference.
-    const lastTrusted = prior?.processingStatus === 'review_required'
-      ? await transaction.weightReading.findFirst({
-        where: { deviceId, processingStatus: { not: 'review_required' } },
-        orderBy: { sequence: 'desc' }, select: { measuredAt: true },
-      }) : prior;
+    const lastTrusted = ['ignored', 'review_required'].includes(prior?.processingStatus)
+      ? await findTrustedReadingClock(transaction, deviceId, sequence) : prior;
     // A request can wait for the Section lock while finalization commits.
     // Measurements from that interval must not become ordinary borrow/return inputs.
     const closedRegistration = await transaction.registrationSession.findFirst({
@@ -107,7 +121,15 @@ export async function ingestWeightReading(reading, weightMilligrams) {
         completedAt: { gte: measuredAt < receivedAt ? measuredAt : receivedAt } },
       select: { registrationId: true },
     });
-    const unsafe = Boolean(closedRegistration) || !timelyWeightObservation(measuredAt, receivedAt) ||
+    const [lastReconciliation] = await transaction.$queryRaw`
+      SELECT new_data->>'baselineVerifiedAt' AS boundary FROM audit_logs
+      WHERE entity_type = 'section' AND entity_id = ${sectionId}::uuid AND reason = ${reconciliationAnchorReason}
+      ORDER BY boundary DESC NULLS FIRST LIMIT 1
+    `;
+    const reconciledAt = lastReconciliation && Date.parse(lastReconciliation.boundary);
+    const beforeReconciliation = lastReconciliation &&
+      (!Number.isFinite(reconciledAt) || measuredAt <= reconciledAt || receivedAt <= reconciledAt);
+    const unsafe = Boolean(closedRegistration) || beforeReconciliation || !timelyWeightObservation(measuredAt, receivedAt) ||
       (lastTrusted && measuredAt < lastTrusted.measuredAt) ||
       (section.weightMeasuredAt !== null && measuredAt < section.weightMeasuredAt);
     const registration = !unsafe && await transaction.registrationSession.findFirst({

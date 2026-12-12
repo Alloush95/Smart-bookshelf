@@ -1,6 +1,6 @@
 # Phase 6 backend completion report
 
-The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 adds the two physical registration writes and the authorized cancellation route, bringing the total to 49. The implemented event action supports offered removal selection and invalid detection dismissal. Full Phase 6 remains open on additional event resolution and reconciliation, borrowing cancellation, and early LED OFF.
+The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 brought the total to 49 with physical registration. Section reconciliation adds preview and confirmation, bringing the total to 51. Full Phase 6 remains open on additional event resolution decisions, borrowing cancellation, and early LED OFF.
 
 | Step | Remaining scope | Status |
 |---|---|---|
@@ -8,7 +8,8 @@ The partial checkpoint shipped 46 implemented routes and 379 passing tests acros
 | 6.4 | POST administrator section LED | Implemented timed ON. All 44 focused device, Locate and polling tests passed. Early OFF needs an acknowledged firmware protocol. |
 | 7 | Start, advance, read, and cancel physical registrations | Implemented, including authenticated progression and cancellation with retained evidence. |
 | 8 | PATCH copy, POST copy archive | Implemented. Five focused copy tests passed on disposable PostgreSQL, including three checkpoint evidence regressions. |
-| 9 | GET event list and detail, POST event resolution | Implemented reads, offered removal selection, and audited dismissal. Two focused tests passed. Other decisions and clearing holds remain blocked. |
+| 9 | GET event list and detail, POST event resolution | Implemented reads, offered removal selection, and audited dismissal. Other decisions remain open. |
+| Reconciliation | GET section preview, POST section confirmation | Implemented physical inventory verification and an audited baseline reset with explicit reading dispositions. |
 | 10 | POST borrowing cancellation | Blocked on the disposition of a copy whose open loan is cancelled while its physical presence is uncertain. |
 | 11 | GET administrator dashboard | Implemented and verified on empty and populated data by one focused test. |
 | 12 | Public SSE semantics and frontend refresh review | Reviewed all four publishers and documented administrator REST invalidation. Committed administrator removal selection reuses borrowing.pending. |
@@ -19,7 +20,7 @@ Use the implemented route reference as the endpoint inventory. Only verified dis
 
 ## Implemented endpoint inventory
 
-The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 49 implemented endpoints. The checkpoint and Step 7 added these routes:
+The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 51 implemented endpoints. This tranche of Phase 6 added these routes:
 
 | Method and path | Behavior |
 |---|---|
@@ -29,6 +30,8 @@ The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 49 imp
 | `POST /api/v1/admin/sections/{sectionId}/registrations` | Starts a registration with confirmed physical inventory. |
 | `POST /api/v1/admin/registrations/{registrationId}/complete` | Captures the pre-add reading, records placement, or finalizes from fresh evidence. |
 | `POST /api/v1/admin/registrations/{registrationId}/cancel` | Fails an abandoned or expired registration and places the section on hold. |
+| `GET /api/v1/admin/sections/{sectionId}/reconciliation` | Previews recorded inventory, current sensor evidence, loans, and blockers without writing. |
+| `POST /api/v1/admin/sections/{sectionId}/reconciliation` | Verifies the exact inventory assertion and reviewed evidence, establishes the baseline, and clears the hold. |
 | `PATCH /api/v1/copies/{copyId}` | Corrects an eligible recorded section assignment and places affected sections on hold. |
 | `POST /api/v1/copies/{copyId}/archive` | Archives an eligible copy with administrator attribution. |
 | `GET /api/v1/admin/weight-events` | Lists bounded, filtered event summaries. |
@@ -78,9 +81,15 @@ The full Step 7 regression run passed **382 tests across 33 files** (377 host an
 
 The final focused rerun passed all three registration tests, including same-administrator reauthentication, cancellation of a commissioned registration with retained evidence, and audit rollback. The PostgreSQL driver emitted its existing concurrent-query deprecation warning during the tests.
 
-## Physical reconciliation gap
+## Section reconciliation
 
-The existing baseline fields identify a weight reading, not which physical copies were verified during reconciliation. A weight aggregate alone cannot distinguish equally weighted sets or establish the original location of a wrong-section return. Event dismissal deliberately leaves the section on hold. Approve a separate authenticated reconciliation contract that records the verified inventory assertion, identifies the exact current stable reading and assignment, and defines disposition of each pending reading or event. Revalidate that evidence and inventory under the existing resolution locks before clearing a hold. Administrative return selection and unmatched corrections additionally need explicit admissible evidence and state transitions for closed loans and wrong-section copies.
+The confirmation binds the previewed inventory and evidence to the operator's exact copy and reading sets. The write rechecks eligibility under the shared weight-resolution and Section locks. It records the actual administrator, sensor, copy identities, reading dispositions, and old and new baselines. Reviewed unsafe observations remain in history as ignored and are excluded from trusted ordering. Delayed observations that predate reconciliation require review. Existing ordinary matching resumes from the audited anchor. Reconciliation preserves every copy, loan, and event record.
+
+The workflow confirms agreement with recorded inventory. It cannot infer book identity from aggregate weight. Previews exceeding 32 entries in any evidence or inventory collection block confirmation. Genuine unresolved events require separate decisions. Administrative return selection and wrong-section or unmatched corrections remain outside this workflow.
+
+The full regression run passed **386 tests across 33 files** (381 host and five seed), including the 382-test Step 7 baseline, with zero failures, cancellations or skips. All four focused tests passed again on disposable PostgreSQL. The cases covered empty and populated inventory, open loans, retired-sensor and cancelled-registration recovery, archival, outdated snapshots, live ingestion, audit rollback, and ordinary removal, confirmation and return. The driver emitted its existing concurrent-query deprecation warning.
+
+Prisma validation and deployment of all three existing migrations passed, and both disposable databases reported up to date. The original development volume's read-only content fingerprint matched. Syntax passed for 97 JavaScript files, 55 JSON contract examples parsed, all 51 documented method-and-path pairs matched route definitions, and whitespace checks passed. Testing used simulated controllers. No schema, dependency, frontend, firmware or SSE contract changes were required.
 
 ## Borrowing cancellation gap
 

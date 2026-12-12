@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 is partially complete. The backend implements 48 versioned routes plus the unversioned health check. Some administrative event decisions, reconciliation completion, borrowing cancellation, and early LED OFF remain blocked.
+**Status:** Phase 6 is partially complete. The backend implements 50 versioned routes plus the unversioned health check. Some administrative event decisions, borrowing cancellation, and early LED OFF remain blocked.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -77,6 +77,8 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `GET /api/v1/admin/weight-events/{weightEventId}` | Admin | — | — | 200 persisted event evidence. See section 7. |
 | `POST /api/v1/admin/weight-events/{weightEventId}/resolve` | Admin | — | Required JSON | 200 audited offered removal selection or dismissal. See section 7. |
 | `GET /api/v1/admin/dashboard` | Admin | — | — | 200 database snapshot summary. See section 7. |
+| `GET /api/v1/admin/sections/{sectionId}/reconciliation` | Admin | — | — | 200 read-only reconciliation preview. |
+| `POST /api/v1/admin/sections/{sectionId}/reconciliation` | Admin | — | Required JSON | 200 verified reconciliation receipt. |
 
 `GET /api/health` returns the following response without checking PostgreSQL.
 
@@ -426,6 +428,38 @@ Example device fields in a section response evaluated at `2026-12-10T12:01:00Z`:
 ```
 
 Section copies provisionally uses the public copy-list item shape in section 9 with `items` and `nextCursor`. It lists non-archived copies assigned to the section in ascending `copyId` order and accepts `limit` (default 20, maximum 100) and a cursor issued for that section's copy list. An existing section with no active copies returns `200` with `items: []` and `nextCursor: null`. Malformed identifiers or query parameters return `400 VALIDATION_ERROR`. A well-formed UUID with no section returns `404 SECTION_NOT_FOUND`. Confirm the detail shape and copy-list pagination with the frontend team.
+
+### Administrator section reconciliation
+
+Both routes require administrator Bearer authentication, a Section UUID, no query parameters, and return `Cache-Control: no-store`. GET accepts no body. Its consistent database snapshot returns `sectionId`, `requiresReconciliation`, `sensor` (current `deviceId`, nullable `sensorId`, and effective `status`, or null), `baseline` (reading UUID, weight and verification timestamp, or null), and `reading` (candidate UUID, assignment, weight, sequence, and measurement and receipt timestamps, or null).
+
+The preview also returns `presentCopies` (copy UUID and registered weight), `openBorrowings` (copy UUID, borrowing UUID and lifecycle status), `expectedWeightGrams`, `differenceGrams` (measured minus expected, or null), `readingsToReview` (reading evidence and processing status), `weightEvents` (event and reading UUIDs, direction, status and detection/resolution times), `eligible`, `blockingReasons`, and `snapshotToken`. Weights and reading sequences are exact decimal strings. Times are UTC strings. The server bounds inventory, loan, reading, and event collections to 32 entries each. A limit breach blocks reconciliation and returns a null token. Other blocking reasons identify a missing hold, unavailable sensor, active registration, unresolved event, invalid inventory, unavailable reading, unsafe evidence, or weight mismatch.
+
+| Projection | JSON fields |
+|---|---|
+| Baseline | `readingId`, `weightGrams`, `verifiedAt`. |
+| Candidate and reviewed reading | `readingId`, `sectionId`, `deviceId`, `sensorId`, `sequence`, `weightGrams`, `stable` (boolean), `processingStatus`, `measuredAt`, `receivedAt`. |
+| Present copy | `copyId`, `registeredWeight`. |
+| Open loan | `copyId`, `borrowingId`, `lifecycleStatus`. |
+| Event evidence | `weightEventId`, `readingId`, `direction`, `resolutionStatus`, `detectedAt`, `resolvedAt` (UTC string or null). |
+
+`expectedWeightGrams` is null when inventory is inconsistent or the evidence limit is exceeded. `snapshotToken` is null whenever `eligible` is false. `blockingReasons` can contain `SECTION_NOT_ON_HOLD`, `SENSOR_UNAVAILABLE`, `ACTIVE_REGISTRATION`, `UNRESOLVED_WEIGHT_EVENT`, `EVIDENCE_LIMIT_EXCEEDED`, `INCONSISTENT_INVENTORY`, `WEIGHT_POLICY_UNAVAILABLE`, `STABLE_READING_UNAVAILABLE`, `UNSAFE_READING_EVIDENCE`, or `WEIGHT_MISMATCH`.
+
+POST accepts uncompressed UTF-8 JSON up to 8 KiB with exactly `readingId` (UUID), `presentCopyIds` and `reviewedReadingIds` (arrays of at most 32 distinct UUIDs, order-independent, empty allowed), `physicalInventoryConfirmed` (literal true), and `snapshotToken` (64 lowercase hexadecimal characters from an eligible preview). The token binds the previewed inventory, loans, sensor, baseline, readings, events and weight policy. It is a change detector. Eligibility and exact sets are checked again under locks.
+
+```json
+{
+  "readingId": "11111111-1111-4111-8111-111111111111",
+  "presentCopyIds": [],
+  "reviewedReadingIds": [],
+  "physicalInventoryConfirmed": true,
+  "snapshotToken": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+The selected reading must be the newest observation from the current configured, effectively online sensor. It must be stable, queued, fresh within 120 seconds, and safe for its sequence and timestamps. Its measurement and receipt must follow the prior verification and relevant hold, cancellation, or event disposition. Its measured weight must be within the configured noise tolerance of the exact sum of available copies. The operator verifies copy identities. No borrowings, copy assignments, statuses, registered weights or events are changed. Open events must be resolved separately. Review explicitly covers other queued and review-required readings and unanchored processed evidence. Reviewed queued or unsafe readings become `ignored` with individual audits and cannot become trusted ordering references. Reviewed processed readings retain their status and are acknowledged by audit. The selected reading becomes `processed` and the verified baseline. All records remain available. Measurements delayed from before the reconciliation boundary require review.
+
+Success returns 200 with `sectionId`, `requiresReconciliation: false`, `baseline` (reading UUID, exact weight and verification timestamp), `presentCopyIds`, and `reviewedReadingIds`. Invalid inputs return 400, invalid authentication 401 with Bearer challenge, and unknown sections 404 `SECTION_NOT_FOUND`. Under lock, an already verified section returns 409 `SECTION_NOT_ON_HOLD`, a blocked section returns 409 `RECONCILIATION_BLOCKED` with blocking reasons, a changed preview that remains eligible returns 409 `RECONCILIATION_SNAPSHOT_CHANGED`, and a differing selection returns 409 `RECONCILIATION_SELECTION_MISMATCH`. Retry conflicts with a fresh preview. A retry of a successful POST finds the hold cleared and writes nothing. Contention returns sanitized 503. Audit failure rolls back the entire confirmation. Refresh section, hierarchy, inventory, review and dashboard REST views after success. No SSE is emitted.
 
 ## 4. Book-copy location and LED control API
 
@@ -984,7 +1018,7 @@ These routes require administrator Bearer authentication and use `Cache-Control:
 
 `POST /api/v1/admin/weight-events/{weightEventId}/resolve` accepts uncompressed UTF-8 JSON up to 8 KiB and no query. A dismissal request is `{"action":"dismiss","reason":"invalid_detection"}`. Dismissal requires persisted consistent unresolved evidence without confirmed associations or loans. It returns the event summary with `resolutionStatus: "dismissed"` and a UTC `resolvedAt`. An identical retry returns the committed result. Dismissal preserves existing readings, candidates, loans and inventory and leaves the section on reconciliation hold.
 
-An administrator may explicitly select a complete offered removal candidate with `{"action":"select_removal","copyIds":["11111111-1111-4111-8111-111111111111"]}`. Supply 1–24 distinct copy UUIDs. The backend reuses the ordinary candidate revalidation, atomic transitions and baseline checks and adds a transaction-bound audit row on a fresh decision. The 200 response is the public candidate selection projection, including the event, selected copy IDs and pending borrowings. An identical prior selection returns the stored result. A fresh authorized selection emits the existing `borrowing.pending` event after commit. Other resolution actions and reconciliation completion remain blocked pending a verified inventory and evidence workflow.
+An administrator may explicitly select a complete offered removal candidate with `{"action":"select_removal","copyIds":["11111111-1111-4111-8111-111111111111"]}`. Supply 1–24 distinct copy UUIDs. The backend reuses the ordinary candidate revalidation, atomic transitions and baseline checks and adds a transaction-bound audit row on a fresh decision. The 200 response is the public candidate selection projection, including the event, selected copy IDs and pending borrowings. An identical prior selection returns the stored result. A fresh authorized selection emits the existing `borrowing.pending` event after commit. Other resolution actions remain pending. Use section reconciliation after separately resolving any outstanding event decisions and verifying the recorded inventory.
 
 Errors are `400 VALIDATION_ERROR`, `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge, `404 WEIGHT_EVENT_NOT_FOUND`, `409 WEIGHT_EVENT_RESOLUTION_CONFLICT`, `413 PAYLOAD_TOO_LARGE`, `503 SERVICE_UNAVAILABLE`, or `500 INTERNAL_ERROR` as applicable. Listing and detail are read-only. Dismissal emits no SSE. Refresh the event views, pending borrowing feed and relevant section views after success.
 

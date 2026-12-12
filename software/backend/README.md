@@ -326,7 +326,13 @@ Logical registration supplies a UUID and starts offline with null contact and re
 
 ### Administrative inventory and operational review
 
-The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited dismissal and selection of an existing verified removal combination. Use the dashboard for bounded counts. Unsupported event decisions, reconciliation completion, and borrowing cancellation require the outstanding decisions in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited dismissal and selection of an existing verified removal combination. Use the dashboard for bounded counts. Unsupported event decisions and borrowing cancellation require the outstanding decisions in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+
+### Section reconciliation
+
+After confirming the recorded inventory is physically present, obtain an administrator preview from `GET /api/v1/admin/sections/{sectionId}/reconciliation`. Compare individual copy IDs, review outstanding readings, resolve open weight events separately, and wait for a fresh stable observation from the current sensor. POST the preview's snapshot token, selected reading ID, exact present-copy IDs and reviewed-reading IDs, with explicit physical inventory confirmation. Empty sets are valid. A conflicting preview requires a fresh GET.
+
+A successful confirmation establishes a new baseline and clears the hold. It keeps all readings and events, audits each reading disposition and the confirmed inventory, and leaves copies and loans unchanged. Refresh section, hierarchy, inventory, review and dashboard views after success. An incomplete preview is blocked at 32 entries per collection. See the [API contract](../../docs/API_CONTRACT.md#administrator-section-reconciliation).
 
 ### Physical book registration
 

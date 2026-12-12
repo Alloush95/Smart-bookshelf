@@ -1,0 +1,271 @@
+import { createHash } from 'node:crypto';
+import { Prisma } from '../generated/prisma/client.ts';
+import { recordAdminAudit } from './admin-audit.js';
+import { authorizeAdminTransaction } from './admin-sessions.js';
+import { lockAdminSection } from './admin-section.service.js';
+import { effectiveDeviceStatus } from './device.service.js';
+import { isResolutionLockBusy, lockSectionInventory, lockWeightResolution } from './resolution-locks.js';
+import { activeRegistrationStates, isWeightNoiseTolerance } from './weight-detection.service.js';
+import { findTrustedReadingClock, reconciliationAnchorReason, reconciliationReviewReason,
+  timelyWeightObservation, weightCapacityMilligrams, weightMilligramsFromLiteral } from './weight-reading.service.js';
+
+export const reconciliationLimit = 32;
+const take = reconciliationLimit + 1;
+const unresolved = { notIn: ['resolved', 'dismissed'] };
+const pending = { in: ['queued', 'review_required'] };
+const openLoanStatuses = ['awaiting_borrower_name', 'borrowed'];
+const decimal = Prisma.Decimal.clone({ precision: 70 });
+const readingSelect = { readingId: true, deviceId: true, sectionId: true, sensorId: true, sequence: true,
+  weightGrams: true, stable: true, processingStatus: true, measuredAt: true, receivedAt: true };
+const baselineSelect = { sectionId: true, requiresReconciliation: true, baselineReadingId: true,
+  baselineWeightGrams: true, baselineVerifiedAt: true, baselineReading: { select: readingSelect } };
+const eventSelect = { weightEventId: true, readingId: true, direction: true,
+  resolutionStatus: true, detectedAt: true, resolvedAt: true };
+const uuid = { type: 'uuid' };
+const text = { type: 'text' };
+const nullable = (field) => ({ ...field, nullable: true });
+const instant = { type: 'timestamp' };
+const readingPolicy = { entityType: 'weight_reading', operation: 'update', idField: 'readingId',
+  reasons: [reconciliationAnchorReason, reconciliationReviewReason],
+  fields: { readingId: uuid, sectionId: uuid, deviceId: uuid, sensorId: text, processingStatus: text } };
+const sectionPolicy = { entityType: 'section', operation: 'update', idField: 'sectionId',
+  reasons: [reconciliationAnchorReason],
+  fields: { sectionId: uuid, requiresReconciliation: { type: 'boolean' }, baselineReadingId: nullable(uuid),
+    baselineWeightGrams: nullable(text), baselineVerifiedAt: nullable(instant),
+    deviceId: nullable(uuid), sensorId: nullable(text), presentCopyIds: nullable(text),
+    reviewedReadingIds: nullable(text),
+    physicalInventoryConfirmed: nullable({ type: 'boolean' }),
+    currentWeightGrams: nullable(text), weightMeasuredAt: nullable(instant) } };
+
+const bad = (outcome, details) => ({ outcome, details });
+const isBusy = (error) => isResolutionLockBusy(error) || ['P2028', 'P2034'].includes(error.code);
+const sameIds = (left, right) => left.length === right.length && left.every((id, idx) => id === right[idx]);
+const safeSequence = (sequence) => sequence >= 0n && sequence <= BigInt(Number.MAX_SAFE_INTEGER);
+const readingView = (row) => row ? { ...row, sequence: row.sequence.toString(), weightGrams: row.weightGrams.toFixed() } : null;
+const baselineView = (row) => row.baselineReadingId ? { readingId: row.baselineReadingId,
+  weightGrams: row.baselineWeightGrams.toFixed(), verifiedAt: row.baselineVerifiedAt } : null;
+
+async function dbNow(transaction) {
+  const [{ now }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
+  return now;
+}
+
+async function safeAnchor(transaction, section, sensor, candidate, now, capacity) {
+  if (!candidate || !sensor || candidate.sectionId !== section.sectionId || candidate.sensorId !== sensor.sensorId ||
+      !candidate.stable || candidate.processingStatus !== 'queued' || !safeSequence(candidate.sequence) ||
+      !timelyWeightObservation(candidate.measuredAt, candidate.receivedAt) ||
+      now - candidate.measuredAt > 120_000 || candidate.measuredAt > now || candidate.receivedAt > now) return false;
+  const mg = weightMilligramsFromLiteral(candidate.weightGrams.toFixed());
+  if (mg === null || mg > capacity) return false;
+
+  const old = section.baselineReading;
+  if (section.baselineVerifiedAt && (candidate.measuredAt <= section.baselineVerifiedAt ||
+      candidate.receivedAt <= section.baselineVerifiedAt)) return false;
+  if (old?.deviceId === candidate.deviceId && candidate.sequence <= old.sequence) return false;
+  const [stream] = await transaction.$queryRaw`
+    SELECT count(*) AS count, count(DISTINCT sequence) AS "uniqueCount", min(sequence) AS first,
+      bool_and(section_id = ${section.sectionId}::uuid AND sensor_id = ${sensor.sensorId}) AS "sameSource"
+    FROM weight_readings
+    WHERE device_id = ${sensor.deviceId}::uuid AND sequence <= ${candidate.sequence}
+      AND (${old?.deviceId === candidate.deviceId ? old.sequence : null}::bigint IS NULL
+        OR sequence >= ${old?.deviceId === candidate.deviceId ? old.sequence : null}::bigint)
+  `;
+  if (!stream.sameSource || !safeSequence(stream.first) || stream.count !== stream.uniqueCount ||
+      stream.count !== candidate.sequence - stream.first + 1n) return false;
+  const previous = await findTrustedReadingClock(transaction, sensor.deviceId, candidate.sequence);
+  if (previous && (candidate.measuredAt < previous.measuredAt || candidate.receivedAt < previous.receivedAt)) return false;
+  const [cutover] = await transaction.$queryRaw`
+    SELECT GREATEST(
+      (SELECT max(failed_at) FROM registration_sessions WHERE section_id = ${section.sectionId}::uuid),
+      (SELECT max(resolved_at) FROM weight_events WHERE section_id = ${section.sectionId}::uuid),
+      (SELECT max(created_at) FROM audit_logs WHERE entity_type = 'section'
+        AND entity_id = ${section.sectionId}::uuid AND new_data->>'requiresReconciliation' = 'true')
+    ) AS boundary
+  `;
+  if (cutover.boundary && (candidate.measuredAt <= cutover.boundary || candidate.receivedAt <= cutover.boundary)) return false;
+
+  const event = await transaction.weightEvent.findUnique({ where: { readingId: candidate.readingId }, select: { readingId: true } });
+  const registration = await transaction.registrationSession.findFirst({
+    where: { OR: [{ beforeReadingId: candidate.readingId }, { afterReadingId: candidate.readingId }] },
+    select: { registrationId: true },
+  });
+  return !event && !registration;
+}
+
+async function snapshot(transaction, sectionId, now) {
+  const section = await transaction.section.findUnique({ where: { sectionId }, select: baselineSelect });
+  if (!section) return bad('missing');
+  const device = await transaction.device.findFirst({
+    where: { sectionId, type: 'weight_sensor', retiredAt: null },
+    select: { deviceId: true, sensorId: true, status: true, lastSeenAt: true },
+  });
+  const sensor = device ? { deviceId: device.deviceId, sensorId: device.sensorId,
+    status: effectiveDeviceStatus(device, now) } : null;
+  const current = sensor && await transaction.weightReading.findFirst({
+    where: { deviceId: sensor.deviceId }, orderBy: [{ sequence: 'desc' }, { readingId: 'desc' }],
+    select: readingSelect,
+  });
+  const capacity = weightCapacityMilligrams();
+  const noise = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5';
+  const configured = capacity !== null && isWeightNoiseTolerance(noise);
+  const eligibleReading = configured && await safeAnchor(transaction, section, sensor, current, now, capacity);
+  const copies = await transaction.bookCopy.findMany({
+    where: { sectionId, status: { not: 'archived' } }, orderBy: { copyId: 'asc' }, take,
+    select: { copyId: true, status: true, registeredWeight: true, archivedAt: true },
+  });
+  const loans = await transaction.borrowing.findMany({
+    where: { copy: { sectionId }, lifecycleStatus: { in: openLoanStatuses } },
+    orderBy: { borrowingId: 'asc' }, take,
+    select: { copyId: true, borrowingId: true, lifecycleStatus: true, returnedAt: true },
+  });
+  const anchor = section.baselineReading;
+  const priorWeight = anchor && configured && new decimal(anchor.weightGrams.toFixed());
+  const unanchored = priorWeight ? { OR: [
+    { deviceId: anchor.deviceId, sequence: { gt: anchor.sequence }, OR: [
+      { weightEvent: { isNot: null } },
+      { weightGrams: { lt: priorWeight.minus(noise).toFixed() } },
+      { weightGrams: { gt: priorWeight.plus(noise).toFixed() } },
+    ] },
+    { deviceId: { not: anchor.deviceId }, receivedAt: { gt: section.baselineVerifiedAt } },
+  ] } : {};
+  const readings = await transaction.weightReading.findMany({
+    where: { sectionId, ...(eligibleReading && { readingId: { not: current.readingId } }),
+      OR: [{ processingStatus: pending }, { processingStatus: 'processed', ...unanchored }] },
+    orderBy: { readingId: 'asc' }, take, select: readingSelect,
+  });
+  const events = await transaction.weightEvent.findMany({
+    where: { sectionId, ...(section.baselineVerifiedAt && { OR: [
+      { resolutionStatus: unresolved }, { resolvedAt: { gte: section.baselineVerifiedAt } },
+    ] }) },
+    orderBy: { weightEventId: 'asc' }, take, select: eventSelect,
+  });
+  const active = await transaction.registrationSession.findFirst({
+    where: { sectionId, state: { in: activeRegistrationStates } }, select: { registrationId: true },
+  });
+  const foreignPending = sensor && await transaction.weightReading.findFirst({
+    where: { deviceId: sensor.deviceId, sectionId: { not: sectionId }, processingStatus: pending },
+    select: { readingId: true },
+  });
+  const bounded = [copies, loans, readings, events].every((rows) => rows.length <= reconciliationLimit);
+  const loansByCopy = new Map(loans.map((loan) => [loan.copyId, loan]));
+  const validInventory = loansByCopy.size === loans.length &&
+    loans.every((loan) => !loan.returnedAt && copies.some((copy) => copy.copyId === loan.copyId)) &&
+    copies.every((copy) => copy.archivedAt === null && copy.registeredWeight.isFinite() &&
+      copy.registeredWeight.gt(0) && (copy.status === 'available' ? !loansByCopy.has(copy.copyId)
+        : loansByCopy.get(copy.copyId)?.lifecycleStatus === copy.status));
+
+  const presentCopies = copies.filter(({ status }) => status === 'available')
+    .map(({ copyId, registeredWeight }) => ({ copyId, registeredWeight: registeredWeight.toFixed() }));
+  const total = bounded && validInventory ? presentCopies.reduce(
+    (sum, copy) => sum.plus(copy.registeredWeight), new decimal(0),
+  ) : null;
+  const difference = eligibleReading && total ? new decimal(current.weightGrams.toFixed()).minus(total) : null;
+  const blockers = [
+    [!section.requiresReconciliation, 'SECTION_NOT_ON_HOLD'],
+    [!sensor?.sensorId?.trim() || sensor.status !== 'online', 'SENSOR_UNAVAILABLE'],
+    [Boolean(active), 'ACTIVE_REGISTRATION'],
+    [events.some(({ resolutionStatus }) => !['resolved', 'dismissed'].includes(resolutionStatus)), 'UNRESOLVED_WEIGHT_EVENT'],
+    [!bounded, 'EVIDENCE_LIMIT_EXCEEDED'],
+    [bounded && !validInventory, 'INCONSISTENT_INVENTORY'],
+    [!configured, 'WEIGHT_POLICY_UNAVAILABLE'],
+    [!current || !current.stable, 'STABLE_READING_UNAVAILABLE'],
+    [Boolean(foreignPending) || (current?.stable && configured && !eligibleReading), 'UNSAFE_READING_EVIDENCE'],
+    [difference && difference.abs().gt(noise), 'WEIGHT_MISMATCH'],
+  ].filter(([condition]) => condition).map(([, code]) => code);
+  const view = { sectionId, requiresReconciliation: section.requiresReconciliation, sensor,
+    baseline: baselineView(section), reading: eligibleReading ? readingView(current) : null,
+    presentCopies: presentCopies.slice(0, reconciliationLimit), openBorrowings: loans.slice(0, reconciliationLimit)
+      .map(({ returnedAt: _returnedAt, ...loan }) => loan),
+    expectedWeightGrams: total?.toFixed() ?? null, differenceGrams: difference?.toFixed() ?? null,
+    readingsToReview: readings.slice(0, reconciliationLimit).map(readingView),
+    weightEvents: events.slice(0, reconciliationLimit), eligible: blockers.length === 0, blockingReasons: blockers };
+  const snapshotToken = view.eligible ? createHash('sha256')
+    .update(JSON.stringify({ view, copies: copies.map(({ copyId, status, registeredWeight }) =>
+      [copyId, status, registeredWeight.toFixed()]), policy: [capacity.toString(), noise] })).digest('hex') : null;
+  return { preview: { ...view, snapshotToken }, section, current, readings };
+}
+
+export async function previewReconciliation(sectionId) {
+  const { prisma } = await import('../config/database.js');
+  try {
+    return await prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw`SET TRANSACTION READ ONLY`;
+      const state = await snapshot(transaction, sectionId, await dbNow(transaction));
+      return state.outcome ? state : { preview: state.preview };
+    }, { isolationLevel: 'RepeatableRead', maxWait: 2000, timeout: 5000 });
+  } catch (error) {
+    if (isBusy(error)) return bad('busy');
+    throw error;
+  }
+}
+
+function readingAudit(row, processingStatus) {
+  const { readingId, sectionId, deviceId, sensorId } = row;
+  return { readingId, sectionId, deviceId, sensorId, processingStatus };
+}
+
+async function writeReading(transaction, proof, row, status, reason) {
+  if (row.processingStatus !== status) {
+    await transaction.weightReading.update({ where: { readingId: row.readingId }, data: { processingStatus: status } });
+  }
+  await recordAdminAudit(transaction, proof, readingPolicy, { entityId: row.readingId, reason,
+    previousData: readingAudit(row, row.processingStatus), newData: readingAudit(row, status) });
+}
+
+function sectionAudit(section, reading, request) {
+  return { sectionId: section.sectionId, requiresReconciliation: section.requiresReconciliation,
+    baselineReadingId: section.baselineReadingId, baselineWeightGrams: section.baselineWeightGrams?.toFixed() ?? null,
+    baselineVerifiedAt: section.baselineVerifiedAt, deviceId: reading?.deviceId ?? null,
+    sensorId: reading?.sensorId ?? null, presentCopyIds: request?.presentCopyIds.join(',') ?? null,
+    reviewedReadingIds: request?.reviewedReadingIds.join(',') ?? null,
+    physicalInventoryConfirmed: request ? true : null,
+    currentWeightGrams: section.currentWeightGrams?.toFixed() ?? null, weightMeasuredAt: section.weightMeasuredAt };
+}
+
+export async function confirmReconciliation(context, sectionId, request) {
+  const { prisma } = await import('../config/database.js');
+  try {
+    return await prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw`SELECT set_config('lock_timeout', '2s', true)`;
+      const proof = await authorizeAdminTransaction(transaction, context);
+      if (!proof) return bad('unauthorized');
+      await lockWeightResolution(transaction);
+      const locked = await lockAdminSection(transaction, sectionId);
+      if (!locked.section) return bad(locked.outcome);
+      if (!locked.section.requiresReconciliation) return bad('notOnHold');
+      await transaction.$queryRaw`
+        SELECT device_id FROM devices WHERE section_id = ${sectionId}::uuid AND type = 'weight_sensor'
+          AND retired_at IS NULL FOR UPDATE NOWAIT
+      `;
+      await lockSectionInventory(transaction, sectionId);
+      const now = await dbNow(transaction);
+      const { preview, section, current, readings } = await snapshot(transaction, sectionId, now);
+      if (!preview.eligible) return bad('blocked', { blockingReasons: preview.blockingReasons });
+      if (request.snapshotToken !== preview.snapshotToken) return bad('changed');
+      const presentCopyIds = preview.presentCopies.map(({ copyId }) => copyId);
+      const reviewedReadingIds = readings.map(({ readingId }) => readingId);
+      if (request.readingId !== current.readingId || !sameIds(request.presentCopyIds, presentCopyIds) ||
+          !sameIds(request.reviewedReadingIds, reviewedReadingIds)) return bad('selection');
+      await transaction.$queryRaw`
+        SELECT reading_id FROM weight_readings WHERE reading_id = ANY(${[current.readingId, ...reviewedReadingIds]}::uuid[])
+        ORDER BY reading_id FOR UPDATE NOWAIT
+      `;
+      for (const row of readings) {
+        const status = row.processingStatus === 'processed' ? 'processed' : 'ignored';
+        await writeReading(transaction, proof, row, status, reconciliationReviewReason);
+      }
+      await writeReading(transaction, proof, current, 'processed', reconciliationAnchorReason);
+      const prior = await transaction.section.findUniqueOrThrow({ where: { sectionId } });
+      const next = await transaction.section.update({ where: { sectionId }, data: {
+        baselineReadingId: current.readingId, baselineWeightGrams: current.weightGrams, baselineVerifiedAt: now,
+        currentWeightGrams: current.weightGrams, weightMeasuredAt: current.measuredAt, requiresReconciliation: false,
+      } });
+      await recordAdminAudit(transaction, proof, sectionPolicy, { entityId: sectionId, reason: reconciliationAnchorReason,
+        previousData: sectionAudit(prior, section.baselineReading), newData: sectionAudit(next, current, request) });
+      return { receipt: { sectionId, requiresReconciliation: false, baseline: baselineView(next), presentCopyIds, reviewedReadingIds } };
+    }, { isolationLevel: 'ReadCommitted', maxWait: 2000, timeout: 5000 });
+  } catch (error) {
+    if (isBusy(error)) return bad('busy');
+    throw error;
+  }
+}
