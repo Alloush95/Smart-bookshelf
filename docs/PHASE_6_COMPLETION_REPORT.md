@@ -1,6 +1,6 @@
 # Phase 6 backend completion report
 
-The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 brought the total to 49 with physical registration. Section reconciliation adds preview and confirmation, bringing the total to 51. Full Phase 6 remains open on additional event resolution decisions, borrowing cancellation, and early LED OFF.
+The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 brought the total to 49 with physical registration. Section reconciliation adds preview and confirmation, bringing the total to 51. Advanced weight-event decisions extend the existing resolution route. Full Phase 6 remains open on borrowing cancellation and early LED OFF.
 
 | Step | Remaining scope | Status |
 |---|---|---|
@@ -8,7 +8,7 @@ The partial checkpoint shipped 46 implemented routes and 379 passing tests acros
 | 6.4 | POST administrator section LED | Implemented timed ON. All 44 focused device, Locate and polling tests passed. Early OFF needs an acknowledged firmware protocol. |
 | 7 | Start, advance, read, and cancel physical registrations | Implemented, including authenticated progression and cancellation with retained evidence. |
 | 8 | PATCH copy, POST copy archive | Implemented. Five focused copy tests passed on disposable PostgreSQL, including three checkpoint evidence regressions. |
-| 9 | GET event list and detail, POST event resolution | Implemented reads, offered removal selection, and audited dismissal. Other decisions remain open. |
+| 9 | GET event list and detail, POST event resolution | Implemented reads, removal selection, original-section return selection, physical inventory restoration, and audited invalid-detection dismissal. |
 | Reconciliation | GET section preview, POST section confirmation | Implemented physical inventory verification and an audited baseline reset with explicit reading dispositions. |
 | 10 | POST borrowing cancellation | Blocked on the disposition of a copy whose open loan is cancelled while its physical presence is uncertain. |
 | 11 | GET administrator dashboard | Implemented and verified on empty and populated data by one focused test. |
@@ -85,11 +85,32 @@ The final focused rerun passed all three registration tests, including same-admi
 
 The confirmation binds the previewed inventory and evidence to the operator's exact copy and reading sets. The write rechecks eligibility under the shared weight-resolution and Section locks. It records the actual administrator, sensor, copy identities, reading dispositions, and old and new baselines. Reviewed unsafe observations remain in history as ignored and are excluded from trusted ordering. Delayed observations that predate reconciliation require review. Existing ordinary matching resumes from the audited anchor. Reconciliation preserves every copy, loan, and event record.
 
-The workflow confirms agreement with recorded inventory. It cannot infer book identity from aggregate weight. Previews exceeding 32 entries in any evidence or inventory collection block confirmation. Genuine unresolved events require separate decisions. Administrative return selection and wrong-section or unmatched corrections remain outside this workflow.
+The workflow confirms agreement with recorded inventory. It cannot infer book identity from aggregate weight. Previews exceeding 32 entries in any evidence or inventory collection block confirmation. Genuine unresolved events require a separate decision before reconciliation.
 
 The full regression run passed **386 tests across 33 files** (381 host and five seed), including the 382-test Step 7 baseline, with zero failures, cancellations or skips. All four focused tests passed again on disposable PostgreSQL. The cases covered empty and populated inventory, open loans, retired-sensor and cancelled-registration recovery, archival, outdated snapshots, live ingestion, audit rollback, and ordinary removal, confirmation and return. The driver emitted its existing concurrent-query deprecation warning.
 
 Prisma validation and deployment of all three existing migrations passed, and both disposable databases reported up to date. The original development volume's read-only content fingerprint matched. Syntax passed for 97 JavaScript files, 55 JSON contract examples parsed, all 51 documented method-and-path pairs matched route definitions, and whitespace checks passed. Testing used simulated controllers. No schema, dependency, frontend, firmware or SSE contract changes were required.
+
+## Advanced weight-event resolution
+
+The existing resolution endpoint now accepts an explicitly verified offered return combination when all selected copies are originally from the detecting section. The transaction repeats the complete search, checks the persisted offer and registered weights, and uses the existing borrowing closure and baseline update. It preserves candidate combinations and emits existing return notifications after commit. Audited replays verify the persisted associations and loans and emit no additional notifications.
+
+The restoration action closes a wrong-section or unmatched event as `dismissed` with reason `physical_inventory_restored` when a fresh reading and the operator's exact copy IDs confirm the recorded section has been physically restored. It keeps the section on hold until separate reconciliation. No loan is closed by restoration. The operator returns a misplaced copy to its original section after reconciling the detecting section.
+
+Legacy ambiguous returns without captured candidate weights cannot be selected. Physical restoration remains available when the recorded inventory has actually been restored and verified. Persistent discrepancies and unsupported event states remain unresolved.
+
+Backend changes are under `software/backend/`.
+
+- `src/controllers/admin-operations.controller.js` validates the two new actions on the existing endpoint.
+- `src/services/admin-weight-event.service.js`, `src/services/admin-reconciliation.service.js`, and `src/services/admin-section.service.js` verify, audit, and hold restored sections.
+- `src/services/weight-detection.service.js`, `src/services/weight-matching.service.js`, and `src/services/weight-resolution.service.js` revalidate and resolve offered original-section returns.
+- `tests/integration/admin-device.test.js` covers the new actions. `tests/integration/unresolved-weight-event.test.js` verifies that newly recorded ambiguous offers include exact registered weights.
+
+The backend `README.md`, `docs/API_CONTRACT.md`, and this report document the workflow.
+
+The final full regression run passed **390 tests across 33 files** (385 host and five seed), including the 386-test baseline. The four focused cases also passed separately. They covered confirmed and unconfirmed loan closure, retries, stale and incomplete offers, foreign and mixed sets, conflicting later observations, audit rollback, exactly-once post-commit return notifications, wrong-section recovery, and unmatched restoration. The tests used simulated controllers.
+
+Prisma validation and deployment of all three existing migrations passed on two disposable PostgreSQL databases, both reporting up to date. The original development volume's read-only content fingerprint matched. Syntax passed for 97 JavaScript files, 57 JSON contract examples parsed, all 51 method-and-path pairs matched route definitions, and whitespace checks passed. The existing PostgreSQL driver deprecation warning remains. Git inspection was read-only. There are 12 modified tracked files and nothing staged.
 
 ## Borrowing cancellation gap
 

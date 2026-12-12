@@ -326,7 +326,11 @@ Logical registration supplies a UUID and starts offline with null contact and re
 
 ### Administrative inventory and operational review
 
-The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited dismissal and selection of an existing verified removal combination. Use the dashboard for bounded counts. Unsupported event decisions and borrowing cancellation require the outstanding decisions in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited invalid-detection dismissal, selection of an offered removal, selection of an offered original-section return, and confirmation of restored physical inventory. Use the dashboard for bounded counts. Borrowing cancellation and early LED OFF remain open in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+
+For an ambiguous return, the operator verifies exactly one complete offered set with `select_return`. All selected copies must come from the detecting section and have open loans from that section. The backend rechecks the full candidate search and the original evidence before closing the loans. Refresh the event, section, inventory and borrowing views after a fresh decision.
+
+For a misplaced return, remove the book from the detecting section and use `confirm_restored_inventory` with a fresh stable reading and the exact IDs of the recorded copies still physically present. Then obtain another stable reading and reconcile that section. Return the misplaced copy to its original section through the ordinary workflow. An unmatched change can use the same restoration action once the section actually matches recorded inventory. See the [API contract](../../docs/API_CONTRACT.md#advanced-administrator-weight-event-decisions).
 
 ### Section reconciliation
 

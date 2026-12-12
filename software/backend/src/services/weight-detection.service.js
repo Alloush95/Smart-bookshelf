@@ -115,6 +115,13 @@ export function classifyAmbiguousRemovalReading(transaction, event, noiseToleran
   return classifyWeightReading(transaction, { sectionId: event.sectionId, readingId: event.readingId, noiseToleranceGrams }, event);
 }
 
+export function classifyAmbiguousReturnReading(transaction, event, noiseToleranceGrams) {
+  if (event.direction !== 'return' || event.resolutionStatus !== 'awaiting_admin_resolution' || event.resolvedAt !== null) {
+    return blocked('WEIGHT_EVENT_NOT_SELECTABLE');
+  }
+  return classifyWeightReading(transaction, { sectionId: event.sectionId, readingId: event.readingId, noiseToleranceGrams }, event);
+}
+
 async function classifyWeightReading(transaction, {
   sectionId, readingId, noiseToleranceGrams = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5',
 }, selection) {

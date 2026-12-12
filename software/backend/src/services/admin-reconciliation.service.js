@@ -92,7 +92,7 @@ async function safeAnchor(transaction, section, sensor, candidate, now, capacity
   return !event && !registration;
 }
 
-async function snapshot(transaction, sectionId, now) {
+async function snapshot(transaction, sectionId, now, restorationEventId) {
   const section = await transaction.section.findUnique({ where: { sectionId }, select: baselineSelect });
   if (!section) return bad('missing');
   const device = await transaction.device.findFirst({
@@ -161,10 +161,11 @@ async function snapshot(transaction, sectionId, now) {
   ) : null;
   const difference = eligibleReading && total ? new decimal(current.weightGrams.toFixed()).minus(total) : null;
   const blockers = [
-    [!section.requiresReconciliation, 'SECTION_NOT_ON_HOLD'],
+    [!section.requiresReconciliation && !restorationEventId, 'SECTION_NOT_ON_HOLD'],
     [!sensor?.sensorId?.trim() || sensor.status !== 'online', 'SENSOR_UNAVAILABLE'],
     [Boolean(active), 'ACTIVE_REGISTRATION'],
-    [events.some(({ resolutionStatus }) => !['resolved', 'dismissed'].includes(resolutionStatus)), 'UNRESOLVED_WEIGHT_EVENT'],
+    [events.some(({ resolutionStatus, weightEventId }) => weightEventId !== restorationEventId &&
+      !['resolved', 'dismissed'].includes(resolutionStatus)), 'UNRESOLVED_WEIGHT_EVENT'],
     [!bounded, 'EVIDENCE_LIMIT_EXCEEDED'],
     [bounded && !validInventory, 'INCONSISTENT_INVENTORY'],
     [!configured, 'WEIGHT_POLICY_UNAVAILABLE'],
@@ -179,10 +180,30 @@ async function snapshot(transaction, sectionId, now) {
     expectedWeightGrams: total?.toFixed() ?? null, differenceGrams: difference?.toFixed() ?? null,
     readingsToReview: readings.slice(0, reconciliationLimit).map(readingView),
     weightEvents: events.slice(0, reconciliationLimit), eligible: blockers.length === 0, blockingReasons: blockers };
-  const snapshotToken = view.eligible ? createHash('sha256')
+  const snapshotToken = view.eligible && !restorationEventId ? createHash('sha256')
     .update(JSON.stringify({ view, copies: copies.map(({ copyId, status, registeredWeight }) =>
       [copyId, status, registeredWeight.toFixed()]), policy: [capacity.toString(), noise] })).digest('hex') : null;
   return { preview: { ...view, snapshotToken }, section, current, readings };
+}
+
+// The event writer holds the shared resolution and Section locks. The assessment
+// consumes no observations and cannot establish a baseline.
+export async function verifyRestoredInventory(transaction, event, request) {
+  const { sectionId, weightEventId, detectedAt } = event;
+  await transaction.$queryRaw`
+    SELECT device_id FROM devices WHERE section_id = ${sectionId}::uuid AND type = 'weight_sensor'
+      AND retired_at IS NULL FOR UPDATE NOWAIT
+  `;
+  const [reading] = await transaction.$queryRaw`
+    SELECT reading_id FROM weight_readings WHERE reading_id = ${request.readingId}::uuid
+      AND section_id = ${sectionId}::uuid FOR UPDATE NOWAIT
+  `;
+  if (!reading) return false;
+  await lockSectionInventory(transaction, sectionId);
+  const { preview, current } = await snapshot(transaction, sectionId, await dbNow(transaction), weightEventId);
+  return preview.eligible && current.readingId === request.readingId &&
+    current.measuredAt > detectedAt && current.receivedAt > detectedAt &&
+    sameIds(request.presentCopyIds, preview.presentCopies.map(({ copyId }) => copyId));
 }
 
 export async function previewReconciliation(sectionId) {

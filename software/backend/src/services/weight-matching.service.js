@@ -1,5 +1,5 @@
 import { Prisma } from '../generated/prisma/client.ts';
-import { classifyAmbiguousRemovalReading, classifyQueuedWeightReading } from './weight-detection.service.js';
+import { classifyAmbiguousRemovalReading, classifyAmbiguousReturnReading, classifyQueuedWeightReading } from './weight-detection.service.js';
 
 // Each DECIMAL(65,30) input has up to 65 significant digits; sums need extra headroom.
 const ExactDecimal = Prisma.Decimal.clone({ precision: 70 });
@@ -114,6 +114,11 @@ export async function matchQueuedWeightReading(transaction, { sectionId, reading
 
 export async function matchAmbiguousRemoval(transaction, event, noiseToleranceGrams) {
   const change = await classifyAmbiguousRemovalReading(transaction, event, noiseToleranceGrams);
+  return matchClassifiedReading(transaction, { sectionId: event.sectionId, readingId: event.readingId }, change);
+}
+
+export async function matchAmbiguousReturn(transaction, event, noiseToleranceGrams) {
+  const change = await classifyAmbiguousReturnReading(transaction, event, noiseToleranceGrams);
   return matchClassifiedReading(transaction, { sectionId: event.sectionId, readingId: event.readingId }, change);
 }
 

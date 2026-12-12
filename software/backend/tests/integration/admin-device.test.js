@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { after, afterEach, before, test } from 'node:test';
 import express from 'express';
 import { createAdminToken, digestAdminToken } from '../../src/services/admin-token.js';
-import { assertEventHandshake, openEventStream, readPendingEvent } from './event-stream.js';
+import { assertEventHandshake, openEventStream, readPendingEvent, readReturnedFrame } from './event-stream.js';
 import { connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase } from './test-database.js';
 
 const guard = await verifyTestDatabase();
@@ -1529,4 +1529,193 @@ test('section reconciliation blocks incomplete previews and serializes with live
     presentCopyIds: [], reviewedReadingIds: [], physicalInventoryConfirmed: true,
   }), 409, 'RECONCILIATION_BLOCKED', { blockingReasons: overflow.body.blockingReasons });
   assert.deepEqual(await snapshotApplicationRows(guard), all);
+});
+
+const resolveAdminEvent = (weightEventId, token, data) =>
+  request(`/api/v1/admin/weight-events/${weightEventId}/resolve`, { method: 'POST', token, data });
+const returnedCopies = (copyIds) => ({ action: 'select_return', copyIds, physicalReturnConfirmed: true });
+const restoredCopies = (readingId, presentCopyIds = []) =>
+  ({ action: 'confirm_restored_inventory', readingId, presentCopyIds, physicalInventoryConfirmed: true });
+
+async function eventSection(t, token, sectionId, weights) {
+  const hardware = await registrationHardware(t, sectionId);
+  const { bookId } = await prisma.book.create({ data: { title: 'Advanced event fixture', author: 'Fixture' } });
+  const copies = [];
+  for (const weight of weights) {
+    copies.push(await prisma.bookCopy.create({ data: { sectionId, bookId, registeredWeight: weight } }));
+  }
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  assert.equal((await hardware.read(total)).status, 201);
+  const preview = await reconciliationPreview(sectionId, token);
+  assert.equal(preview.body.eligible, true, JSON.stringify(preview.body));
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(preview.body))).status, 200);
+  return { hardware, copies, total };
+}
+
+async function eventRead(hardware, weight, sectionId = hardware.sectionId) {
+  const { processNextQueuedWeightReading } = await import('../../src/services/weight-resolution.service.js');
+  const reading = await hardware.read(weight);
+  assert.equal(reading.status, 201, JSON.stringify(reading.body));
+  return { readingId: reading.body.readingId, ...(await processNextQueuedWeightReading({ sectionId })) };
+}
+
+test('advanced weight event resolves offered original-section returns atomically and emits each return once', async (t) => {
+  const { token, adminId } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  const { hardware, copies: [a, b, c] } = await eventSection(t, token, sectionId, [100, 150, 250]);
+  const { hardware: foreign, copies: [d, e] } = await eventSection(t, token, otherSectionId, [150, 250]);
+  for (const [sensor, weights] of [[hardware, [400, 250, 0]], [foreign, [250, 0]]]) {
+    for (const weight of weights) assert.equal((await eventRead(sensor, weight)).outcome, 'resolved');
+  }
+  const aLoan = await prisma.borrowing.findFirstOrThrow({ where: { copyId: a.copyId } });
+  assert.equal((await request(`/api/v1/borrowings/${aLoan.borrowingId}/confirm`, {
+    method: 'POST', data: { borrowerName: 'Advanced event fixture' },
+  })).status, 200);
+  const recorded = await eventRead(hardware, 250);
+  assert.equal(recorded.outcome, 'recorded');
+  const { weightEventId } = recorded;
+  const before = await prisma.weightEvent.findUnique({ where: { weightEventId } });
+  const offered = before.candidateCombinations.map((group) => group.map(({ copyId }) => copyId).sort());
+  assert.ok(offered.some((ids) => ids.join() === [a.copyId, d.copyId].sort().join()));
+  assert.ok(offered.some((ids) => ids.join() === e.copyId));
+  const resolve = (ids) => resolveAdminEvent(weightEventId, token, returnedCopies(ids));
+  for (const ids of [[a.copyId], [e.copyId], [a.copyId, d.copyId]]) {
+    assertError(await resolve(ids), 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  }
+  await prisma.weightEvent.update({ where: { weightEventId }, data: { candidateCombinations: [] } });
+  assertError(await resolve([a.copyId, b.copyId]), 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  const legacy = before.candidateCombinations.map((group) => group.map(({ registeredWeightGrams: _weight, ...copy }) => copy));
+  await prisma.weightEvent.update({ where: { weightEventId }, data: { candidateCombinations: legacy } });
+  assertError(await resolve([a.copyId, b.copyId]), 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  await prisma.weightEvent.update({ where: { weightEventId }, data: { candidateCombinations: before.candidateCombinations } });
+  // A drift within tolerance preserves the matching sets but invalidates the historical offer.
+  await prisma.bookCopy.update({ where: { copyId: b.copyId }, data: { registeredWeight: 151 } });
+  assertError(await resolve([a.copyId, b.copyId]), 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  await prisma.bookCopy.update({ where: { copyId: b.copyId }, data: { registeredWeight: 150 } });
+  assert.equal((await foreign.read(0)).status, 201);
+  assertError(await resolve([a.copyId, b.copyId]), 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  const { processNextQueuedWeightReading } = await import('../../src/services/weight-resolution.service.js');
+  assert.equal((await processNextQueuedWeightReading({ sectionId: otherSectionId })).outcome, 'no_change');
+  const compatible = await hardware.read(251);
+  assert.equal(compatible.status, 201);
+  const stream = await openEventStream(origin);
+  try {
+    await assertEventHandshake(stream);
+    await prisma.$executeRaw`ALTER TABLE audit_logs ADD CONSTRAINT return_audit_fixture CHECK (reason IS DISTINCT FROM 'verified_return_selection')`;
+    const unchanged = await snapshotApplicationRows(guard);
+    try {
+      assertError(await resolve([a.copyId, b.copyId]), 500, 'INTERNAL_ERROR');
+      assert.deepEqual(await snapshotApplicationRows(guard), unchanged);
+    } finally {
+      await prisma.$executeRaw`ALTER TABLE audit_logs DROP CONSTRAINT return_audit_fixture`;
+    }
+    const replies = await Promise.all([resolve([a.copyId, b.copyId]), resolve([b.copyId, a.copyId])]);
+    assert.equal(replies[0].status, 200, JSON.stringify(replies[0].body));
+    assert.deepEqual(replies[1].body, replies[0].body);
+    const result = replies[0].body;
+    for (const borrowing of result.borrowings) {
+      await readReturnedFrame(stream, borrowing, sectionId);
+      assert.equal((await prisma.borrowing.findUnique({ where: { borrowingId: borrowing.borrowingId } }))
+        .lifecycleStatus, borrowing.copyId === a.copyId ? 'returned' : 'returned_unconfirmed');
+    }
+    assert.equal((await prisma.bookCopy.findUnique({ where: { copyId: c.copyId } })).status, 'awaiting_borrower_name');
+    assertError(await resolve([c.copyId]), 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+    const marker = { borrowingId: randomUUID(), copyId: randomUUID(), weightEventId: randomUUID() };
+    publishBorrowingPending(marker);
+    assert.deepEqual(await readPendingEvent(stream), marker);
+    assert.equal(await prisma.auditLog.count({ where: { entityId: weightEventId, adminId, reason: 'verified_return_selection' } }), 1);
+    assert.deepEqual((await prisma.weightEvent.findUnique({ where: { weightEventId } })).candidateCombinations, before.candidateCombinations);
+    assert.equal((await prisma.section.findUnique({ where: { sectionId } })).baselineReadingId, recorded.readingId);
+    assert.equal((await prisma.weightReading.findUnique({ where: { readingId: compatible.body.readingId } })).processingStatus, 'queued');
+    const { resolveUniqueReturn } = await import('../../src/services/weight-resolution.service.js');
+    assert.equal((await resolveUniqueReturn({ sectionId, readingId: recorded.readingId })).outcome, 'already_resolved');
+  } finally {
+    stream.close();
+  }
+});
+
+test('advanced weight event refuses a conflicting later observation and preserves the unresolved return', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { hardware, copies: [a, b] } = await eventSection(t, token, sectionId, [100, 100]);
+  assert.equal((await eventRead(hardware, 0)).outcome, 'resolved');
+  const recorded = await eventRead(hardware, 100);
+  assert.equal(recorded.outcome, 'recorded');
+  assert.equal((await hardware.read(0)).status, 201);
+  const before = await snapshotApplicationRows(guard);
+  assertError(await resolveAdminEvent(recorded.weightEventId, token, returnedCopies([a.copyId])), 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  assert.equal((await prisma.bookCopy.findUnique({ where: { copyId: b.copyId } })).status, 'awaiting_borrower_name');
+});
+
+test('advanced weight event restores a wrong-section return before reconciliation and correct-section return', async (t) => {
+  const { token, adminId } = await actor();
+  const { sectionId: original, otherSectionId: detecting } = await fixture();
+  const { hardware: home, copies: [loaned] } = await eventSection(t, token, original, [125]);
+  const { hardware: wrong, copies: [present] } = await eventSection(t, token, detecting, [125]);
+  assert.equal((await eventRead(home, 0)).outcome, 'resolved');
+  const loan = await prisma.borrowing.findFirstOrThrow({ where: { copyId: loaned.copyId } });
+  const event = await eventRead(wrong, 250);
+  assert.equal(event.outcome, 'recorded');
+  assertError(await resolveAdminEvent(event.weightEventId, token, returnedCopies([loaned.copyId])),
+    409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  const departure = await wrong.read(250);
+  assert.equal(departure.status, 201);
+  assertError(await resolveAdminEvent(event.weightEventId, token, restoredCopies(departure.body.readingId, [present.copyId])),
+    409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  const unsafe = await wrong.read(125, { measuredAt: new Date(Date.now() - 150_000).toISOString() });
+  assert.equal(unsafe.body.processingStatus, 'review_required');
+  assertError(await resolveAdminEvent(event.weightEventId, token, restoredCopies(unsafe.body.readingId, [present.copyId])),
+    409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  const fresh = await wrong.read(125);
+  assert.equal(fresh.status, 201);
+  const priorSection = await prisma.section.findUnique({ where: { sectionId: detecting } });
+  assertError(await resolveAdminEvent(event.weightEventId, token, restoredCopies(fresh.body.readingId, [loaned.copyId])),
+    409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  const requested = restoredCopies(fresh.body.readingId, [present.copyId]);
+  const completed = await resolveAdminEvent(event.weightEventId, token, requested);
+  assert.equal(completed.status, 200, JSON.stringify(completed.body));
+  assert.equal(completed.body.resolutionStatus, 'dismissed');
+  const section = await prisma.section.findUnique({ where: { sectionId: detecting } });
+  assert.equal(section.baselineReadingId, priorSection.baselineReadingId);
+  assert.equal(section.requiresReconciliation, true);
+  assert.deepEqual(await prisma.borrowing.findUnique({ where: { borrowingId: loan.borrowingId } }), loan);
+  const replay = await resolveAdminEvent(event.weightEventId, token, requested);
+  assert.deepEqual(replay.body, completed.body);
+  assertError(await resolveAdminEvent(event.weightEventId, token, restoredCopies(departure.body.readingId, [present.copyId])),
+    409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT');
+  assert.equal(await prisma.auditLog.count({ where: { entityId: event.weightEventId, adminId, reason: 'physical_inventory_restored' } }), 1);
+  assert.equal((await reconciliationPreview(detecting, token)).body.eligible, false);
+  assert.equal((await wrong.read(125)).status, 201);
+  const preview = await reconciliationPreview(detecting, token);
+  assert.equal(preview.body.eligible, true, JSON.stringify(preview.body));
+  assert.equal((await reconcile(detecting, token, reconciliationSelection(preview.body))).status, 200);
+  assert.equal((await eventRead(home, 125)).outcome, 'resolved');
+  assert.equal((await prisma.borrowing.findUnique({ where: { borrowingId: loan.borrowingId } })).lifecycleStatus, 'returned_unconfirmed');
+});
+
+test('advanced weight event verifies restoration of an unmatched change and rolls back a failed audit', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { hardware } = await eventSection(t, token, sectionId, []);
+  const event = await eventRead(hardware, 50);
+  assert.equal(event.resolutionStatus, 'unmatched');
+  const restored = await hardware.read(0);
+  const action = restoredCopies(restored.body.readingId);
+  const resolve = () => resolveAdminEvent(event.weightEventId, token, action);
+  await prisma.$executeRaw`ALTER TABLE audit_logs ADD CONSTRAINT restoration_audit_fixture CHECK (reason IS DISTINCT FROM 'physical_inventory_restored')`;
+  const before = await snapshotApplicationRows(guard);
+  try {
+    assertError(await resolve(), 500, 'INTERNAL_ERROR');
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  } finally {
+    await prisma.$executeRaw`ALTER TABLE audit_logs DROP CONSTRAINT restoration_audit_fixture`;
+  }
+  assert.equal((await resolve()).status, 200);
+  assert.equal((await hardware.read(0)).status, 201);
+  const preview = await reconciliationPreview(sectionId, token);
+  assert.equal(preview.body.eligible, true, JSON.stringify(preview.body));
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(preview.body))).status, 200);
+  assert.equal(await prisma.borrowing.count(), 0);
+  assert.equal((await prisma.weightEvent.findUnique({ where: { weightEventId: event.weightEventId } })).resolutionStatus, 'dismissed');
 });

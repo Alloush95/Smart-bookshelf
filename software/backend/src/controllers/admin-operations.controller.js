@@ -7,7 +7,7 @@ import { parseHistoryTime } from '../services/borrowing.service.js';
 import { dismissAdminWeightEvent, getAdminWeightEventDetail, listAdminWeightEvents, openEventStatuses,
   weightEventCursorScope } from '../services/admin-weight-event.service.js';
 import { queryIssue } from './query-validation.js';
-import { selectAmbiguousRemoval } from '../services/weight-resolution.service.js';
+import { selectAmbiguousRemoval, selectAmbiguousReturn } from '../services/weight-resolution.service.js';
 import { matchingLimits } from '../services/weight-matching.service.js';
 import { readAdminDashboard } from '../services/admin-dashboard.service.js';
 import { advanceRegistration, registrationSelect, startRegistration } from '../services/admin-registration.service.js';
@@ -197,15 +197,19 @@ export async function postAdminEventResolution(request, response) {
   const { weightEventId } = request.params;
   const { body, query } = request;
   if (!isInventoryId(weightEventId) || Object.keys(query).length || !request.is('application/json') ||
-      !body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 2) {
+      !body || Object.getPrototypeOf(body) !== Object.prototype) {
     return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid event resolution request.');
   }
-  if (body.action === 'select_removal' && Array.isArray(body.copyIds) &&
+  const fieldCount = Object.keys(body).length;
+  const removal = body.action === 'select_removal' && fieldCount === 2;
+  const returning = body.action === 'select_return' && fieldCount === 3 && body.physicalReturnConfirmed === true;
+  if ((removal || returning) && Array.isArray(body.copyIds) &&
       body.copyIds.length >= 1 && body.copyIds.length <= matchingLimits.candidates &&
       body.copyIds.every((id) => typeof id === 'string' && isInventoryId(id))) {
     const copyIds = body.copyIds.map((id) => id.toLowerCase()).sort();
     if (new Set(copyIds).size !== copyIds.length) return sendError(response, 400, 'VALIDATION_ERROR', 'Duplicate copy UUIDs.');
-    const result = await selectAmbiguousRemoval({
+    const select = returning ? selectAmbiguousReturn : selectAmbiguousRemoval;
+    const result = await select({
       weightEventId: weightEventId.toLowerCase(), copyIds, adminContext: response.locals.adminAuth,
     });
     if (!result.error) return response.status(200).json(result.selection);
@@ -214,13 +218,17 @@ export async function postAdminEventResolution(request, response) {
     if (result.error === 'SELECTION_LOCK_BUSY') return sendError(response, 503, 'SERVICE_UNAVAILABLE', 'Event resolution is temporarily unavailable.');
     return sendError(response, 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT', 'Event or candidate is ineligible for selection.');
   }
-  if (body.action !== 'dismiss' || body.reason !== 'invalid_detection') {
+  const presentCopyIds = body.action === 'confirm_restored_inventory' && reconciliationIds(body.presentCopyIds);
+  const restoration = fieldCount === 4 && presentCopyIds && body.physicalInventoryConfirmed === true && isInventoryId(body.readingId)
+    ? { readingId: body.readingId.toLowerCase(), presentCopyIds } : undefined;
+  if (!restoration && (fieldCount !== 2 || body.action !== 'dismiss' || body.reason !== 'invalid_detection')) {
     return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid event resolution action.');
   }
-  const { outcome, event } = await dismissAdminWeightEvent(response.locals.adminAuth, weightEventId.toLowerCase());
+  const { outcome, event } = await dismissAdminWeightEvent(response.locals.adminAuth, weightEventId.toLowerCase(), restoration);
   if (outcome === 'unauthorized') return adminAuthRequired(response);
   if (outcome === 'missing') return sendError(response, 404, 'WEIGHT_EVENT_NOT_FOUND', 'Weight event not found.');
-  if (outcome === 'conflict') return sendError(response, 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT', 'Event is ineligible for dismissal.');
+  if (outcome === 'conflict') return sendError(response, 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT',
+    restoration ? 'Event or physical inventory evidence is ineligible for restoration.' : 'Event is ineligible for dismissal.');
   if (outcome === 'busy') return sendError(response, 503, 'SERVICE_UNAVAILABLE', 'Event resolution is temporarily unavailable.');
   return response.status(200).json(event);
 }

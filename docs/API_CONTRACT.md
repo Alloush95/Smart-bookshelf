@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 is partially complete. The backend implements 50 versioned routes plus the unversioned health check. Some administrative event decisions, borrowing cancellation, and early LED OFF remain blocked.
+**Status:** Phase 6 is partially complete. The backend implements 50 versioned routes plus the unversioned health check. Borrowing cancellation and early LED OFF remain blocked.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -75,7 +75,7 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `POST /api/v1/admin/registrations/{registrationId}/cancel` | Admin | — | Required JSON | 200 failed registration detail. |
 | `GET /api/v1/admin/weight-events` | Admin | `resolutionStatus, sectionId, from, to, limit, cursor` | — | 200 event page. See section 7. |
 | `GET /api/v1/admin/weight-events/{weightEventId}` | Admin | — | — | 200 persisted event evidence. See section 7. |
-| `POST /api/v1/admin/weight-events/{weightEventId}/resolve` | Admin | — | Required JSON | 200 audited offered removal selection or dismissal. See section 7. |
+| `POST /api/v1/admin/weight-events/{weightEventId}/resolve` | Admin | — | Required JSON | 200 audited removal selection, original-section return selection, inventory restoration, or invalid-detection dismissal. See section 7. |
 | `GET /api/v1/admin/dashboard` | Admin | — | — | 200 database snapshot summary. See section 7. |
 | `GET /api/v1/admin/sections/{sectionId}/reconciliation` | Admin | — | — | 200 read-only reconciliation preview. |
 | `POST /api/v1/admin/sections/{sectionId}/reconciliation` | Admin | — | Required JSON | 200 verified reconciliation receipt. |
@@ -546,7 +546,7 @@ An additive bookcase device summary, direct public section toggles, cross-sectio
 | `POST /borrowings/{borrowingId}/confirm` | Public | Add the mandatory borrower name to the existing pending borrowing. |
 | `GET /borrowings/{borrowingId}` | Public | Read a borrowing lifecycle record. |
 | `GET /borrowings/history` | Public | Read public borrowing history; supports `copyId`, `from`, `to`, `limit`, and `cursor`. |
-| `POST /admin/weight-events/{weightEventId}/resolve` | Admin | Resolve an unmatched/ambiguous event or correct inventory. |
+| `POST /admin/weight-events/{weightEventId}/resolve` | Admin | Select an offered removal or original-section return, confirm restored inventory, or dismiss an invalid detection. |
 | `POST /admin/borrowings/{borrowingId}/cancel` | Admin | Blocked on safe copy disposition without verified physical presence. |
 
 Weight events have a separate `resolutionStatus`: `awaiting_candidate_selection`, `unmatched`, `awaiting_admin_resolution`, `resolved`, or `dismissed`. Weight matching evaluates both individual registered weights and combinations of weights for multiple physical copies. A weight event can therefore identify multiple copies. If exactly one combination matches, it can be resolved automatically; if more than one combination matches, the event is ambiguous and the system must not guess. Public users can select the correct candidate combination for an ambiguous **removal**; this is not an inventory correction. Administrative corrections remain admin-only. An open borrowing is one whose `returnedAt` is null and whose lifecycle is `awaiting_borrower_name` or `borrowed`; at most one such record may exist per `copyId`.
@@ -1018,7 +1018,38 @@ These routes require administrator Bearer authentication and use `Cache-Control:
 
 `POST /api/v1/admin/weight-events/{weightEventId}/resolve` accepts uncompressed UTF-8 JSON up to 8 KiB and no query. A dismissal request is `{"action":"dismiss","reason":"invalid_detection"}`. Dismissal requires persisted consistent unresolved evidence without confirmed associations or loans. It returns the event summary with `resolutionStatus: "dismissed"` and a UTC `resolvedAt`. An identical retry returns the committed result. Dismissal preserves existing readings, candidates, loans and inventory and leaves the section on reconciliation hold.
 
-An administrator may explicitly select a complete offered removal candidate with `{"action":"select_removal","copyIds":["11111111-1111-4111-8111-111111111111"]}`. Supply 1–24 distinct copy UUIDs. The backend reuses the ordinary candidate revalidation, atomic transitions and baseline checks and adds a transaction-bound audit row on a fresh decision. The 200 response is the public candidate selection projection, including the event, selected copy IDs and pending borrowings. An identical prior selection returns the stored result. A fresh authorized selection emits the existing `borrowing.pending` event after commit. Other resolution actions remain pending. Use section reconciliation after separately resolving any outstanding event decisions and verifying the recorded inventory.
+An administrator may explicitly select a complete offered removal candidate with `{"action":"select_removal","copyIds":["11111111-1111-4111-8111-111111111111"]}`. Supply 1–24 distinct copy UUIDs. The backend reuses the ordinary candidate revalidation, atomic transitions and baseline checks and adds a transaction-bound audit row on a fresh decision. The 200 response is the public candidate selection projection, including the event, selected copy IDs and pending borrowings. An identical prior selection returns the stored result. A fresh authorized selection emits the existing `borrowing.pending` event after commit.
+
+#### Advanced administrator weight-event decisions
+
+The same protected endpoint accepts the following exact bodies. Request fields and UUIDs are validated before event lookup. The JSON, query, authentication, and cache rules above apply.
+
+```json
+{
+  "action": "select_return",
+  "copyIds": ["11111111-1111-4111-8111-111111111111"],
+  "physicalReturnConfirmed": true
+}
+```
+
+`select_return` accepts 1–24 distinct copy UUIDs, order-independent, and a literal true confirmation. The event must be an unresolved ambiguous return with a complete persisted offer and documented registered weights. The exact selected combination must belong entirely to the detecting section and each copy's original removal section. The server repeats candidate search, verifies measurements, inventory, loans, ordering and other sections, and checks up to 64 later observations. Conflicting readings or a larger backlog block selection. Stable queued observations consistent with the detected weight remain queued. Older events without recorded candidate weights remain ineligible for selection.
+
+A fresh decision returns 200 with `weightEventId`, `resolutionStatus: "resolved"`, sorted `copyIds` and `borrowings`. Each borrowing contains `borrowingId`, `weightEventId`, `copyId`, `removedAt`, nullable `confirmedAt`, `returnedAt`, and `lifecycleStatus` (`returned` or `returned_unconfirmed`). The original event is resolved with its candidate combinations intact. The transaction closes the original loans, makes the selected copies available, advances the verified baseline, and audits the actual administrator and selected copies. An audited identical retry returns the saved result, even if the section has since advanced. A different selection conflicts. The existing `copy.returned` event is emitted once per closed loan after a fresh commit.
+
+```json
+{
+  "action": "confirm_restored_inventory",
+  "readingId": "11111111-1111-4111-8111-111111111111",
+  "presentCopyIds": [],
+  "physicalInventoryConfirmed": true
+}
+```
+
+`confirm_restored_inventory` accepts one reading UUID, 0–32 distinct copy UUIDs, and literal true confirmation. It is available for unmatched events and unresolved returns awaiting administrator resolution, without committed copy or loan associations. The selected reading must be the current fresh and trustworthy stable observation from the assigned sensor and must have been measured and received after detection. Section reconciliation's bounded evidence, lifecycle, weight and exact inventory checks apply. The selected event is the only unresolved event allowed in that check.
+
+Success returns 200 with the existing administrative event summary (`weightEventId`, `sectionId`, `direction`, `resolutionStatus`, decimal-string weights `previousWeightGrams`, `currentWeightGrams` and `deltaWeightGrams`, plus UTC `detectedAt` and `resolvedAt`). The event becomes `dismissed` with audit reason `physical_inventory_restored`. An identical retry with the same reading and copy set returns the committed result. Other terminal decisions or different evidence conflict. No reading is reclassified, no baseline is established, and the section remains on hold. Obtain fresh evidence and complete section reconciliation before ordinary matching resumes. For a wrong-section return, remove the misplaced book, restore and reconcile the detecting section, then return the book normally to its original section.
+
+For both actions, malformed bodies return 400 `VALIDATION_ERROR`, authentication returns 401 `ADMIN_AUTH_REQUIRED` with a Bearer challenge, and missing events return 404 `WEIGHT_EVENT_NOT_FOUND`. Under lock, authenticated identical replays take precedence over new evidence checks. Incompatible state, offer or inventory, stale evidence, and conflicting retries return 409 `WEIGHT_EVENT_RESOLUTION_CONFLICT`. Contention returns sanitized 503 `SERVICE_UNAVAILABLE`. An audit failure rolls back the entire decision. Refresh event, section, inventory, and borrowing REST views after selection or restoration. Restoration emits no SSE.
 
 Errors are `400 VALIDATION_ERROR`, `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge, `404 WEIGHT_EVENT_NOT_FOUND`, `409 WEIGHT_EVENT_RESOLUTION_CONFLICT`, `413 PAYLOAD_TOO_LARGE`, `503 SERVICE_UNAVAILABLE`, or `500 INTERNAL_ERROR` as applicable. Listing and detail are read-only. Dismissal emits no SSE. Refresh the event views, pending borrowing feed and relevant section views after success.
 

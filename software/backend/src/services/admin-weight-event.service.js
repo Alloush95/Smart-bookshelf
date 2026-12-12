@@ -3,7 +3,8 @@ import { authorizeAdminTransaction } from './admin-sessions.js';
 import { lockAdminSection, setSectionReconciliation } from './admin-section.service.js';
 import { encodeCursor } from './inventory.service.js';
 import { isResolutionLockBusy, lockWeightResolution } from './resolution-locks.js';
-import { consistentEventReading } from './weight-resolution.service.js';
+import { consistentEventReading, validUnresolvedCandidates } from './weight-resolution.service.js';
+import { verifyRestoredInventory } from './admin-reconciliation.service.js';
 
 export const openEventStatuses = ['awaiting_candidate_selection', 'unmatched', 'awaiting_admin_resolution'];
 const summary = { weightEventId: true, sectionId: true, direction: true, resolutionStatus: true,
@@ -13,6 +14,11 @@ const policy = { entityType: 'weight_event', operation: 'update', idField: 'weig
     weightEventId: { type: 'uuid' }, sectionId: { type: 'uuid' }, direction: { type: 'text' },
     resolutionStatus: { type: 'text' }, resolvedAt: { type: 'timestamp', nullable: true },
   } };
+const restoredReason = 'physical_inventory_restored';
+const restorationPolicy = { ...policy, reasons: [restoredReason], fields: {
+  ...policy.fields, restorationReadingId: { type: 'uuid', nullable: true },
+  presentCopyIds: { type: 'text', nullable: true }, physicalInventoryConfirmed: { type: 'boolean' },
+} };
 
 export function weightEventCursorScope(filters) {
   return `\0admin-weight-events:${JSON.stringify(filters)}`;
@@ -67,7 +73,7 @@ function snapshot({ weightEventId, sectionId, direction, resolutionStatus, resol
   return { weightEventId, sectionId, direction, resolutionStatus, resolvedAt };
 }
 
-export async function dismissAdminWeightEvent(context, weightEventId) {
+export async function dismissAdminWeightEvent(context, weightEventId, restoration) {
   const { prisma } = await import('../config/database.js');
   const where = { weightEventId };
   try {
@@ -85,25 +91,43 @@ export async function dismissAdminWeightEvent(context, weightEventId) {
       `;
       if (!locked) return { outcome: 'missing' };
       const prior = await transaction.weightEvent.findUniqueOrThrow({ where, select: { ...summary,
-        reading: true, _count: { select: { copies: true, removalBorrowings: true, returnBorrowings: true } },
+        reading: true, candidateCombinations: true,
+        _count: { select: { copies: true, removalBorrowings: true, returnBorrowings: true } },
       } });
-      const { reading, _count, ...event } = prior;
+      const { reading, _count, candidateCombinations: _candidates, ...event } = prior;
       if (prior.sectionId !== candidate.sectionId || Object.values(_count).some(Boolean) ||
           !consistentEventReading(prior, reading)) return { outcome: 'conflict' };
+      const reason = restoration ? restoredReason : 'invalid_detection';
       if (prior.resolutionStatus === 'dismissed') {
         const evidence = await transaction.auditLog.findFirst({ where: {
-          entityType: 'weight_event', entityId: weightEventId, reason: 'invalid_detection',
-        }, select: { auditId: true } });
-        return evidence ? { event } : { outcome: 'conflict' };
+          entityType: 'weight_event', entityId: weightEventId, reason,
+        }, select: { newData: true } });
+        const sameRestoration = !restoration || (evidence?.newData?.restorationReadingId === restoration.readingId &&
+          evidence.newData.presentCopyIds === restoration.presentCopyIds.join(',') &&
+          evidence.newData.resolvedAt === event.resolvedAt?.toISOString() &&
+          evidence.newData.physicalInventoryConfirmed === true);
+        return evidence && sameRestoration ? { event } : { outcome: 'conflict' };
       }
       if (!openEventStatuses.includes(prior.resolutionStatus) || prior.resolvedAt !== null) return { outcome: 'conflict' };
+      if (restoration && (!(event.resolutionStatus === 'unmatched' ||
+          (event.direction === 'return' && event.resolutionStatus === 'awaiting_admin_resolution')) ||
+          !validUnresolvedCandidates(prior) || !await verifyRestoredInventory(transaction, event, restoration))) {
+        return { outcome: 'conflict' };
+      }
       const [{ now }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
       if (now < prior.detectedAt) return { outcome: 'conflict' };
       const updated = await transaction.weightEvent.update({ where, data: { resolutionStatus: 'dismissed', resolvedAt: now }, select: summary });
-      await recordAdminAudit(transaction, proof, policy, {
-        entityId: weightEventId, previousData: snapshot(prior), newData: snapshot(updated), reason: 'invalid_detection',
+      await recordAdminAudit(transaction, proof, restoration ? restorationPolicy : policy, {
+        entityId: weightEventId, reason,
+        previousData: { ...snapshot(prior), ...(restoration && {
+          restorationReadingId: null, presentCopyIds: null, physicalInventoryConfirmed: false,
+        }) },
+        newData: { ...snapshot(updated), ...(restoration && {
+          restorationReadingId: restoration.readingId, presentCopyIds: restoration.presentCopyIds.join(','),
+          physicalInventoryConfirmed: true,
+        }) },
       });
-      await setSectionReconciliation(transaction, proof, section.section, 'weight_event_dismissed');
+      await setSectionReconciliation(transaction, proof, section.section, restoration ? restoredReason : 'weight_event_dismissed');
       return { event: updated };
     }, { isolationLevel: 'ReadCommitted', maxWait: 2000, timeout: 5000 });
   } catch (error) {
