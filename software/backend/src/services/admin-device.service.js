@@ -2,6 +2,7 @@ import { recordAdminAudit } from './admin-audit.js';
 import { lockAdminSection, lockAdminSections, setSectionReconciliation } from './admin-section.service.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
 import { effectiveDeviceStatus } from './device.service.js';
+import { queueSectionLed } from './device-command.service.js';
 import { encodeCursor } from './inventory.service.js';
 import { isResolutionLockBusy, lockWeightResolution } from './resolution-locks.js';
 import { activeRegistrationStates } from './weight-detection.service.js';
@@ -15,6 +16,12 @@ const createPolicy = { entityType: 'device', operation: 'create', idField: 'devi
   retiredAt: { type: 'timestamp', nullable: true },
 } };
 const updatePolicy = { ...createPolicy, operation: 'update' };
+const retirePolicy = { ...updatePolicy, reasons: ['device_retired'] };
+const pulsePolicy = { entityType: 'device_command', operation: 'create', idField: 'commandId', fields: {
+  commandId: { type: 'uuid' }, deviceId: { type: 'uuid' }, sectionId: { type: 'uuid' },
+  status: { type: 'text' }, issuedAt: { type: 'timestamp' }, expiresAt: { type: 'timestamp' },
+  state: { type: 'text' }, durationMs: { type: 'number' },
+} };
 
 export function adminDeviceCursorScope({ sectionId, type, lifecycle }) {
   return `\0admin-devices:${JSON.stringify([sectionId, type, lifecycle])}`;
@@ -157,5 +164,53 @@ export function updateAdminDevice(context, deviceId, data, isDeviceProvisioned) 
       }
     }
     return { device: projectDevice(device, new Date()) };
+  });
+}
+
+export function retireAdminDevice(context, deviceId) {
+  return writeDevice(context, async (transaction, authorization) => {
+    const where = { deviceId };
+    const candidate = await transaction.device.findUnique({ where, select: { sectionId: true, retiredAt: true } });
+    if (!candidate) return { outcome: 'deviceMissing' };
+    if (candidate.retiredAt !== null) return { outcome: 'done' };
+    const locked = await lockAdminSection(transaction, candidate.sectionId);
+    if (locked.outcome) return { outcome: 'busy' };
+    const [row] = await transaction.$queryRaw`
+      SELECT device_id FROM devices WHERE device_id = ${deviceId}::uuid FOR UPDATE NOWAIT
+    `;
+    if (!row) return { outcome: 'deviceMissing' };
+    const previousData = await transaction.device.findUniqueOrThrow({ where, select });
+    if (previousData.sectionId !== candidate.sectionId) return { outcome: 'busy' };
+    if (previousData.retiredAt !== null) return { outcome: 'done' };
+    if (await transaction.registrationSession.findFirst({
+      where: { sectionId: candidate.sectionId, state: { in: activeRegistrationStates } },
+      select: { registrationId: true },
+    })) return { outcome: 'registrationActive' };
+    const [{ now }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
+    if (previousData.type === 'led' && await transaction.deviceCommand.findFirst({
+      where: { deviceId, status: { in: ['queued', 'accepted'] }, expiresAt: { gt: now } },
+      select: { commandId: true },
+    })) return { outcome: 'commandInProgress' };
+    const newData = await transaction.device.update({ where, data: { retiredAt: now }, select });
+    await recordAdminAudit(transaction, authorization, retirePolicy, { entityId: deviceId, previousData, newData, reason: 'device_retired' });
+    if (previousData.type === 'weight_sensor') {
+      await setSectionReconciliation(transaction, authorization, locked.section, 'weight_sensor_retired');
+    }
+    return { outcome: 'done' };
+  });
+}
+
+export function queueMaintenancePulse(context, sectionId) {
+  return writeDevice(context, async (transaction, authorization) => {
+    const locked = await lockAdminSection(transaction, sectionId);
+    if (locked.outcome) return locked;
+    const result = await queueSectionLed(transaction, sectionId, true);
+    if (result.error) return { outcome: result.error };
+    if (result.created) {
+      await recordAdminAudit(transaction, authorization, pulsePolicy, {
+        entityId: result.commandId, previousData: null, newData: result.created,
+      });
+    }
+    return { commandId: result.commandId };
   });
 }

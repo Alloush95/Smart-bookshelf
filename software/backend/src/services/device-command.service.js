@@ -119,13 +119,23 @@ export async function queueLocate(copyId) {
     if (!copy || copy.status === 'archived') return { error: 'COPY_NOT_FOUND' };
     if (copy.status !== 'available') return { error: 'COPY_UNAVAILABLE' };
 
-    // Requests for different copies in the same section serialize on the same LED.
-    const [led] = await transaction.$queryRaw`
+    const result = await queueSectionLed(transaction, copy.sectionId);
+    if (result.error) return result;
+    return { commandId: result.commandId };
+  }, { isolationLevel: 'ReadCommitted' });
+}
+
+export async function queueSectionLed(transaction, sectionId, nowait = false) {
+    // Administrator operations already hold the Section lock. A public Locate
+    // can hold the LED while waiting on its Section foreign-key reference.
+    const query = nowait ? await transaction.$queryRaw`
       SELECT device_id AS "deviceId", status::text AS status, last_seen_at AS "lastSeenAt"
-      FROM devices
-      WHERE section_id = ${copy.sectionId}::uuid AND type = 'led' AND retired_at IS NULL
-      FOR UPDATE
+      FROM devices WHERE section_id = ${sectionId}::uuid AND type = 'led' AND retired_at IS NULL FOR UPDATE NOWAIT
+    ` : await transaction.$queryRaw`
+      SELECT device_id AS "deviceId", status::text AS status, last_seen_at AS "lastSeenAt"
+      FROM devices WHERE section_id = ${sectionId}::uuid AND type = 'led' AND retired_at IS NULL FOR UPDATE
     `;
+    const [led] = query;
     if (!led) return { error: 'LED_NOT_ASSIGNED' };
 
     const issuedAt = new Date();
@@ -143,23 +153,24 @@ export async function queueLocate(copyId) {
     if (outstanding.length > 0) {
       const [command] = outstanding;
       if (outstanding.length === 1 && command.status === 'queued' &&
-          command.sectionId === copy.sectionId && isLocateCommand(command)) {
+          command.sectionId === sectionId && isLocateCommand(command)) {
         return { commandId: command.commandId };
       }
       return { error: 'LED_COMMAND_IN_PROGRESS' };
     }
 
-    return transaction.deviceCommand.create({
+    const command = await transaction.deviceCommand.create({
       data: {
         deviceId: led.deviceId,
-        sectionId: copy.sectionId,
+        sectionId,
         type: 'set_led',
         status: 'queued',
         payload: locatePayload,
         issuedAt,
         expiresAt: new Date(issuedAt.getTime() + locateLifetimeMs),
       },
-      select: { commandId: true },
+      select: { commandId: true, deviceId: true, sectionId: true, status: true, issuedAt: true, expiresAt: true, payload: true },
     });
-  }, { isolationLevel: 'ReadCommitted' });
+    const { payload, ...persisted } = command;
+    return { commandId: command.commandId, created: { ...persisted, ...payload } };
 }

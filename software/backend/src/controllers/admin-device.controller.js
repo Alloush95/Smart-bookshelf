@@ -1,6 +1,6 @@
 import { adminAuthRequired } from '../middleware/admin-auth.js';
 import { sendError } from '../middleware/error-handler.js';
-import { adminDeviceCursorScope, listAdminDevices, registerAdminDevice, updateAdminDevice } from '../services/admin-device.service.js';
+import { adminDeviceCursorScope, listAdminDevices, queueMaintenancePulse, registerAdminDevice, retireAdminDevice, updateAdminDevice } from '../services/admin-device.service.js';
 import { decodeCursor, isInventoryId } from '../services/inventory.service.js';
 import { sourceIdentifier } from '../services/weight-reading.service.js';
 import { validatedMetadata } from './metadata-validation.js';
@@ -74,4 +74,34 @@ export async function patchAdminDevice(request, response, isDeviceProvisioned) {
   if (result.outcome === 'unauthorized') return adminAuthRequired(response);
   if (result.outcome) return sendError(response, ...updateErrors[result.outcome]);
   return response.status(200).json(result.device);
+}
+
+export async function deleteAdminDevice(request, response) {
+  const { deviceId } = request.params;
+  if (!isInventoryId(deviceId) || Object.keys(request.query).length || request.body !== undefined ||
+      Number(request.get('Content-Length')) > 0 || request.get('Transfer-Encoding')) {
+    return sendError(response, 400, 'VALIDATION_ERROR', 'Supply a valid Device UUID without body or query parameters.');
+  }
+  const { outcome } = await retireAdminDevice(response.locals.adminAuth, deviceId.toLowerCase());
+  if (outcome === 'unauthorized') return adminAuthRequired(response);
+  if (outcome === 'done') return response.status(204).end();
+  if (outcome === 'commandInProgress') return sendError(response, 409, 'LED_COMMAND_IN_PROGRESS', 'The LED has an outstanding command.');
+  return sendError(response, ...updateErrors[outcome]);
+}
+
+export async function postMaintenancePulse(request, response) {
+  const { sectionId } = request.params;
+  const { body, query } = request;
+  if (!isInventoryId(sectionId) || Object.keys(query).length || !request.is('application/json') ||
+      !body || Object.getPrototypeOf(body) !== Object.prototype ||
+      Object.keys(body).length !== 2 || body.state !== 'on' || body.durationMs !== 10000) {
+    return sendError(response, 400, 'VALIDATION_ERROR', 'Supply a valid Section UUID and a 10000 ms ON pulse.');
+  }
+  const result = await queueMaintenancePulse(response.locals.adminAuth, sectionId.toLowerCase());
+  if (result.outcome === 'unauthorized') return adminAuthRequired(response);
+  if (['LED_NOT_ASSIGNED', 'LED_UNAVAILABLE', 'LED_COMMAND_IN_PROGRESS'].includes(result.outcome)) {
+    return sendError(response, 409, result.outcome, 'The requested LED pulse cannot be queued.');
+  }
+  if (result.outcome) return sendError(response, ...registrationErrors[result.outcome]);
+  return response.status(202).json({ commandId: result.commandId, status: 'queued' });
 }

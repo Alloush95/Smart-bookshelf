@@ -4,7 +4,8 @@ import { getAdminProfile, postAdminLogout, requireEmptyAdminRequest } from '../c
 import { authenticateAdmin } from '../middleware/admin-auth.js';
 import { sendError } from '../middleware/error-handler.js';
 import { parseAdminMetadata } from '../middleware/admin-json.js';
-import { getAdminDevices, postAdminDevice, patchAdminDevice } from '../controllers/admin-device.controller.js';
+import { deleteAdminDevice, getAdminDevices, postAdminDevice, patchAdminDevice, postMaintenancePulse } from '../controllers/admin-device.controller.js';
+import { getAdminDashboard, getAdminRegistration, getAdminWeightEvent, getAdminWeightEvents, postAdminEventResolution } from '../controllers/admin-operations.controller.js';
 
 export function createAdminAuthRouter(isDeviceProvisioned) {
   const router = express.Router();
@@ -22,14 +23,22 @@ export function createAdminAuthRouter(isDeviceProvisioned) {
 
   const parseDevice = parseAdminMetadata('Device');
   router.get('/me', authenticateAdmin, requireEmptyAdminRequest, getAdminProfile);
+  router.get('/dashboard', authenticateAdmin, requireEmptyAdminRequest, getAdminDashboard);
   router.post('/auth/logout', authenticateAdmin, requireEmptyAdminRequest, postAdminLogout);
   router.get('/devices', authenticateAdmin, getAdminDevices);
   router.post('/devices', authenticateAdmin, parseDevice, postAdminDevice);
   router.patch('/devices/:deviceId', authenticateAdmin, parseDevice,
     (request, response) => patchAdminDevice(request, response, isDeviceProvisioned));
-  router.use((error, request, response, next) => {
-    if (request.method === 'PATCH') response.set('Cache-Control', 'no-store');
-    next(error);
+  router.delete('/devices/:deviceId', authenticateAdmin, deleteAdminDevice);
+  router.post('/sections/:sectionId/led', authenticateAdmin, parseAdminMetadata('LED maintenance'), postMaintenancePulse);
+  router.get('/registrations/:registrationId', authenticateAdmin, requireEmptyAdminRequest, getAdminRegistration);
+  router.get('/weight-events', authenticateAdmin, getAdminWeightEvents);
+  router.get('/weight-events/:weightEventId', authenticateAdmin, requireEmptyAdminRequest, getAdminWeightEvent);
+  router.post('/weight-events/:weightEventId/resolve', authenticateAdmin, parseAdminMetadata('Weight event'), postAdminEventResolution);
+  router.use((error, _request, response, next) => {
+    // Express can reject malformed path encoding before invoking authentication.
+    response.set('Cache-Control', 'no-store');
+    return next(error);
   });
   return router;
 }

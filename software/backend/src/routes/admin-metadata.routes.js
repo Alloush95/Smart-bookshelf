@@ -6,6 +6,7 @@ import { removeBookcase, removeShelf } from '../controllers/admin-hierarchy-dele
 import { patchSectionHold } from '../controllers/admin-section.controller.js';
 import { authenticateAdmin } from '../middleware/admin-auth.js';
 import { parseAdminMetadata } from '../middleware/admin-json.js';
+import { patchAdminCopy, postAdminCopyArchive } from '../controllers/admin-operations.controller.js';
 
 const router = express.Router();
 const parseBook = parseAdminMetadata('Book');
@@ -21,6 +22,9 @@ router.patch('/bookcases/:bookcaseId', authenticateAdmin, parseBookcase, patchBo
 router.post('/bookcases/:bookcaseId/shelves', authenticateAdmin, parseShelf, postShelf);
 router.patch('/shelves/:shelfId', authenticateAdmin, parseShelf, patchShelf);
 router.patch('/sections/:sectionId', authenticateAdmin, parseSection, patchSectionHold);
+const parseCopy = parseAdminMetadata('Copy');
+router.patch('/copies/:copyId', authenticateAdmin, parseCopy, patchAdminCopy);
+router.post('/copies/:copyId/archive', authenticateAdmin, parseCopy, postAdminCopyArchive);
 router.delete('/bookcases/:bookcaseId', authenticateAdmin, removeBookcase);
 router.delete('/shelves/:shelfId', authenticateAdmin, removeShelf);
 router.use((error, _request, response, next) => {

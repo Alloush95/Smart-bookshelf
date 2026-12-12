@@ -5,7 +5,8 @@ import { activeRegistrationStates } from './weight-detection.service.js';
 
 const select = { sectionId: true, shelfId: true, position: true, side: true, requiresReconciliation: true };
 const policy = { entityType: 'section', operation: 'update', idField: 'sectionId',
-  reasons: ['manual_reconciliation_required', 'weight_sensor_registered', 'weight_sensor_corrected'], fields: {
+  reasons: ['manual_reconciliation_required', 'weight_sensor_registered', 'weight_sensor_corrected', 'weight_sensor_retired',
+    'inventory_corrected', 'weight_event_dismissed'], fields: {
   sectionId: { type: 'uuid' }, shelfId: { type: 'uuid' }, position: { type: 'number' },
   side: { type: 'text' }, requiresReconciliation: { type: 'boolean' },
 } };

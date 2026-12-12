@@ -1,7 +1,7 @@
-const offlineTimeoutMs = 30_000;
+export const deviceOfflineTimeoutMs = 30_000;
 
 export function effectiveDeviceStatus({ status, lastSeenAt }, now = new Date()) {
-  return lastSeenAt === null || now - lastSeenAt > offlineTimeoutMs ? 'offline' : status;
+  return lastSeenAt === null || now - lastSeenAt > deviceOfflineTimeoutMs ? 'offline' : status;
 }
 
 export async function findActiveDevice(deviceId) {

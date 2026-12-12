@@ -308,7 +308,7 @@ Public bookcase reads keep their existing hierarchy shape and show a newly creat
 
 The server generates all IDs. Position 1 is left and position 2 is right. New sections have unknown measurements, no verified baseline, and `requiresReconciliation: true`. Renumbering leaves sections and dependent records intact. Incomplete shelves remain readable and return `409 SHELF_STRUCTURE_INVALID` on PATCH. Creation writes one shelf audit row and two section audit rows. A changed PATCH writes one shelf audit row. A no-op leaves audit history intact.
 
-Hierarchy writers acquire the administrator lock through transactional authorization, then the Bookcase row, then the Shelf row where applicable. PATCH reads the parent identifier before locking and rechecks the association under lock. Frontends refresh the relevant REST views after saving. Standalone section creation and deletion and device management remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-shelf-creation-and-renumbering).
+Hierarchy writers acquire the administrator lock through transactional authorization, then the Bookcase row, then the Shelf row where applicable. PATCH reads the parent identifier before locking and rechecks the association under lock. Frontends refresh the relevant REST views after saving. Standalone section creation and deletion remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-shelf-creation-and-renumbering).
 
 ### Administrator device listing and registration
 
@@ -316,7 +316,17 @@ Hierarchy writers acquire the administrator lock through transactional authoriza
 
 `POST /api/v1/admin/devices` requires the administrator Bearer token, uncompressed UTF-8 JSON up to 8 KiB, and no query parameters. A valid two-section shelf and a free active type slot are required. The transaction locks the administrator, weight resolution, Bookcase, Shelf, and Section in that order. Active physical-copy registration blocks the write. A sensor puts the section on reconciliation hold and preserves its observed weight and baseline provenance. An LED preserves the existing weight state. The logical device and its audit row commit with any resulting section audit row.
 
-Logical registration supplies a UUID and starts offline with null contact and retirement timestamps. An operator must separately add that UUID to the approved controller scope in `SMART_BOOKSHELF_DEVICE_CONTROLLERS` and restart the backend before the controller can use the hardware routes. Physical installation, heartbeat, calibration, and baseline reconciliation have separate requirements. Retirement and manual LED maintenance remain proposed. Refresh the device and inventory REST views after registration. See the [complete contract](../../docs/API_CONTRACT.md#administrator-device-listing-and-logical-registration).
+Logical registration supplies a UUID and starts offline with null contact and retirement timestamps. An operator must separately add that UUID to the approved controller scope in `SMART_BOOKSHELF_DEVICE_CONTROLLERS` and restart the backend before the controller can use the hardware routes. Physical installation, heartbeat, calibration, and baseline reconciliation have separate requirements. Refresh the device and inventory REST views after registration. See the [complete contract](../../docs/API_CONTRACT.md#administrator-device-listing-and-logical-registration).
+
+### Device retirement and LED maintenance
+
+`DELETE /api/v1/admin/devices/{deviceId}` idempotently retires a logical assignment and returns an empty 204. It retains controller history, blocks fresh retirement during physical-copy registration, and sets a reconciliation hold for a weight sensor. An LED with an unexpired outstanding command cannot be retired. Physical disconnection remains an operator action.
+
+`POST /api/v1/admin/sections/{sectionId}/led` queues the existing timed ON pulse with `{"state":"on","durationMs":10000}`. It uses the same polling and acknowledgement protocol as Locate. Early cancellation and OFF are unsupported because the protocol cannot confirm either operation. The administrator should refresh relevant REST views after either action. See the [API contract](../../docs/API_CONTRACT.md#administrator-device-retirement).
+
+### Administrative inventory and operational review
+
+The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited dismissal and selection of an existing verified removal combination. Use the dashboard for bounded counts and registration detail for observing persisted progress. Physical registration writes, unsupported event decisions, reconciliation completion, and borrowing cancellation require the outstanding decisions in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
 
 ### Administrator device corrections and reassignment
 

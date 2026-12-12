@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 Step 6.2. The backend implements 36 versioned routes plus the unversioned health check. Administrative device listing, logical registration, and unused-device corrections are implemented. Retirement, manual LED maintenance, and reconciliation completion remain proposed.
+**Status:** Phase 6 is partially complete. The backend implements 45 versioned routes plus the unversioned health check. Physical registration writes, some administrative event decisions, reconciliation completion, and borrowing cancellation remain blocked.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -36,6 +36,8 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `GET /api/v1/books/{bookId}/copies` | Public | `limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`, 404 `BOOK_NOT_FOUND`. |
 | `GET /api/v1/copies` | Public | `bookId, sectionId, status, limit, cursor` | — | 200 copy page. 400 `VALIDATION_ERROR`. |
 | `GET /api/v1/copies/{copyId}` | Public | Ignored | — | 200 single copy item. 400 `VALIDATION_ERROR`, 404 `COPY_NOT_FOUND`. |
+| `PATCH /api/v1/copies/{copyId}` | Admin | — | Required JSON | 200 assignment correction. See section 2. |
+| `POST /api/v1/copies/{copyId}/archive` | Admin | — | Required JSON | 200 archived copy. See section 2. |
 | `GET /api/v1/bookcases` | Public | `limit, cursor` | — | 200 bookcase page. 400 `VALIDATION_ERROR`. |
 | `GET /api/v1/bookcases/{bookcaseId}` | Public | Ignored | — | 200 single bookcase hierarchy. 400 `VALIDATION_ERROR`, 404 `BOOKCASE_NOT_FOUND`. |
 | `POST /api/v1/bookcases` | Admin | — | Required JSON | 201 metadata and an internal `bookcase.create` audit entry. Errors in section 3. |
@@ -65,6 +67,13 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `GET /api/v1/admin/devices` | Admin | `sectionId, type, lifecycle, limit, cursor` | — | 200 device page. Errors in section 7. |
 | `POST /api/v1/admin/devices` | Admin | — | Required JSON | 201 logical device. Errors in section 7. |
 | `PATCH /api/v1/admin/devices/{deviceId}` | Admin | — | Required JSON | 200 corrected logical device or valid no-op. Errors in section 7. |
+| `DELETE /api/v1/admin/devices/{deviceId}` | Admin | — | — | 204 retired device or idempotent retry. Errors in section 7. |
+| `POST /api/v1/admin/sections/{sectionId}/led` | Admin | — | Required JSON | 202 queued timed pulse. Errors in section 4. |
+| `GET /api/v1/admin/registrations/{registrationId}` | Admin | — | — | 200 persisted registration detail. Errors in section 7. |
+| `GET /api/v1/admin/weight-events` | Admin | `resolutionStatus, sectionId, from, to, limit, cursor` | — | 200 event page. See section 7. |
+| `GET /api/v1/admin/weight-events/{weightEventId}` | Admin | — | — | 200 persisted event evidence. See section 7. |
+| `POST /api/v1/admin/weight-events/{weightEventId}/resolve` | Admin | — | Required JSON | 200 audited offered removal selection or dismissal. See section 7. |
+| `GET /api/v1/admin/dashboard` | Admin | — | — | 200 database snapshot summary. See section 7. |
 
 `GET /api/health` returns the following response without checking PostgreSQL.
 
@@ -121,6 +130,24 @@ The design calls for shelves numbered uniquely within their bookcase, two sectio
 | `PATCH /copies/{copyId}` | Admin | Make an audited inventory correction, such as changing its assigned section. |
 
 Normal registration uses the weight-based workflow in section 7; it does not accept a manually entered `registeredWeight`. Admin inventory corrections remain protected and should be auditable. Archiving sets `status` to `archived`; it does not erase the copy or its borrowing history. An archived copy cannot be borrowed, located, or used as an active weight match.
+
+### Administrator copy correction and archive
+
+`PATCH /api/v1/copies/{copyId}` accepts exactly `{"sectionId":"44444444-4444-4444-8444-444444444444"}`. `POST /api/v1/copies/{copyId}/archive` accepts exactly `{"reason":"Removed from circulation"}`. The archive reason is 1–240 trimmed Unicode code points without malformed Unicode or control characters. Both require administrator Bearer authentication, a valid copy UUID, uncompressed UTF-8 JSON up to 8 KiB, and no query. Responses use `Cache-Control: no-store`.
+
+Both return 200 with the recorded copy metadata. Example archive response:
+
+```json
+{"copyId":"11111111-1111-4111-8111-111111111111","bookId":"22222222-2222-4222-8222-222222222222","sectionId":"44444444-4444-4444-8444-444444444444","registeredWeight":"350","status":"archived","archivedAt":"2026-12-11T12:00:00.000Z","archivedByAdminId":"55555555-5555-4555-8555-555555555555","archiveReason":"Removed from circulation"}
+```
+
+An eligible correction returns status `available` with null archive fields. Registered weight is an exact decimal string. Effective edits require an available copy with no open loan. Affected sections must have no active registration, unresolved weight event, queued reading, unverified reading requiring review, or unresolved processed evidence beyond a verified baseline. An existing baseline must pass provenance checks against the current sensor assignment. An unchanged available assignment or an archive retry with the same reason returns the current state without another audit. A different archive reason on retry conflicts. Effective changes hold affected sections for reconciliation and preserve weights and historical evidence, including the original removal section in borrowing event history. Audit snapshots exclude the free-text archive reason. Neither action establishes physical presence or emits SSE. Refresh affected catalog, copy, section and hierarchy reads.
+
+```json
+{"copyId":"11111111-1111-4111-8111-111111111111","bookId":"22222222-2222-4222-8222-222222222222","sectionId":"44444444-4444-4444-8444-444444444444","registeredWeight":"350","status":"available","archivedAt":null,"archivedByAdminId":null,"archiveReason":null}
+```
+
+Errors use `400 VALIDATION_ERROR`, `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge, `404 COPY_NOT_FOUND` or `SECTION_NOT_FOUND`, `409 COPY_CORRECTION_CONFLICT` for lifecycle or retry conflicts, `409 SECTION_EVIDENCE_PENDING` for blocked section evidence, `413 PAYLOAD_TOO_LARGE`, `503 SERVICE_UNAVAILABLE`, or `500 INTERNAL_ERROR`.
 
 ### Administrator book metadata
 
@@ -284,7 +311,7 @@ Creation commits the shelf, both sections, one `shelf.create` audit row, and two
 | 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction contention. |
 | 500 | `INTERNAL_ERROR` | Unexpected failure, including section or audit insertion failure. |
 
-All responses use `Cache-Control: no-store`. Standalone section creation and deletion and device management remain proposed.
+All responses use `Cache-Control: no-store`. Standalone section creation and deletion remain proposed.
 
 ### Administrator section reconciliation hold
 
@@ -306,7 +333,7 @@ All responses use `Cache-Control: no-store`. Standalone section creation and del
 }
 ```
 
-The original design leaves API boundaries and device mapping for team agreement. This operation requests reconciliation by setting the existing flag. Logical device registration and eligible corrections use the dedicated device APIs. Device retirement remains proposed. Reconciliation completion and baseline establishment require a later workflow. The hold provides no physical verification and does not shut down hardware.
+The original design leaves API boundaries and device mapping for team agreement. This operation requests reconciliation by setting the existing flag. Logical device registration, eligible corrections and retirement use dedicated device APIs. Reconciliation completion and baseline establishment require a later workflow. The hold provides no physical verification and does not shut down hardware.
 
 The transaction revalidates the administrator, then locks weight resolution, the Bookcase, Shelf, and Section in that order. Active registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` takes precedence over an already-held no-op. A transition commits with `section.update` audit snapshots and reason `manual_reconciliation_required`. An eligible section already on hold returns its current projection without another audit row. The audit evidence continues to block later shelf deletion under the historical-use rule.
 
@@ -403,7 +430,7 @@ Section copies provisionally uses the public copy-list item shape in section 9 w
 |---|---|---|
 | `GET /copies/{copyId}/location` | Public | Return the physical copy's recorded assignment, status, and verification time when known. |
 | `POST /copies/{copyId}/locate` | Public | Request the overhead LED for that copy's section. |
-| `POST /sections/{sectionId}/led` | Admin | Set/cancel the section LED for maintenance. |
+| `POST /admin/sections/{sectionId}/led` | Admin | Queue one bounded maintenance pulse. |
 
 Location and LED requests use `copyId` because a title may have physical copies in different sections. Locate enqueues a command for the recorded assignment. Its receipt confirms queue acceptance only.
 
@@ -427,6 +454,14 @@ For the provisional location read, `sectionId` is the recorded assigned section 
 `POST /copies/{copyId}/locate` returns `202 Accepted` with `{ "commandId": "33333333-3333-4333-8333-333333333333", "status": "queued" }`.
 
 ### Phase 3 Locate implementation
+
+#### Administrator LED maintenance
+
+`POST /api/v1/admin/sections/{sectionId}/led` requires a Section UUID, administrator Bearer authentication, uncompressed UTF-8 JSON up to 8 KiB, and no query parameters. The exact accepted request is `{"state":"on","durationMs":10000}`. Success returns `202 Accepted` and `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. The previously proposed `POST /api/v1/sections/{sectionId}/led` was never implemented. Use `POST /api/v1/admin/sections/{sectionId}/led` for the implemented timed ON pulse.
+
+The existing controller protocol supports this timed pulse with a 30-second command lifetime. It has no safely acknowledged early cancellation or OFF operation. Unsupported payloads yield `400 VALIDATION_ERROR`. Invalid administrator credentials yield `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge. Missing sections yield `404 SECTION_NOT_FOUND`. Missing or unhealthy LED assignments yield `409 LED_NOT_ASSIGNED` or `409 LED_UNAVAILABLE`. An accepted or incompatible outstanding command yields `409 LED_COMMAND_IN_PROGRESS`. An equivalent queued pulse reuses its command ID without extending the deadline or writing another audit. The body limit yields `413 PAYLOAD_TOO_LARGE`, contention yields `503 SERVICE_UNAVAILABLE`, and unexpected failures yield `500 INTERNAL_ERROR`.
+
+The administrator, section hierarchy and selected device are locked before preparing a command. A new pulse commits with a `device_command.create` audit snapshot. Polling and acknowledgement retain the existing payload and state machine. HTTP acceptance provides no proof of illumination or shutoff. Responses use `Cache-Control: no-store`. No SSE is emitted. Refresh relevant REST views after success.
 
 The public endpoint takes a physical copy UUID and no request body. Only an `available` copy assigned to a section with a non-retired, effectively `online` LED can queue a command. An LED with missing or stale contact, recorded offline status, or a reported fault cannot queue a Locate request. Freshness follows the heartbeat policy in section 6.
 
@@ -475,7 +510,7 @@ An additive bookcase device summary, direct public section toggles, cross-sectio
 | `GET /borrowings/{borrowingId}` | Public | Read a borrowing lifecycle record. |
 | `GET /borrowings/history` | Public | Read public borrowing history; supports `copyId`, `from`, `to`, `limit`, and `cursor`. |
 | `POST /admin/weight-events/{weightEventId}/resolve` | Admin | Resolve an unmatched/ambiguous event or correct inventory. |
-| `POST /admin/borrowings/{borrowingId}/cancel` | Admin | Correct an invalid borrowing/detection with an audit trail. |
+| `POST /admin/borrowings/{borrowingId}/cancel` | Admin | Blocked on safe copy disposition without verified physical presence. |
 
 Weight events have a separate `resolutionStatus`: `awaiting_candidate_selection`, `unmatched`, `awaiting_admin_resolution`, `resolved`, or `dismissed`. Weight matching evaluates both individual registered weights and combinations of weights for multiple physical copies. A weight event can therefore identify multiple copies. If exactly one combination matches, it can be resolved automatically; if more than one combination matches, the event is ambiguous and the system must not guess. Public users can select the correct candidate combination for an ambiguous **removal**; this is not an inventory correction. Administrative corrections remain admin-only. An open borrowing is one whose `returnedAt` is null and whose lifecycle is `awaiting_borrower_name` or `borrowed`; at most one such record may exist per `copyId`.
 
@@ -782,16 +817,16 @@ The authentication, device, and inventory rows marked implemented are available.
 | `POST /admin/auth/login` | Public | Implemented. Exchange admin credentials for a new opaque access token. |
 | `GET /admin/me` | Admin token | Implemented. Return the authenticated admin profile. |
 | `POST /admin/auth/logout` | Admin token | Implemented. Revoke the current session. |
-| `GET /admin/dashboard` | Admin token | Return inventory, device health, and borrowing summaries. |
+| `GET /admin/dashboard` | Admin token | Read the database-backed administrative summary. |
 | `GET /admin/devices` | Admin token | Implemented. List registered devices and health. |
 | `POST /admin/devices` | Admin token | Implemented. Register a logical device in a section. |
 | `PATCH /admin/devices/{deviceId}` | Admin token | Implemented. Correct or reassign an unused, unprovisioned device. |
-| `DELETE /admin/devices/{deviceId}` | Admin token | Proposed. Retire a device. |
+| `DELETE /admin/devices/{deviceId}` | Admin token | Retire a logical device and retain its history. |
 | `GET /admin/weight-events` | Admin token | Review unresolved and historical weight events; filter by `resolutionStatus`, `sectionId`, and time range. |
 | `GET /admin/weight-events/{weightEventId}` | Admin token | Review one weight event, its candidate combinations, readings, and resolution history. |
-| `POST /admin/sections/{sectionId}/registrations` | Admin token | Start normal physical-copy registration and capture the stable pre-add weight. |
-| `POST /admin/registrations/{registrationId}/complete` | Admin token | Signal that one book has been placed; capture the next stable weight. |
-| `GET /admin/registrations/{registrationId}` | Admin token | Read registration progress/result. |
+| `POST /admin/sections/{sectionId}/registrations` | Admin token | Blocked. Start physical-copy registration. |
+| `POST /admin/registrations/{registrationId}/complete` | Admin token | Blocked. Signal placement and complete from a trustworthy reading. |
+| `GET /admin/registrations/{registrationId}` | Admin token | Read persisted registration progress and provenance. |
 
 ### Administrator device listing and logical registration
 
@@ -905,6 +940,69 @@ Lock order is administrator, shared weight-resolution lock, affected Bookcases, 
 | 503 | `SERVICE_UNAVAILABLE` | Provisioning state unavailable, temporary database failure, or contention. |
 | 500 | `INTERNAL_ERROR` | Unexpected failure, including audit insertion failure. |
 
+### Administrator device retirement
+
+`DELETE /api/v1/admin/devices/{deviceId}` requires a Device UUID and administrator Bearer authentication. Omit the query and body. A successful response is an empty `204 No Content` with `Cache-Control: no-store`. Invalid input yields `400 VALIDATION_ERROR`, invalid authentication yields `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge, and a missing device yields `404 DEVICE_NOT_FOUND`. An already-retired device returns 204 without another audit row. Fresh retirement during active registration returns `409 SECTION_REGISTRATION_ACTIVE`. An LED with an unexpired queued or accepted command returns `409 LED_COMMAND_IN_PROGRESS`. Contention returns `503 SERVICE_UNAVAILABLE` and unexpected failures return `500 INTERNAL_ERROR`.
+
+Retirement stores a database timestamp and retains assignment, status, last contact and history. It frees the active type slot and adds `device.update` with reason `device_retired`. Sensor retirement also sets the reconciliation flag and audits an actual transition. Measurements, baselines, inventory and queued evidence are preserved. Retirement does not physically disconnect a controller or switch off an LED. Hardware authorization still checks retirement even if the configured UUID remains in scope. Refresh device and inventory REST views after success. No SSE notification is sent.
+
+### Administrator weight-event evidence and dismissal
+
+These routes require administrator Bearer authentication and use `Cache-Control: no-store`. `GET /api/v1/admin/weight-events` accepts no body. Filters are `resolutionStatus` (one of the five persisted statuses), `sectionId` (UUID), and `from` and `to` (inclusive and exclusive UTC detection timestamps in the same format as borrowing history). The range must increase. `limit` defaults to 20 and is bounded at 100. Pages order by ascending event UUID. Continue using the same normalized filters and the returned opaque cursor.
+
+```json
+{"items":[{"weightEventId":"11111111-1111-4111-8111-111111111111","sectionId":"22222222-2222-4222-8222-222222222222","direction":"return","resolutionStatus":"unmatched","previousWeightGrams":"600","currentWeightGrams":"900","deltaWeightGrams":"300","detectedAt":"2026-12-11T12:00:00.000Z","resolvedAt":null}],"nextCursor":null}
+```
+
+`GET /api/v1/admin/weight-events/{weightEventId}` takes a UUID and no query or body. It returns the same event fields plus `reading` (ID, logical device ID, section, sensor ID, sequence, weight, stability, processing status, measurement and receipt time), `baseline` (the section's current baseline reference with its weight, verification time and hold flag), `candidateCombinations` (stored candidate copy and book IDs, titles and optional original section IDs), `confirmedCopyIds` and `resolutionHistory` (up to 20 most recent event audit actions, timestamps and reason codes). Decimal weights and reading sequences are exact strings. The current baseline is not a claim about the baseline at the time of detection.
+
+```json
+{
+  "weightEventId":"11111111-1111-4111-8111-111111111111",
+  "sectionId":"22222222-2222-4222-8222-222222222222",
+  "direction":"return","resolutionStatus":"unmatched",
+  "previousWeightGrams":"600","currentWeightGrams":"900","deltaWeightGrams":"300",
+  "detectedAt":"2026-12-11T12:00:00.010Z","resolvedAt":null,
+  "reading":{
+    "readingId":"33333333-3333-4333-8333-333333333333",
+    "deviceId":"44444444-4444-4444-8444-444444444444",
+    "sectionId":"22222222-2222-4222-8222-222222222222",
+    "sensorId":"scale-a","sequence":"41","weightGrams":"900","stable":true,"processingStatus":"processed",
+    "measuredAt":"2026-12-11T11:59:59.000Z","receivedAt":"2026-12-11T12:00:00.000Z"
+  },
+  "baseline":{
+    "baselineReadingId":"55555555-5555-4555-8555-555555555555",
+    "baselineWeightGrams":"600","baselineVerifiedAt":"2026-12-11T11:59:00.000Z","requiresReconciliation":false
+  },
+  "candidateCombinations":[],"confirmedCopyIds":[],"resolutionHistory":[]
+}
+```
+
+`POST /api/v1/admin/weight-events/{weightEventId}/resolve` accepts uncompressed UTF-8 JSON up to 8 KiB and no query. A dismissal request is `{"action":"dismiss","reason":"invalid_detection"}`. Dismissal requires persisted consistent unresolved evidence without confirmed associations or loans. It returns the event summary with `resolutionStatus: "dismissed"` and a UTC `resolvedAt`. An identical retry returns the committed result. Dismissal preserves existing readings, candidates, loans and inventory and leaves the section on reconciliation hold.
+
+An administrator may explicitly select a complete offered removal candidate with `{"action":"select_removal","copyIds":["11111111-1111-4111-8111-111111111111"]}`. Supply 1–24 distinct copy UUIDs. The backend reuses the ordinary candidate revalidation, atomic transitions and baseline checks and adds a transaction-bound audit row on a fresh decision. The 200 response is the public candidate selection projection, including the event, selected copy IDs and pending borrowings. An identical prior selection returns the stored result. A fresh authorized selection emits the existing `borrowing.pending` event after commit. Other resolution actions and reconciliation completion remain blocked pending a verified inventory and evidence workflow.
+
+Errors are `400 VALIDATION_ERROR`, `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge, `404 WEIGHT_EVENT_NOT_FOUND`, `409 WEIGHT_EVENT_RESOLUTION_CONFLICT`, `413 PAYLOAD_TOO_LARGE`, `503 SERVICE_UNAVAILABLE`, or `500 INTERNAL_ERROR` as applicable. Listing and detail are read-only. Dismissal emits no SSE. Refresh the event views, pending borrowing feed and relevant section views after success.
+
+### Administrator dashboard
+
+`GET /api/v1/admin/dashboard` requires administrator Bearer authentication. Omit query parameters and body. It returns 200 with a single database observation time and bounded counts from one database statement. All counts are JSON integers. Device health counts cover active devices, and retired devices are counted separately.
+
+```json
+{
+  "observedAt":"2026-12-11T12:00:00.000Z",
+  "inventory":{"books":0,"copies":0,"available":0,"awaitingBorrowerName":0,"borrowed":0,"archived":0},
+  "hierarchy":{"bookcases":0,"shelves":0,"sections":0,"requiringReconciliation":0},
+  "devices":{"active":0,"retired":0,"online":0,"offline":0,"error":0},
+  "borrowings":{"pending":0,"confirmedOpen":0},
+  "weightEvents":{"unresolved":0},
+  "registrations":{"active":0,"failed":0},
+  "readings":{"queued":0,"reviewRequired":0}
+}
+```
+
+The response uses `Cache-Control: no-store`. Invalid input yields `400 VALIDATION_ERROR`, invalid session yields `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge, temporary database errors yield `503 SERVICE_UNAVAILABLE`, and unexpected errors yield `500 INTERNAL_ERROR`. The dashboard has no audit writes, SSE side effects or private person or credential details. Refresh on relevant device, inventory, borrowing or event changes.
+
 ### Administrator authentication
 
 The approved admin authentication design uses individual email and password credentials, asynchronous Node.js scrypt password hashing, and high-entropy opaque tokens intended for `Authorization: Bearer <token>`. Login issues independent sessions with a 60-minute absolute lifetime. The design has no refresh tokens or reader accounts. Operator-only provisioning, password reset, and deactivation are implemented through the backend CLI. Reset and deactivation revoke existing unrevoked sessions for the affected account in the same transaction. Admin authentication stays separate from device authentication.
@@ -974,7 +1072,22 @@ Use the operation-specific policy and snapshot rules in the [backend audit docum
 3. On login `401 INVALID_CREDENTIALS`, show a generic sign-in failure. On protected `401 ADMIN_AUTH_REQUIRED`, discard the token and return to login. On `429 LOGIN_RATE_LIMITED` or `503 AUTHENTICATION_BUSY`, wait at least the number of seconds in `Retry-After` before retrying. For `503 SERVICE_UNAVAILABLE`, use bounded backoff when retrying, honoring `Retry-After` if present. Avoid concurrent duplicate submissions.
 4. Send `POST /api/v1/admin/auth/logout` with the Bearer header and an empty body. On `204`, discard the local token. Also discard it on `401`, or if the user leaves an unsuccessful logout flow. A network failure or `503` leaves server-side revocation unconfirmed. Keep tokens out of URLs and logs. Deployed browser integration requires HTTPS and an agreed origin or reverse-proxy setup.
 
-#### Proposed physical-copy registration
+#### Physical-copy registration detail
+
+`GET /api/v1/admin/registrations/{registrationId}` requires administrator Bearer authentication, a valid UUID, no body and no query. It returns 200 with the persisted state. Weight snapshots are exact decimal strings or null. UUID references and UTC timestamps are nullable when the corresponding transition has not happened. It returns `400 VALIDATION_ERROR`, `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge, `404 REGISTRATION_NOT_FOUND`, `503 SERVICE_UNAVAILABLE`, or `500 INTERNAL_ERROR`. Responses use `Cache-Control: no-store`. This read advances no state and emits no audit or SSE.
+
+```json
+{
+  "registrationId":"44444444-4444-4444-8444-444444444444",
+  "sectionId":"55555555-5555-4555-8555-555555555555",
+  "bookId":"66666666-6666-4666-8666-666666666666",
+  "copyId":null,"state":"awaiting_baseline",
+  "beforeReadingId":null,"afterReadingId":null,"beforeWeightGrams":null,"afterWeightGrams":null,
+  "createdAt":"2026-12-11T12:00:00.000Z","completionRequestedAt":null,"completedAt":null,"failedAt":null
+}
+```
+
+#### Proposed physical-copy registration writes
 
 Registration is admin-only and a separate operating mode from automatic return detection:
 
@@ -1004,7 +1117,7 @@ On `borrowing.pending`, refresh pending borrowings and relevant inventory. On `b
 
 `weight-event.resolution-required` supports `removal` and `return` with `unmatched` or `awaiting_admin_resolution`, and `removal` with `awaiting_candidate_selection`. Administrator review includes ambiguous returns, suspected wrong-section returns, and incomplete searches. Historical retries, duplicate reading deliveries, rolled-back operations, and operations that stop before recording an event stay silent. A candidate selection that commits emits `borrowing.pending` for the newly created loans.
 
-On an unresolved removal notification, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Get offered combinations from that pending response and enable selection only when it supplies an eligible choice. SSE carries no candidate evidence. On an unresolved return notification, clients can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrative retrieval and resolution of unresolved events belong to Phase 6.
+On an unresolved removal notification, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Get offered combinations from that pending response and enable selection only when it supplies an eligible choice. SSE carries no candidate evidence. On an unresolved return notification, clients can show a generic review-required message. The public pending feed recovers unresolved removals on reconnect. Administrators can use the protected event list and detail to recover other unresolved evidence.
 
 ### Phase 5 frontend refresh matrix
 
@@ -1022,6 +1135,21 @@ Use one application-scoped `EventSource`. Attach handlers before taking the REST
 Stable ingestion can update `currentWeightGrams` and `weightMeasuredAt` before resolution, including insignificant changes and readings queued behind an unresolved event. Heartbeats can update recorded device `status` and `lastSeenAt`. Section REST derives `effectiveStatus` at read time, so elapsed time alone can make a device offline. These telemetry changes emit no Phase 5 SSE. A healthy stream can therefore coexist with stale telemetry. Browser EventSource integration and rendering are separate verification work.
 
 Later notification proposals include `removal.detected`, `registration.completed`, `inventory.updated`, `device.status_changed`, and `command.status_changed`. Those payloads and access rules have yet to be implemented.
+
+### Phase 6 administrator refresh
+
+| Successful operation | Refresh |
+|---|---|
+| Book metadata write | Book catalog, affected copy projections and dashboard. |
+| Bookcase or shelf write, including deletion | Hierarchy, affected section and inventory views, and dashboard. Evict deleted resource details. |
+| Reconciliation hold | Use the returned hold state. Refresh dashboard and section, event and pending-borrowing views. Public section reads omit the hold flag. |
+| Device registration, correction, reassignment or retirement | Device list, source and destination sections, inventory and dashboard. |
+| Timed LED maintenance | Show the queued receipt. Refresh device and section reads as needed. The receipt gives no evidence that the hardware executed the command. |
+| Copy correction or archive | Catalog, copy details and lists, source and destination sections, hierarchy and dashboard. Evict archived copy details from public views. |
+| Administrator event dismissal | Event list and detail, dashboard, section and pending borrowing feed. |
+| Administrator offered removal selection | Refresh the same resources as dismissal, plus the affected borrowings and inventory. The existing `borrowing.pending` event is emitted only after commit. |
+
+Other administrative results use REST refresh only. Administrator-specific notifications would require a separately authenticated transport and an approved payload policy. Public frames carry resource IDs and documented status fields, with no administrator attribution, audit snapshots, credentials or borrower names.
 
 Express can dispatch HEAD to a GET handler. `HEAD /api/v1/events` returns `405 Method Not Allowed` with `Allow: GET` and does not allocate a subscription.
 

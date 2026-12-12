@@ -105,8 +105,8 @@ export function deleteShelf(context, shelfId) {
       { entityType: 'shelf', entityId: shelfId, action: { notIn: ['shelf.create', 'shelf.update'] } },
       { entityType: 'section', entityId: { in: sectionIds }, action: { not: 'section.create' } },
       ...sectionIds.flatMap((sectionId) => [
-        { entityType: 'device', previousData: { path: ['sectionId'], equals: sectionId } },
-        { entityType: 'device', newData: { path: ['sectionId'], equals: sectionId } },
+        { entityType: { in: ['device', 'book_copy'] }, previousData: { path: ['sectionId'], equals: sectionId } },
+        { entityType: { in: ['device', 'book_copy'] }, newData: { path: ['sectionId'], equals: sectionId } },
       ]),
     ] }, select: { auditId: true } });
     if (historicalUse) return 'notPristine';

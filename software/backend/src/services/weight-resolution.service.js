@@ -1,6 +1,8 @@
 import { Prisma } from '../generated/prisma/client.ts';
 import { matchAmbiguousRemoval, matchQueuedWeightReading, matchingLimits } from './weight-matching.service.js';
 import { isInventoryId } from './inventory.service.js';
+import { authorizeAdminTransaction } from './admin-sessions.js';
+import { recordAdminAudit } from './admin-audit.js';
 import {
   publishBorrowingPending, publishCopyReturned, publishWeightEventResolutionRequired,
 } from './event-stream.service.js';
@@ -18,6 +20,11 @@ const removalProvenance = {
 };
 const unresolvedStatuses = ['awaiting_candidate_selection', 'unmatched', 'awaiting_admin_resolution'];
 const selectionStatus = 'awaiting_candidate_selection';
+const adminSelectionPolicy = { entityType: 'weight_event', operation: 'update', idField: 'weightEventId',
+  reasons: ['verified_removal_selection'], fields: {
+    weightEventId: { type: 'uuid' }, sectionId: { type: 'uuid' },
+    resolutionStatus: { type: 'text' }, resolvedAt: { type: 'timestamp', nullable: true },
+  } };
 const selectionBorrowingFields = {
   borrowingId: true, copyId: true, removedAt: true, confirmedAt: true, returnedAt: true, lifecycleStatus: true,
 };
@@ -335,12 +342,18 @@ function selectionResponse(weightEventId, copyIds, borrowings) {
   };
 }
 
-export async function selectAmbiguousRemoval({ weightEventId, copyIds }) {
+export async function selectAmbiguousRemoval({ weightEventId, copyIds, adminContext }) {
   const { prisma } = await import('../config/database.js');
   const noise = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5';
   let committed;
   try {
     committed = await prisma.$transaction(async (transaction) => {
+      let proof;
+      if (adminContext) {
+        await transaction.$queryRaw`SELECT set_config('lock_timeout', '2s', true)`;
+        proof = await authorizeAdminTransaction(transaction, adminContext);
+        if (!proof) return { error: 'ADMIN_AUTH_REQUIRED' };
+      }
       await lockWeightResolution(transaction);
       const target = await transaction.weightEvent.findUnique({
         where: { weightEventId }, select: { sectionId: true, readingId: true },
@@ -417,10 +430,19 @@ export async function selectAmbiguousRemoval({ weightEventId, copyIds }) {
       });
       requireCount('event resolution', 1, updated.count);
       await advanceVerifiedBaseline(transaction, sectionId, readingId, event.reading.weightGrams, resolvedAt);
+      if (proof) {
+        await recordAdminAudit(transaction, proof, adminSelectionPolicy, {
+          entityId: weightEventId, reason: 'verified_removal_selection',
+          previousData: { weightEventId, sectionId, resolutionStatus: event.resolutionStatus, resolvedAt: event.resolvedAt },
+          newData: { weightEventId, sectionId, resolutionStatus: 'resolved', resolvedAt },
+        });
+      }
       return { created: true, selection: selectionResponse(weightEventId, copyIds, borrowings) };
-    }, { isolationLevel: 'ReadCommitted' });
+    }, { isolationLevel: 'ReadCommitted', ...(adminContext && { maxWait: 2000, timeout: 5000 }) });
   } catch (error) {
-    if (isResolutionLockBusy(error)) return { error: 'SELECTION_LOCK_BUSY' };
+    if (isResolutionLockBusy(error) || (adminContext && ['P2028', 'P2034'].includes(error.code))) {
+      return { error: 'SELECTION_LOCK_BUSY' };
+    }
     throw error;
   }
   if (committed.created === true) {
