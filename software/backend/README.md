@@ -70,7 +70,15 @@ Send a bodyless `POST /api/v1/copies/{copyId}/locate` with an available physical
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/copies/$copyId/locate"
 ```
 
-`202 Accepted` returns `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. The provisional command requests a 10-second LED duration and expires 30 seconds after issuance. Sequential and concurrent requests for the same LED reuse its equivalent live queued command without extending expiry. An accepted or incompatible live command yields `409 LED_COMMAND_IN_PROGRESS`. Expired and completed commands remain in history.
+`202 Accepted` returns `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. Legacy LEDs receive the original 10-second pulse with a 30-second delivery window. An equivalent queued legacy command can be reused without extending its deadline. Upgraded LEDs use the copy-specific lifecycle below.
+
+### Automatic Locate LED lifecycle
+
+List only verified, provisioned logical LED UUIDs in `SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS`, a JSON array with distinct IDs. Unset, empty, malformed, duplicate or unprovisioned IDs leave the legacy profile in use. Install and bench-test compatible firmware, let existing LED activity drain, then restart the backend with the approved allowlist. Drain leases before removing an upgraded ID from the list. Firmware version and heartbeat status do not enable the profile.
+
+The Arduino starts a 30-second monotonic timer when it applies Locate ON. A verified removal replaces the deadline with resolved removal time plus 120 seconds. Borrowing confirmation requests immediate guarded OFF. A verified return before confirmation replaces the deadline with resolved return time plus 10 seconds. A timer expiry leaves the borrowing unchanged. Borrowing without Locate creates no LED action.
+
+While a lease is active, send heartbeat and poll every 1–2 seconds. Heartbeat prepares durable commands from committed borrowing evidence. Keep polling read-only. Pending deadlines expire at `offAt`. A terminal return deadline remains deliverable until `offAt + 30 seconds` so an overdue command can switch OFF a still-active matching lease. Immediate release expires 30 seconds after confirmation. The controller must guard every change by lease ID, generation and revision, use trustworthy UTC for absolute deadlines, deduplicate actuation, persist its generation high-water mark, and boot OFF. A missed update or disconnection follows the installed local fail-safe timer. A late update cannot revive an expired lease. GPIO execution and timing still require Arduino integration verification. See the [API contract](../../docs/API_CONTRACT.md#upgraded-locate-led-lifecycle).
 
 The public Locate policy assumes a controlled lab network. Deduplication limits outstanding commands for each LED, but successive requests can queue new commands after earlier commands finish or expire. Review the intended exposure and agree on a traffic policy before wider deployment.
 
@@ -322,7 +330,7 @@ Logical registration supplies a UUID and starts offline with null contact and re
 
 `DELETE /api/v1/admin/devices/{deviceId}` idempotently retires a logical assignment and returns an empty 204. It retains controller history, blocks fresh retirement during physical-copy registration, and sets a reconciliation hold for a weight sensor. An LED with an unexpired outstanding command cannot be retired. Physical disconnection remains an operator action.
 
-`POST /api/v1/admin/sections/{sectionId}/led` queues the existing timed ON pulse with `{"state":"on","durationMs":10000}`. It uses the same polling and acknowledgement protocol as Locate. Early cancellation and OFF are unsupported because the protocol cannot confirm either operation. The administrator should refresh relevant REST views after either action. See the [API contract](../../docs/API_CONTRACT.md#administrator-device-retirement).
+`POST /api/v1/admin/sections/{sectionId}/led` queues the existing timed ON pulse with `{"state":"on","durationMs":10000}`. It keeps the legacy pulse acknowledgement rules and conflicts with a potentially illuminated Locate lease. Automatic releases apply only to borrowing-driven Locate leases. Device retirement also checks for potentially illuminated leases. Refresh relevant REST views after the administrative action. See the [API contract](../../docs/API_CONTRACT.md#administrator-device-retirement).
 
 ### Administrative inventory and operational review
 

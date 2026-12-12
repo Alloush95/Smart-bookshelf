@@ -1,11 +1,12 @@
 # Phase 6 backend completion report
 
-The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 brought the total to 49 with physical registration. Section reconciliation brought the total to 51. Advanced weight-event decisions extend the existing resolution route. Borrowing cancellation adds one route, bringing the total to 52. Full Phase 6 remains open on early LED OFF.
+The partial checkpoint shipped 46 implemented routes and 379 passing tests across 33 files. Step 7 brought the total to 49 with physical registration. Section reconciliation brought the total to 51. Advanced weight-event decisions extend the existing resolution route. Borrowing cancellation brought the total to 52. Automatic LED lifecycle management adds hardware payload profiles while keeping those routes. Arduino qualification remains open.
 
 | Step | Remaining scope | Status |
 |---|---|---|
 | 6.3 | DELETE administrator device | Implemented. All 16 device tests passed on disposable PostgreSQL. |
-| 6.4 | POST administrator section LED | Implemented timed ON. All 44 focused device, Locate and polling tests passed. Early OFF needs an acknowledged firmware protocol. |
+| 6.4 | POST administrator section LED | Existing timed maintenance pulse remains separate from the gated Locate lifecycle. |
+| LED lifecycle | Existing Locate, heartbeat, poll, and acknowledgement routes | Copy-specific leases and automatic release implemented for upgraded controllers. Simulated verification and real hardware qualification are separate. |
 | 7 | Start, advance, read, and cancel physical registrations | Implemented, including authenticated progression and cancellation with retained evidence. |
 | 8 | PATCH copy, POST copy archive | Implemented. Five focused copy tests passed on disposable PostgreSQL, including three checkpoint evidence regressions. |
 | 9 | GET event list and detail, POST event resolution | Implemented reads, removal selection, original-section return selection, physical inventory restoration, and audited invalid-detection dismissal. |
@@ -46,7 +47,7 @@ The [API contract](API_CONTRACT.md#implemented-route-reference) lists all 52 imp
 - The software preserves previous assignments in persisted audit snapshots. Shelf deletion checks both device and copy assignment history. Recorded and effective device health remain distinct.
 - Injected failures verified rollback of retirement, maintenance, copy archiving and event dismissal. Concurrent retirement and event dismissal retries preserve one final audit decision. Verified offered removal selection publishes the existing public pending event after commit.
 - Retired devices fail the current controller authorization check. Heartbeat updates filter on active devices, readings and acknowledgements recheck activity under Device locks, and command polling filters active assignments in its database snapshot.
-- Physical LED OFF and early cancellation need a controller acknowledgement protocol that can establish the actual effect. Device credential provisioning remains a separate operator action. The REST refresh matrix documents what clients can recover on reconnect and which state is visible only in administrative views.
+- Physical LED OFF requires the corresponding controller acknowledgement. Device credential provisioning remains a separate operator action. The REST refresh matrix documents what clients can recover on reconnect and which state is visible only in administrative views.
 - A PostgreSQL driver deprecation warning appeared during relational event-detail verification with the current dependency version. The focused tests passed. Dependency vulnerability status remains unverified because npm returned `ENOTFOUND` for the registry.
 
 ## Partial checkpoint verification
@@ -124,3 +125,17 @@ The implementation adds `software/backend/src/services/admin-borrowing.service.j
 The final regression run passed **394 tests across 33 files** (389 host and five seed), including the 390-test baseline. The four focused cancellation tests and manual-hold audit test also passed separately. They covered pending and confirmed loans, absent and equal-weight substitute inventory, unsafe evidence, concurrency, audit rollback, and ordinary borrowing and return after fresh reconciliation. Testing used simulated controllers.
 
 Prisma validation and deployment of all three existing migrations passed, and both disposable PostgreSQL databases reported up to date. The original development volume's read-only content fingerprint matched. Syntax passed for 98 JavaScript files, 58 JSON contract examples parsed, all 52 documented method-and-path pairs matched route definitions, and whitespace checks passed. Git inspection was read-only. There are nine modified tracked files and one untracked implementation file, with nothing staged.
+
+## Automatic Locate LED lifecycle
+
+Upgraded logical LEDs are enabled by `SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS`. The JSON UUID list is checked against existing controller provisioning and defaults to legacy behavior on absent or invalid configuration. The existing Locate route issues copy-specific ON leases. Online heartbeat prepares at most one command for each lease revision from committed borrowing evidence. Polling remains read-only. Generation and revision checks suppress stale delivery and acceptance. Maintenance uses the 10-second pulse and retirement accounts for potentially illuminated leases.
+
+The initial timer runs for 30 seconds from controller application. A validated removal replaces it with removal resolution plus 120 seconds. Confirmation requests release on the next heartbeat without an intentional delay. An unconfirmed return sets the deadline to return resolution plus 10 seconds, with a further 30-second delivery window for overdue guarded shutoff. Timeout leaves the loan untouched. Command preparation failure leaves borrowing confirmation and return committed. The four public SSE event types are unchanged.
+
+Changed backend files under `software/backend/` are `src/services/locate-lease.service.js` (new), `src/services/device-command.service.js`, `src/services/admin-device.service.js`, `src/controllers/device.controller.js`, `src/middleware/device-auth.js`, and `tests/integration/admin-device.test.js`. The API contract, backend README, and this report document the new hardware profiles and cutover.
+
+The Arduino team must qualify the local timer, UTC conversion, persistent generation tracking, GPIO acknowledgement, and online cadence before enabling any physical LED. A missed update follows the installed local fail-safe timer. A late command cannot revive an expired lease. Autonomous timer expiry without a hardware acknowledgement creates no backend physical OFF claim.
+
+The final rerun passed **399 tests across 33 files** (394 host and five seed), including the 394-test baseline. All five focused LED tests also passed separately. They verified the four scenarios with simulated controllers, including the 20-to-140-second pending timer example, overdue return delivery, a fresh backend process, forced command-write failures, legacy capability gating, acknowledgement replay, and generation ordering.
+
+Prisma validation passed and all three existing migrations deployed successfully on both disposable PostgreSQL databases, which reported up to date. The original development volume's read-only fingerprint matched before and after the full run. Syntax passed for 99 JavaScript files, 62 JSON examples parsed, all 52 documented route pairs matched their definitions, and whitespace checks passed. The checkout has eight modified tracked files and one untracked implementation file, with nothing staged.

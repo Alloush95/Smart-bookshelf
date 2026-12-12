@@ -3,6 +3,7 @@ import { lockAdminSection, lockAdminSections, setSectionReconciliation } from '.
 import { authorizeAdminTransaction } from './admin-sessions.js';
 import { effectiveDeviceStatus } from './device.service.js';
 import { queueSectionLed } from './device-command.service.js';
+import { hasPotentiallyActiveLease } from './locate-lease.service.js';
 import { encodeCursor } from './inventory.service.js';
 import { isResolutionLockBusy, lockWeightResolution } from './resolution-locks.js';
 import { activeRegistrationStates } from './weight-detection.service.js';
@@ -187,10 +188,10 @@ export function retireAdminDevice(context, deviceId) {
       select: { registrationId: true },
     })) return { outcome: 'registrationActive' };
     const [{ now }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
-    if (previousData.type === 'led' && await transaction.deviceCommand.findFirst({
+    if (previousData.type === 'led' && (await transaction.deviceCommand.findFirst({
       where: { deviceId, status: { in: ['queued', 'accepted'] }, expiresAt: { gt: now } },
       select: { commandId: true },
-    })) return { outcome: 'commandInProgress' };
+    }) || await hasPotentiallyActiveLease(transaction, deviceId, now))) return { outcome: 'commandInProgress' };
     const newData = await transaction.device.update({ where, data: { retiredAt: now }, select });
     await recordAdminAudit(transaction, authorization, retirePolicy, { entityId: deviceId, previousData, newData, reason: 'device_retired' });
     if (previousData.type === 'weight_sensor') {

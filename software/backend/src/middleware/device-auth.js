@@ -35,6 +35,10 @@ function parseControllers(configuration) {
   return controllers;
 }
 
+export function isDeviceInControllerConfiguration(configuration, deviceId) {
+  return parseControllers(configuration)?.some(({ deviceIds }) => deviceIds.has(deviceId)) ?? false;
+}
+
 export function createDeviceAuth(configuration) {
   const controllers = parseControllers(configuration);
 

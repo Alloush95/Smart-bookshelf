@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
@@ -1941,4 +1942,322 @@ test('borrowing cancellation serializes against confirmation, ordinary return an
   assert.equal(loan.confirmedAt, null);
   assert.equal(loan.returnedAt, null);
   assert.equal((await prisma.section.findUnique({ where: { sectionId } })).requiresReconciliation, true);
+});
+
+function simulatedLed(persisted = { generation: 0 }) {
+  let active;
+  let revision = 0;
+  let deadline = 0;
+  function illuminated(now) {
+    if (now >= deadline) active = undefined;
+    return Boolean(active);
+  }
+  return { persisted, illuminated, apply({ commandId, payload }, now, trustedClock = true) {
+    illuminated(now);
+    if (payload.mode === 'locate_lease') {
+      if (payload.generation <= persisted.generation) return false;
+      persisted.generation = payload.generation;
+      active = commandId;
+      revision = 0;
+      deadline = now + payload.durationMs;
+      return true;
+    }
+    if (!active || payload.targetCommandId !== active || payload.generation !== persisted.generation ||
+        payload.revision <= revision || (payload.mode === 'locate_deadline' && !trustedClock)) return false;
+    revision = payload.revision;
+    if (payload.mode === 'locate_release') active = undefined;
+    else {
+      deadline = Date.parse(payload.offAt);
+      illuminated(now);
+    }
+    return true;
+  } };
+}
+
+async function leaseHardware(t, sectionId) {
+  const { deviceId } = await prisma.device.create({ data: led(sectionId) });
+  const oldControllers = process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS;
+  const oldUpgrade = process.env.SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS;
+  const configuration = controllerConfig([deviceId]);
+  process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = configuration;
+  const gate = (value = JSON.stringify([deviceId])) => { process.env.SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS = value; };
+  gate();
+  let listener;
+  let child;
+  let base;
+  const close = async () => {
+    if (listener?.listening) await new Promise((resolve) => listener.close(resolve));
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await once(child, 'exit');
+    }
+  };
+  const restart = async () => {
+    await close();
+    const hardwareApp = express();
+    hardwareApp.use(express.json({ reviver: captureReadingNumbers }));
+    hardwareApp.use('/api/v1/devices', createDeviceRouter(configuration));
+    hardwareApp.use(errorHandler);
+    listener = hardwareApp.listen(0, '127.0.0.1');
+    await once(listener, 'listening');
+    base = `http://127.0.0.1:${listener.address().port}`;
+  };
+  t.after(async () => {
+    await close();
+    if (oldUpgrade === undefined) delete process.env.SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS;
+    else process.env.SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS = oldUpgrade;
+    process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = oldControllers;
+  });
+  await restart();
+  const restartBackend = async () => {
+    await close();
+    child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { app } from './src/app.js';
+      const server = app.listen(0, '127.0.0.1', () => process.send(server.address().port));
+    `], { env: process.env, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    const [port] = await once(child, 'message', { signal: AbortSignal.timeout(10_000) });
+    base = `http://127.0.0.1:${port}`;
+  };
+  const path = `/api/v1/devices/${deviceId}`;
+  const send = (suffix, options = {}) => request(path + suffix, { base, token: hardwareToken, ...options });
+  const heartbeat = async () => {
+    const result = await send('/heartbeat', {
+      method: 'POST', data: { deviceId, status: 'online', reportedAt: new Date().toISOString() },
+    });
+    assert.equal(result.status, 200);
+  };
+  const poll = async () => {
+    const result = await send('/commands');
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    return result.body.items;
+  };
+  const ack = (commandId, status, failureReason) => send(`/commands/${commandId}/ack`, {
+    method: 'POST', data: { status, ...(failureReason && { failureReason }) },
+  });
+  const locate = async (copyId) => {
+    const result = await request(`/api/v1/copies/${copyId}/locate`, { method: 'POST' });
+    assert.equal(result.status, 202, JSON.stringify(result.body));
+    return result.body.commandId;
+  };
+  await heartbeat();
+  return { deviceId, heartbeat, poll, ack, locate, gate, restartBackend };
+}
+
+async function completeLedCommand(hardware, command) {
+  assert.equal((await hardware.ack(command.commandId, 'accepted')).status, 200);
+  assert.equal((await hardware.ack(command.commandId, 'completed')).status, 200);
+}
+
+const pulse = (token, sectionId) => request(`/api/v1/admin/sections/${sectionId}/led`, {
+  method: 'POST', token, data: { state: 'on', durationMs: 10_000 },
+});
+
+test('LED lifecycle simulator applies 30s, removal plus 120s, and return plus 10s without replay or revival', () => {
+  const controller = simulatedLed();
+  const epoch = Date.parse('2026-12-12T12:00:00.000Z');
+  const on = { commandId: randomUUID(), payload: { mode: 'locate_lease', generation: 1, durationMs: 30_000 } };
+  const update = (revision, seconds) => ({ payload: { mode: 'locate_deadline', targetCommandId: on.commandId,
+    generation: 1, revision, offAt: new Date(epoch + seconds * 1000).toISOString() } });
+  assert.equal(controller.apply(on, epoch), true);
+  assert.equal(controller.apply(on, epoch + 10_000), false);
+  assert.equal(controller.apply(update(1, 140), epoch + 21_000, false), false);
+  assert.equal(controller.apply(update(1, 140), epoch + 29_999), true);
+  assert.equal(controller.illuminated(epoch + 139_999), true);
+  assert.equal(controller.illuminated(epoch + 140_000), false);
+  assert.equal(controller.apply(update(2, 150), epoch + 140_001), false);
+
+  const shorter = simulatedLed();
+  assert.equal(shorter.apply(on, epoch), true);
+  assert.equal(shorter.apply(update(1, 140), epoch + 20_000), true);
+  assert.equal(shorter.apply(update(2, 145), epoch + 136_000), true);
+  assert.equal(shorter.apply(update(1, 220), epoch + 137_000), false);
+  assert.equal(shorter.illuminated(epoch + 144_999), true);
+  assert.equal(shorter.illuminated(epoch + 145_000), false);
+
+  const disconnected = simulatedLed();
+  assert.equal(disconnected.apply(on, epoch), true);
+  assert.equal(disconnected.illuminated(epoch + 29_999), true);
+  assert.equal(disconnected.illuminated(epoch + 30_000), false);
+  assert.equal(disconnected.apply(update(1, 140), epoch + 30_001), false);
+  const restarted = simulatedLed(disconnected.persisted);
+  assert.equal(restarted.illuminated(epoch + 30_002), false);
+  assert.equal(restarted.apply(on, epoch + 30_003), false);
+});
+
+test('LED lifecycle extends a located pending loan, then releases once on confirmation despite preparation failure', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { hardware: scale, copies: [copy] } = await eventSection(t, token, sectionId, [170]);
+  const hardware = await leaseHardware(t, sectionId);
+  assert.deepEqual(await hardware.poll(), []);
+  const onId = await hardware.locate(copy.copyId);
+  assert.equal(await hardware.locate(copy.copyId), onId);
+  const before = await snapshotApplicationRows(guard);
+  const [on] = await hardware.poll();
+  assert.deepEqual(on.payload, { state: 'on', mode: 'locate_lease', copyId: copy.copyId, generation: 1, durationMs: 30000 });
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await completeLedCommand(hardware, on);
+  assertError(await pulse(token, sectionId), 409, 'LED_COMMAND_IN_PROGRESS');
+  assertError(await retire(token, hardware.deviceId), 409, 'LED_COMMAND_IN_PROGRESS');
+  const removal = await eventRead(scale, 0);
+  assert.equal(removal.outcome, 'resolved');
+  const observed = await prisma.weightReading.findUnique({ where: { readingId: removal.readingId } });
+  const replay = await scale.read(0, { readingId: observed.deviceMessageId, sequence: Number(observed.sequence),
+    measuredAt: observed.measuredAt.toISOString() });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.body.readingId, observed.readingId);
+  const event = await prisma.weightEvent.findUnique({ where: { weightEventId: removal.weightEventId } });
+  const loan = await prisma.borrowing.findFirstOrThrow({ where: { copyId: copy.copyId } });
+  await hardware.heartbeat();
+  await hardware.heartbeat();
+  const [pending] = await hardware.poll();
+  assert.deepEqual(pending.payload, { mode: 'locate_deadline', targetCommandId: onId,
+    generation: 1, revision: 1, offAt: new Date(event.resolvedAt.getTime() + 120_000).toISOString() });
+  await completeLedCommand(hardware, pending);
+  await hardware.heartbeat();
+  assert.deepEqual(await hardware.poll(), []);
+  assert.equal((await prisma.borrowing.findUnique({ where: { borrowingId: loan.borrowingId } })).lifecycleStatus, 'awaiting_borrower_name');
+  const confirm = () => request(`/api/v1/borrowings/${loan.borrowingId}/confirm`, {
+    method: 'POST', data: { borrowerName: 'LED lifecycle fixture' },
+  });
+  await prisma.$executeRaw`ALTER TABLE device_commands ADD CONSTRAINT fixture_no_release CHECK (payload->>'mode' IS DISTINCT FROM 'locate_release')`;
+  try {
+    assert.equal((await confirm()).status, 200);
+    await hardware.heartbeat();
+    assert.deepEqual(await hardware.poll(), []);
+    assert.equal((await prisma.borrowing.findUnique({ where: { borrowingId: loan.borrowingId } })).lifecycleStatus, 'borrowed');
+  } finally {
+    await prisma.$executeRaw`ALTER TABLE device_commands DROP CONSTRAINT fixture_no_release`;
+  }
+  await hardware.restartBackend();
+  await hardware.heartbeat();
+  assert.equal((await confirm()).status, 200);
+  await hardware.heartbeat();
+  const [off] = await hardware.poll();
+  assert.deepEqual(off.payload, { state: 'off', mode: 'locate_release', targetCommandId: onId, generation: 1, revision: 2 });
+  await completeLedCommand(hardware, off);
+  assert.equal((await hardware.ack(off.commandId, 'completed')).status, 200);
+  await hardware.heartbeat();
+  assert.deepEqual(await hardware.poll(), []);
+  assert.equal(await prisma.deviceCommand.count({ where: { deviceId: hardware.deviceId } }), 3);
+  assert.equal((await pulse(token, sectionId)).status, 202);
+  assert.deepEqual((await hardware.poll())[0].payload, { state: 'on', durationMs: 10_000 });
+});
+
+test('LED lifecycle delivers an overdue unconfirmed-return deadline and protects a newer Locate', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { hardware: scale, copies: [copy, other] } = await eventSection(t, token, sectionId, [170, 260]);
+  const hardware = await leaseHardware(t, sectionId);
+  const onId = await hardware.locate(copy.copyId);
+  const [on] = await hardware.poll();
+  await completeLedCommand(hardware, on);
+  const simulator = simulatedLed();
+  const appliedAt = Date.now();
+  assert.equal(simulator.apply(on, appliedAt), true);
+  assert.equal((await eventRead(scale, 260)).outcome, 'resolved');
+  await hardware.heartbeat();
+  const [pending] = await hardware.poll();
+  assert.equal(simulator.apply(pending, Date.now()), true);
+  await completeLedCommand(hardware, pending);
+  const returned = await eventRead(scale, 430);
+  assert.equal(returned.outcome, 'resolved');
+  const event = await prisma.weightEvent.findUnique({ where: { weightEventId: returned.weightEventId } });
+  const due = event.resolvedAt.getTime() + 10_000;
+  await prisma.$executeRaw`ALTER TABLE device_commands ADD CONSTRAINT fixture_no_terminal CHECK ((payload->>'revision') IS DISTINCT FROM '2')`;
+  try {
+    await hardware.heartbeat();
+    assert.deepEqual(await hardware.poll(), []);
+    assert.equal((await prisma.borrowing.findFirstOrThrow({ where: { copyId: copy.copyId } })).lifecycleStatus, 'returned_unconfirmed');
+  } finally {
+    await prisma.$executeRaw`ALTER TABLE device_commands DROP CONSTRAINT fixture_no_terminal`;
+  }
+  await delay(Math.max(0, due + 50 - Date.now()));
+  await hardware.heartbeat();
+  const [terminal] = await hardware.poll();
+  assert.deepEqual(terminal.payload, { mode: 'locate_deadline', targetCommandId: onId, generation: 1, revision: 2,
+    offAt: new Date(due).toISOString() });
+  assert.equal(terminal.expiresAt, new Date(due + 30_000).toISOString());
+  assert.equal(simulator.apply(terminal, Date.now()), true);
+  assert.equal(simulator.illuminated(Date.now()), false);
+  assert.equal((await prisma.borrowing.findFirstOrThrow({ where: { copyId: copy.copyId } })).lifecycleStatus, 'returned_unconfirmed');
+  const nextId = await hardware.locate(other.copyId);
+  const [next] = await hardware.poll();
+  assert.equal(next.commandId, nextId);
+  assert.equal(next.payload.generation, 2);
+  assert.equal(simulator.apply(next, Date.now()), true);
+  assert.equal(simulator.apply(on, Date.now()), false);
+  assert.equal(simulator.apply(terminal, Date.now()), false);
+  assert.equal(simulator.illuminated(Date.now()), true);
+  assert.equal((await hardware.ack(terminal.commandId, 'accepted')).body.error.code, 'COMMAND_STATE_CONFLICT');
+  assert.deepEqual((await hardware.poll()).map(({ commandId }) => commandId), [nextId]);
+  const sameCopyNew = await hardware.locate(copy.copyId);
+  assert.notEqual(sameCopyNew, onId);
+  assert.equal((await hardware.poll())[0].payload.generation, 3);
+});
+
+test('LED lifecycle never renews an unused timer or resets generations after delivery expiry', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { copies: [copy] } = await eventSection(t, token, sectionId, [170]);
+  const hardware = await leaseHardware(t, sectionId);
+  const firstId = await hardware.locate(copy.copyId);
+  const [first] = await hardware.poll();
+  const simulated = simulatedLed();
+  const at = Date.now();
+  assert.equal(simulated.apply(first, at), true);
+  await completeLedCommand(hardware, first);
+  assert.equal(await hardware.locate(copy.copyId), firstId);
+  await hardware.heartbeat();
+  assert.equal(simulated.illuminated(at + 30_000), false);
+  assert.equal(await prisma.borrowing.count(), 0);
+  assert.equal(await prisma.deviceCommand.count({ where: { deviceId: hardware.deviceId } }), 1);
+  const completedAt = new Date(Date.now() - 31_000);
+  await prisma.deviceCommand.update({ where: { commandId: firstId }, data: {
+    issuedAt: new Date(completedAt.getTime() - 1000), acceptedAt: completedAt, completedAt,
+    expiresAt: new Date(completedAt.getTime() + 29_000),
+  } });
+  const secondId = await hardware.locate(copy.copyId);
+  assert.equal((await hardware.poll())[0].payload.generation, 2);
+  const expiry = new Date(Date.now() - 10);
+  await prisma.deviceCommand.update({ where: { commandId: secondId }, data: {
+    issuedAt: new Date(expiry.getTime() - 30_000), expiresAt: expiry,
+  } });
+  assert.equal((await hardware.ack(secondId, 'accepted')).body.error.code, 'COMMAND_EXPIRED');
+  assert.equal((await hardware.ack(secondId, 'expired')).status, 200);
+  assert.deepEqual(await hardware.poll(), []);
+  await hardware.locate(copy.copyId);
+  assert.equal((await hardware.poll())[0].payload.generation, 3);
+});
+
+test('LED lifecycle ignores unacknowledged Locate and borrowing without Locate and gates legacy hardware explicitly', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { hardware: scale, copies: [copy, other] } = await eventSection(t, token, sectionId, [170, 260]);
+  const hardware = await leaseHardware(t, sectionId);
+  hardware.gate(JSON.stringify([hardware.deviceId, randomUUID()]));
+  const legacyId = await hardware.locate(copy.copyId);
+  assert.deepEqual((await hardware.poll())[0].payload, { state: 'on', durationMs: 10000 });
+  hardware.gate();
+  const conflict = await request(`/api/v1/copies/${copy.copyId}/locate`, { method: 'POST' });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error.code, 'LED_COMMAND_IN_PROGRESS');
+  const expiredAt = new Date(Date.now() - 5);
+  await prisma.deviceCommand.update({ where: { commandId: legacyId },
+    data: { issuedAt: new Date(expiredAt.getTime() - 30_000), expiresAt: expiredAt } });
+  assert.equal((await hardware.ack(legacyId, 'expired')).status, 200);
+  const unacknowledged = await hardware.locate(copy.copyId);
+  assert.equal((await eventRead(scale, 260)).outcome, 'resolved');
+  await hardware.heartbeat();
+  assert.equal(await prisma.deviceCommand.count({ where: { deviceId: hardware.deviceId } }), 2);
+  await completeLedCommand(hardware, { commandId: unacknowledged });
+  await hardware.heartbeat();
+  assert.deepEqual(await hardware.poll(), []);
+  assert.equal((await eventRead(scale, 0)).outcome, 'resolved');
+  const loan = await prisma.borrowing.findFirstOrThrow({ where: { copyId: other.copyId } });
+  assert.equal((await request(`/api/v1/borrowings/${loan.borrowingId}/confirm`, {
+    method: 'POST', data: { borrowerName: 'Borrowing without Locate' },
+  })).status, 200);
+  await hardware.heartbeat();
+  assert.equal(await prisma.deviceCommand.count({ where: { deviceId: hardware.deviceId } }), 2);
 });

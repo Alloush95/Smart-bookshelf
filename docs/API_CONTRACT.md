@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 is partially complete. The backend implements 51 versioned routes plus the unversioned health check. Early LED OFF remains blocked.
+**Status:** The backend implements 51 versioned routes plus the unversioned health check. Automatic LED lifecycle management is gated to explicitly upgraded logical LEDs. Real Arduino integration is pending.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -489,7 +489,7 @@ For the provisional location read, `sectionId` is the recorded assigned section 
 }
 ```
 
-`POST /copies/{copyId}/locate` returns `202 Accepted` with `{ "commandId": "33333333-3333-4333-8333-333333333333", "status": "queued" }`.
+`POST /copies/{copyId}/locate` is bodyless and returns `202 Accepted` with `{ "commandId": "33333333-3333-4333-8333-333333333333", "status": "queued" }`. This is a command receipt, including when a retry reuses an existing command.
 
 ### Phase 3 Locate implementation
 
@@ -497,7 +497,7 @@ For the provisional location read, `sectionId` is the recorded assigned section 
 
 `POST /api/v1/admin/sections/{sectionId}/led` requires a Section UUID, administrator Bearer authentication, uncompressed UTF-8 JSON up to 8 KiB, and no query parameters. The exact accepted request is `{"state":"on","durationMs":10000}`. Success returns `202 Accepted` and `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. The previously proposed `POST /api/v1/sections/{sectionId}/led` was never implemented. Use `POST /api/v1/admin/sections/{sectionId}/led` for the implemented timed ON pulse.
 
-The existing controller protocol supports this timed pulse with a 30-second command lifetime. It has no safely acknowledged early cancellation or OFF operation. Unsupported payloads yield `400 VALIDATION_ERROR`. Invalid administrator credentials yield `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge. Missing sections yield `404 SECTION_NOT_FOUND`. Missing or unhealthy LED assignments yield `409 LED_NOT_ASSIGNED` or `409 LED_UNAVAILABLE`. An accepted or incompatible outstanding command yields `409 LED_COMMAND_IN_PROGRESS`. An equivalent queued pulse reuses its command ID without extending the deadline or writing another audit. The body limit yields `413 PAYLOAD_TOO_LARGE`, contention yields `503 SERVICE_UNAVAILABLE`, and unexpected failures yield `500 INTERNAL_ERROR`.
+The controller protocol supports this timed pulse with a 30-second command lifetime. Unsupported maintenance payloads yield `400 VALIDATION_ERROR`. Invalid administrator credentials yield `401 ADMIN_AUTH_REQUIRED` with a Bearer challenge. Missing sections yield `404 SECTION_NOT_FOUND`. Missing or unhealthy LED assignments yield `409 LED_NOT_ASSIGNED` or `409 LED_UNAVAILABLE`. An incompatible outstanding command or potentially illuminated Locate lease yields `409 LED_COMMAND_IN_PROGRESS`. An equivalent queued maintenance pulse reuses its command ID without extending the deadline or writing another audit. The body limit yields `413 PAYLOAD_TOO_LARGE`, contention yields `503 SERVICE_UNAVAILABLE`, and unexpected failures yield `500 INTERNAL_ERROR`.
 
 The administrator, section hierarchy and selected device are locked before preparing a command. A new pulse commits with a `device_command.create` audit snapshot. Polling and acknowledgement retain the existing payload and state machine. HTTP acceptance provides no proof of illumination or shutoff. Responses use `Cache-Control: no-store`. No SSE is emitted. Refresh relevant REST views after success.
 
@@ -514,7 +514,39 @@ POST /api/v1/copies/11111111-1111-4111-8111-111111111111/locate
 }
 ```
 
-The backend persists a `set_led` command for the section's LED with `{"state":"on","durationMs":10000}` and server-issued timestamps. A command expires 30 seconds after issuance. Those timing values and the eligibility policy are provisional pending team confirmation. The backend serializes Locate decisions for the same LED. If its sole outstanding command is an equivalent unexpired queued command, the response reuses that ID and leaves expiry unchanged, including when a different copy in the same section triggered the request. An accepted or incompatible unexpired command yields a conflict. Commands past their deadline and completed commands stay in history and do not block a new request.
+For legacy LEDs, the backend persists a `set_led` command with `{"state":"on","durationMs":10000}` and a 30-second delivery lifetime. A sole equivalent queued command is reused without extending its deadline, even when requested for another copy in that section. An accepted or incompatible unexpired command yields a conflict. Upgraded LEDs use the copy-specific lifecycle below.
+
+### Upgraded Locate LED lifecycle
+
+Set `SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS` to a JSON array of distinct logical LED UUIDs. An unset, empty or invalid list enables no leases. Every configured UUID must belong to a provisioned controller in `SMART_BOOKSHELF_DEVICE_CONTROLLERS`, and the selected device must be a non-retired LED. Case is normalized. Heartbeat health and the optional firmware version are not capability evidence. Cut over only after qualified firmware is installed and verified on the listed LEDs and legacy operations have drained. To revert a device, let lease activity drain before removing it from the list.
+
+Locate uses the unchanged response and creates a 30-second delivery window. A retry can reuse a live lease for the same copy without extending any deadline, provided no borrowing has intervened. Another copy, or the same copy after an intervening borrowing, receives a newer positive safe-integer generation. Generation allocation considers completed and expired ON commands. Maintenance remains the separate 10-second pulse with exclusive ownership. A queued legacy ON prevents upgrading that operation. Device retirement and maintenance also account for leases that may still be illuminated after ON completion.
+
+Polling remains read-only. The heartbeat request and success response remain unchanged. After a successful online heartbeat, the backend independently prepares commands from committed borrowing evidence. The qualifying borrowing is the first verified removal of the exact copy, from its original section, with a matching removal association. Its reading must have been measured and received after the ON completion acknowledgement, and its resolved removal must occur inside the initial lease window. Ambiguous or unacknowledged activity falls back to the local timer. Only the newest generation and its highest prepared revision are eligible for delivery.
+
+The existing `set_led` envelope carries these exact wire payloads:
+
+```json
+{"state":"on","mode":"locate_lease","copyId":"11111111-1111-4111-8111-111111111111","generation":42,"durationMs":30000}
+```
+
+```json
+{"mode":"locate_deadline","targetCommandId":"22222222-2222-4222-8222-222222222222","generation":42,"revision":1,"offAt":"2026-12-12T12:02:20.000Z"}
+```
+
+```json
+{"mode":"locate_deadline","targetCommandId":"22222222-2222-4222-8222-222222222222","generation":42,"revision":2,"offAt":"2026-12-12T12:00:55.000Z"}
+```
+
+```json
+{"state":"off","mode":"locate_release","targetCommandId":"22222222-2222-4222-8222-222222222222","generation":42,"revision":2}
+```
+
+Revision 0 is the ON command. Its local monotonic timer starts at GPIO application and runs for 30 seconds. Revision 1 replaces that deadline with resolved removal time plus 120 seconds. Revision 1 expires at its absolute `offAt`. Revision 2 is exactly one terminal decision: a confirmed borrowing requests immediate release and expires 30 seconds after confirmation; a verified unconfirmed return sets `offAt` to resolved return time plus 10 seconds and is deliverable until `offAt + 30 seconds`. An overdue terminal update turns OFF a still-active matching lease immediately. An expired or superseded lease is never revived. Retries reuse persisted deadlines and revision slots. Unassociated borrowing creates no LED action.
+
+Acknowledgement still accepts `{"status":"accepted"}`, `{"status":"completed"}`, `{"status":"expired"}`, or `{"status":"failed","failureReason":"superseded"}`, with the existing validation, response and error codes. Lease commands require acceptance before actuation, completion or failure, and expire at the exact delivery boundary. For lease profiles, completion reports ON application, deadline installation or overdue shutoff, or immediate OFF, respectively. A superseded first acceptance yields `409 COMMAND_STATE_CONFLICT`. Accepted and terminal retries do not renew delivery. Maintenance retains its original completion-duration checks. Local fallback without an appropriate acknowledgement provides no physical OFF confirmation.
+
+Upgraded firmware heartbeats and polls every 1–2 seconds while a lease is active. It must serialize actuation, persist its generation high-water mark, boot OFF, and reject older generations or revisions before changing GPIO. Deadline updates require trustworthy UTC conversion to a monotonic timer. An uncertain clock, disconnection, missed deadline, or unacknowledged ON falls back to the installed timer. Debug and simulate the protocol before Arduino rollout. Borrowing and return transactions and their SSE stay independent of LED preparation.
 
 | HTTP status | Error code | Meaning |
 |---|---|---|
@@ -802,7 +834,7 @@ Authorization: Bearer <provisioned-controller-token>
 }
 ```
 
-An eligible empty queue returns `200 OK` with `{"items":[]}`. The server returns at most 20 eligible commands, ordered by `issuedAt`, then `commandId`, both ascending. A command must target the authorized non-retired LED and its current section, be queued, and have an expiry strictly after server time. This step supports only the current Locate payload shown above. Other payloads and non-queued lifecycle states are excluded. As with Locate, missing or stale heartbeat contact, a recorded offline state, or an error report blocks delivery until a fresh online heartbeat. Polling does not refresh health.
+An eligible empty queue returns `200 OK` with `{"items":[]}`. The server returns at most 20 eligible legacy pulses, ordered by `issuedAt`, then `commandId`, both ascending. An upgraded controller can receive the newest applicable lease command when there is no queued legacy pulse. All commands must target the authorized non-retired LED and its current section, be queued, and have an expiry strictly after server time. Missing or stale heartbeat contact, a recorded offline state, or an error report blocks delivery until a fresh online heartbeat. Polling does not refresh health.
 
 The proposed interval is 1–2 seconds. On network failure or `503`, retry with backoff and jitter. A repeated or concurrent poll can return the same queued `commandId` until acknowledgement or expiry. Firmware must deduplicate by command ID, honor the expiry, and avoid restarting the LED timer on duplicate delivery. This GET neither acknowledges a command nor extends its deadline. Retrieval confirms neither receipt nor execution. Report lifecycle transitions through the acknowledgement endpoint.
 
@@ -837,19 +869,21 @@ Send `{"status":"completed"}`, `{"status":"failed","failureReason":"LED executio
 {"commandId":"33333333-3333-4333-8333-333333333333","status":"accepted"}
 ```
 
+The following matrix applies to legacy timed pulses. Upgraded lease profiles use the lifecycle rules above.
+
 | Stored status | New transitions | Retry behavior |
 |---|---|---|
 | `queued` | `accepted` before the deadline with more than the LED duration remaining; `expired` at or after the deadline | Completion or failure requires acceptance first. |
 | `accepted` | `completed` from `acceptedAt + durationMs` until before the deadline; `failed` before the deadline; `expired` at or after the deadline | Retrying `accepted` succeeds only while more than the LED duration remains. It preserves `acceptedAt`. |
 | `completed`, `failed`, `expired` | None | Retrying the identical terminal outcome returns the original status even after the deadline. A failed retry must include the same trimmed reason. A different outcome, including a retry of acceptance, conflicts. |
 
-The existing Locate profile uses a 10-second LED duration and a 30-second command lifetime. The server checks time after acquiring the LED and command locks. At exactly `expiresAt`, a new execution-related acknowledgement is too late and `expired` is permitted. A rejected request leaves the command unchanged. An expired deadline makes queued work ineligible for polling and Locate conflict checks even when the row still has its earlier status. Acknowledgements use server-generated transition timestamps and preserve the original deadline.
+The legacy pulse profile uses a 10-second LED duration and a 30-second command lifetime. The server checks time after acquiring the LED and command locks. At exactly `expiresAt`, a new execution-related acknowledgement is too late and `expired` is permitted. A rejected request leaves the command unchanged. An expired deadline makes queued work ineligible for delivery even when the row still has its earlier status. Acknowledgements use server-generated transition timestamps and preserve the original deadline. See the upgraded Locate contract for lease delivery and status semantics.
 
-The first completion uses `durationMs` from the validated persisted command. Before `acceptedAt + durationMs` the server returns `409 COMMAND_COMPLETION_TOO_EARLY`. It may accept a failure immediately after acceptance. An identical terminal completion retry preserves the recorded result even after expiry.
+For a legacy pulse, the first completion uses `durationMs` from the validated persisted command. Before `acceptedAt + durationMs` the server returns `409 COMMAND_COMPLETION_TOO_EARLY`. It may accept a failure immediately after acceptance. An identical terminal completion retry preserves the recorded result even after expiry.
 
 Polling evaluates eligibility with PostgreSQL time. Locate and acknowledgement use the Node.js process clock. Synchronize backend and database clocks and verify deadline and heartbeat freshness boundaries before split-host deployment. Clock skew can otherwise make those endpoints disagree near a boundary.
 
-The workflow is online heartbeat → public Locate → authenticated poll → successful acceptance → execute and shut off on the local timer → report completion or failure. Before switching on, firmware must confirm acceptance and verify enough time remains for both the timed operation and the final acknowledgement. Network delay can consume that margin after a successful acceptance. Firmware owns output timing and deduplicates by `commandId` so retrying a lost response never restarts the timer. `completed` is a firmware report that the timed operation finished, including automatic shutdown. A late outcome can be rejected despite actual operation. Neither acknowledgement nor deadline rejection verifies current LED output or copy presence. Acknowledgement does not refresh heartbeat or change recorded connectivity. A valid completion or failure can still be recorded while recorded heartbeat health is offline or error.
+For legacy pulses, firmware confirms acceptance and verifies sufficient time remains for the operation and final acknowledgement before switching on. `completed` reports that the timed operation finished, including automatic shutdown. Firmware owns output timing and deduplicates by `commandId`. A late outcome can be rejected despite actual operation. Acknowledgements describe a controller report for the command, and the API exposes no live LED output or copy-presence claim. Acknowledgement does not refresh heartbeat or change recorded connectivity. A valid completion or failure can still be recorded while recorded heartbeat health is offline or error.
 
 | HTTP status | Error code | Meaning |
 |---|---|---|
