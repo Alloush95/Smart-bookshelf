@@ -1,6 +1,6 @@
 # Smart Bookshelf API Contract
 
-**Status:** Phase 6 Step 6.1. The backend implements 35 versioned routes plus the unversioned health check. Administrative device listing and logical registration are implemented. Device updates, reassignment, retirement, manual LED maintenance, and reconciliation completion remain proposed.
+**Status:** Phase 6 Step 6.2. The backend implements 36 versioned routes plus the unversioned health check. Administrative device listing, logical registration, and unused-device corrections are implemented. Retirement, manual LED maintenance, and reconciliation completion remain proposed.
 
 Implementation records current behavior. Team approval is still pending for provisional public inventory, borrowing, and hardware HTTP decisions. The administrator authentication design and backend-to-frontend SSE transport have been selected.
 
@@ -64,6 +64,7 @@ The table lists route-specific outcomes. The shared parser and unexpected failur
 | `POST /api/v1/admin/auth/logout` | Admin | — | — | 204, revokes the current session. Errors in section 7. |
 | `GET /api/v1/admin/devices` | Admin | `sectionId, type, lifecycle, limit, cursor` | — | 200 device page. Errors in section 7. |
 | `POST /api/v1/admin/devices` | Admin | — | Required JSON | 201 logical device. Errors in section 7. |
+| `PATCH /api/v1/admin/devices/{deviceId}` | Admin | — | Required JSON | 200 corrected logical device or valid no-op. Errors in section 7. |
 
 `GET /api/health` returns the following response without checking PostgreSQL.
 
@@ -305,7 +306,7 @@ All responses use `Cache-Control: no-store`. Standalone section creation and del
 }
 ```
 
-The original design leaves API boundaries and device mapping for team agreement. This operation requests reconciliation by setting the existing flag. Logical device registration uses its dedicated API. Device reassignment and retirement remain proposed. Reconciliation completion and baseline establishment require a later workflow. The hold provides no physical verification and does not shut down hardware.
+The original design leaves API boundaries and device mapping for team agreement. This operation requests reconciliation by setting the existing flag. Logical device registration and eligible corrections use the dedicated device APIs. Device retirement remains proposed. Reconciliation completion and baseline establishment require a later workflow. The hold provides no physical verification and does not shut down hardware.
 
 The transaction revalidates the administrator, then locks weight resolution, the Bookcase, Shelf, and Section in that order. Active registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` takes precedence over an already-held no-op. A transition commits with `section.update` audit snapshots and reason `manual_reconciliation_required`. An eligible section already on hold returns its current projection without another audit row. The audit evidence continues to block later shelf deletion under the historical-use rule.
 
@@ -784,7 +785,7 @@ The authentication, device, and inventory rows marked implemented are available.
 | `GET /admin/dashboard` | Admin token | Return inventory, device health, and borrowing summaries. |
 | `GET /admin/devices` | Admin token | Implemented. List registered devices and health. |
 | `POST /admin/devices` | Admin token | Implemented. Register a logical device in a section. |
-| `PATCH /admin/devices/{deviceId}` | Admin token | Proposed. Update or reassign a device. |
+| `PATCH /admin/devices/{deviceId}` | Admin token | Implemented. Correct or reassign an unused, unprovisioned device. |
 | `DELETE /admin/devices/{deviceId}` | Admin token | Proposed. Retire a device. |
 | `GET /admin/weight-events` | Admin token | Review unresolved and historical weight events; filter by `resolutionStatus`, `sectionId`, and time range. |
 | `GET /admin/weight-events/{weightEventId}` | Admin token | Review one weight event, its candidate combinations, readings, and resolution history. |
@@ -847,7 +848,7 @@ Example `201 Created` for a weight sensor. An LED uses the same fields with `typ
 }
 ```
 
-The target must belong to a valid two-section shelf. Active physical-copy registration blocks a device registration. PostgreSQL allows at most one active device of each type per section. Retired devices leave the active slot usable. Sensor registration sets the reconciliation flag and preserves measurements, baseline provenance, pending work, and inventory. LED registration preserves the weight and reconciliation state. Registration commits with a `device.create` audit snapshot. A sensor that changes the reconciliation flag also commits a `section.update` audit row. Future reassignment must preserve historical-use evidence on the original section.
+The target must belong to a valid two-section shelf. Active physical-copy registration blocks a device registration. PostgreSQL allows at most one active device of each type per section. Retired devices leave the active slot usable. Sensor registration sets the reconciliation flag and preserves measurements, baseline provenance, pending work, and inventory. LED registration preserves the weight and reconciliation state. Registration commits with a `device.create` audit snapshot. A sensor that changes the reconciliation flag also commits a `section.update` audit row. Device snapshots retain assignment history for shelf deletion checks.
 
 Logical registration generates a database UUID only. Hardware addresses are non-secret descriptive identifiers. Multiple logical devices can share a controller address, and neither hardware addresses nor sensor IDs are globally unique. Operators must separately map the new UUID to its controller in `SMART_BOOKSHELF_DEVICE_CONTROLLERS` and restart backend processes before using the hardware API. Agree on physical channel mapping and unique logical ownership during provisioning. Physical installation, heartbeat, calibration, and baseline reconciliation are separate steps. These routes expose no credentials and emit no SSE events. Refresh the device and inventory REST views after registering.
 
@@ -861,6 +862,47 @@ Logical registration generates a database UUID only. Hardware addresses are non-
 | 409 | `DEVICE_ASSIGNMENT_CONFLICT` | Active device of this type already occupies the section slot. |
 | 413 | `PAYLOAD_TOO_LARGE` | POST body exceeds 8 KiB. |
 | 503 | `SERVICE_UNAVAILABLE` | Temporary database or transaction failure. |
+| 500 | `INTERNAL_ERROR` | Unexpected failure, including audit insertion failure. |
+
+### Administrator device corrections and reassignment
+
+`PATCH /api/v1/admin/devices/{deviceId}` requires a Device UUID, `Authorization: Bearer <accessToken>`, and uncompressed UTF-8 `Content-Type: application/json` up to 8 KiB. Omit query parameters. All responses use `Cache-Control: no-store`. Supply at least one of `sectionId` (UUID), `hardwareAddress` (same trimmed 1–128 Unicode code-point limit as POST), and `sensorId` (same identifier syntax as POST for sensors, null only for LEDs). Omitted fields keep their values. Device type, health, retirement, credentials, weights, and audit data are server-owned.
+
+```json
+{ "sectionId": "55555555-5555-4555-8555-555555555555", "sensorId": "sensor-b" }
+```
+
+`200 OK` returns the existing device projection:
+
+```json
+{
+  "deviceId": "22222222-2222-4222-8222-222222222222",
+  "sectionId": "55555555-5555-4555-8555-555555555555",
+  "type": "weight_sensor",
+  "hardwareAddress": "arduino-01",
+  "sensorId": "sensor-b",
+  "status": "offline",
+  "effectiveStatus": "offline",
+  "lastSeenAt": null,
+  "retiredAt": null
+}
+```
+
+After authentication and request validation, precedence is missing device, invalid sensor field for its persisted type, retirement, then a valid unchanged request. A non-retired no-op returns 200 without auditing or requiring an effective-change eligibility check. For effective changes, used devices are rejected first, followed by unavailable provisioning state, provisioned UUIDs, missing sections, invalid shelf structure, active physical-copy registration, and finally the destination assignment conflict. The service revalidates the device and associations after locking. Contention may return 503 before an eligibility decision.
+
+An eligible device is recorded offline with null last contact, no readings or commands in any state, and no other device audit evidence of commissioning or use. Eligibility uses the same immutable startup snapshot as hardware authentication. Missing or invalid provisioning configuration makes effective corrections unavailable. This check covers the current backend instance only. Before reprovisioning, operators must verify previous hardware assignments are no longer in use and coordinate all running instances. Database inactivity provides no proof of physical history. Previously used devices require the future retirement-and-replacement workflow.
+
+Lock order is administrator, shared weight-resolution lock, affected Bookcases, Shelves, Sections, then Device. Each hierarchy level locks by ascending UUID. A busy Device lock returns 503 immediately because Locate can already hold that lock while waiting for a Section foreign-key reference. A changed request writes `device.update`. A sensor also places the source and destination on hold and writes `section.update` for actual transitions. Measurements, baselines, streams, and other history are preserved. LED corrections preserve weight state. Device snapshots retain original assignments for safe shelf deletion. Refresh device and inventory REST views after saving. No SSE notification is emitted.
+
+| HTTP | Error code | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Invalid path, query, JSON, encoding, or field. |
+| 401 | `ADMIN_AUTH_REQUIRED` | Absent or invalid administrator session. Includes `WWW-Authenticate: Bearer`. |
+| 404 | `DEVICE_NOT_FOUND`, `SECTION_NOT_FOUND` | Target device or required section is absent. |
+| 409 | `DEVICE_RETIRED`, `DEVICE_NOT_PRISTINE`, `DEVICE_PROVISIONED` | Device lifecycle, use evidence, or current controller scope blocks the change. |
+| 409 | `SHELF_STRUCTURE_INVALID`, `SECTION_REGISTRATION_ACTIVE`, `DEVICE_ASSIGNMENT_CONFLICT` | Invalid affected shelf, active registration, or occupied destination slot. |
+| 413 | `PAYLOAD_TOO_LARGE` | Body exceeds 8 KiB. |
+| 503 | `SERVICE_UNAVAILABLE` | Provisioning state unavailable, temporary database failure, or contention. |
 | 500 | `INTERNAL_ERROR` | Unexpected failure, including audit insertion failure. |
 
 ### Administrator authentication

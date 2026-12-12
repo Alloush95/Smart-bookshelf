@@ -15,9 +15,11 @@ const hardwareToken = randomBytes(32).toString('hex');
 const controllerConfig = (deviceIds) => JSON.stringify([{
   tokenDigest: createHash('sha256').update(hardwareToken).digest('hex'), deviceIds,
 }]);
-process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = controllerConfig([randomUUID()]);
+const provisionedFixtureId = randomUUID();
+process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = controllerConfig([provisionedFixtureId]);
 const { app } = await import('../../src/app.js');
 const { createDeviceRouter } = await import('../../src/routes/device.routes.js');
+const { createAdminAuthRouter } = await import('../../src/routes/admin-auth.routes.js');
 const { errorHandler } = await import('../../src/middleware/error-handler.js');
 const { captureReadingNumbers } = await import('../../src/services/weight-reading.service.js');
 const { prisma, disconnectDatabase } = await import('../../src/config/database.js');
@@ -80,6 +82,7 @@ async function request(path, { method = 'GET', token, data, raw, headers = {}, b
 
 const list = (token, query = '') => request(collection + query, { token });
 const post = (token, data, options) => request(collection, { method: 'POST', token, data, ...options });
+const patch = (token, id, data, options) => request(`${collection}/${id}`, { method: 'PATCH', token, data, ...options });
 const sensor = (sectionId, extra) => ({ sectionId, type: 'weight_sensor', hardwareAddress: 'controller-fixture', sensorId: 'scale-a', ...extra });
 const led = (sectionId, extra) => ({ sectionId, type: 'led', hardwareAddress: 'controller-fixture', ...extra });
 
@@ -110,13 +113,13 @@ function assertCreated(result, data) {
   return result.body;
 }
 
-async function waitForAdvisory(expected) {
+async function waitForLock(pattern, expected) {
   let count;
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const result = await guard.query(`
       SELECT count(*)::int AS count FROM pg_stat_activity
-      WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%pg_advisory_xact_lock(170024, 5)%'
-    `);
+      WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE $1
+    `, [pattern]);
     count = result.rows[0].count;
     if (count === expected) return;
     await delay(10);
@@ -131,9 +134,9 @@ async function runBehindAdvisory(first, second) {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(170024, 5)');
     pending.push(first());
-    await waitForAdvisory(1);
+    await waitForLock('%pg_advisory_xact_lock(170024, 5)%', 1);
     pending.push(second());
-    await waitForAdvisory(2);
+    await waitForLock('%pg_advisory_xact_lock(170024, 5)%', 2);
     await client.query('COMMIT');
   } finally {
     await client.end();
@@ -415,4 +418,248 @@ test('a registered logical device needs separate operator scope before existing 
   const section = await prisma.section.findUniqueOrThrow({ where: { sectionId } });
   assert.equal(section.requiresReconciliation, true);
   assert.equal(section.baselineReadingId, null);
+});
+
+test('sensor reassignment reconciles both sections and audits only actual persisted changes', async () => {
+  const { adminId, token } = await actor();
+  const source = await fixture();
+  const target = await fixture();
+  await retiredSensor(source.sectionId);
+  await retiredSensor(target.sectionId);
+  const device = await prisma.device.create({ data: sensor(source.sectionId) });
+  const input = { sectionId: target.sectionId, sensorId: 'scale-b' };
+  const before = await snapshotApplicationRows(guard);
+  const result = await patch(token, device.deviceId, input);
+  const expected = { ...device, ...input };
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(result.body, { ...expected, effectiveStatus: 'offline' });
+  assert.deepEqual((await patch(token, device.deviceId, input)).body, result.body);
+  const audits = await prisma.auditLog.findMany();
+  assert.equal(audits.length, 3);
+  const changed = audits.find((entry) => entry.action === 'device.update');
+  assert.equal(changed.adminId, adminId);
+  assert.equal(changed.entityId, device.deviceId);
+  assert.deepEqual(changed.previousData, device);
+  assert.deepEqual(changed.newData, expected);
+  const transitions = audits.filter((entry) => entry.action === 'section.update');
+  assert.deepEqual(transitions.map(({ entityId }) => entityId).sort(), [source.sectionId, target.sectionId].sort());
+  for (const audit of transitions) {
+    assert.equal(audit.adminId, adminId);
+    assert.equal(audit.reason, 'weight_sensor_corrected');
+    assert.equal(audit.previousData.requiresReconciliation, false);
+    assert.deepEqual(audit.newData, { ...audit.previousData, requiresReconciliation: true });
+  }
+  const after = await snapshotApplicationRows(guard);
+  for (const table of Object.keys(before)) {
+    if (!['sections', 'devices', 'audit_logs'].includes(table)) assert.deepEqual(after[table], before[table], table);
+  }
+  assert.deepEqual(after.sections.map((entry) => JSON.parse(entry)), before.sections.map((entry) => {
+    const row = JSON.parse(entry);
+    return [source.sectionId, target.sectionId].includes(row.section_id) ? { ...row, requires_reconciliation: true } : row;
+  }));
+  const address = await patch(token, device.deviceId, { hardwareAddress: '  corrected-controller  ' });
+  assert.equal(address.status, 200);
+  assert.deepEqual(address.body, { ...result.body, hardwareAddress: 'corrected-controller' });
+  assert.equal(await prisma.auditLog.count({ where: { entityType: 'section' } }), 2);
+});
+
+test('LED moves preserve weight state and retain audit evidence on the original shelf after the device moves away', async () => {
+  const { token } = await actor();
+  const source = await fixture();
+  const target = await fixture();
+  await retiredSensor(target.sectionId);
+  const device = await prisma.device.create({ data: led(source.sectionId) });
+  const before = await snapshotApplicationRows(guard);
+  const stream = await openEventStream(origin);
+  try {
+    await assertEventHandshake(stream);
+    const deletedPath = `/api/v1/shelves/${source.shelfId}`;
+    const [result, blocked] = await runBehindAdvisory(
+      () => patch(token, device.deviceId, { sectionId: target.sectionId, sensorId: null }),
+      async () => request(deletedPath, { method: 'DELETE', token: (await actor()).token }),
+    );
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, { ...device, sectionId: target.sectionId, effectiveStatus: 'offline' });
+    assertError(blocked, 409, 'SHELF_NOT_PRISTINE');
+    assert.equal(await prisma.device.count({ where: { sectionId: source.sectionId } }), 0);
+    const after = await snapshotApplicationRows(guard);
+    assert.deepEqual(after.sections, before.sections);
+    assert.deepEqual(after.weight_readings, before.weight_readings);
+    assert.equal(await prisma.auditLog.count({ where: { action: 'section.update' } }), 0);
+    const marker = { borrowingId: randomUUID(), copyId: randomUUID(), weightEventId: randomUUID() };
+    publishBorrowingPending(marker);
+    assert.deepEqual(await readPendingEvent(stream), marker);
+  } finally {
+    stream.close();
+  }
+});
+
+test('PATCH enforces authentication, allowed fields, device type and retirement before any no-op', async () => {
+  const { token } = await actor();
+  const expired = await actor('expired');
+  const revoked = await actor('revoked');
+  const { sectionId } = await fixture();
+  const device = await prisma.device.create({ data: sensor(sectionId) });
+  const retired = await prisma.device.create({ data: { ...sensor(sectionId), retiredAt: new Date() } });
+  const light = await prisma.device.create({ data: led(sectionId) });
+  for (const denied of [null, expired.token, revoked.token, hardwareToken]) {
+    assertError(await patch(denied, device.deviceId, undefined, { raw: 'x'.repeat(8193) }), 401, 'ADMIN_AUTH_REQUIRED');
+  }
+  for (const data of [{}, [], { sectionId: 'invalid' }, { sensorId: null }, { sensorId: false }, { sensorId: ' wrong' },
+    { hardwareAddress: 'x\u202ey' }, { hardwareAddress: '📚'.repeat(129) },
+    ...['deviceId', 'type', 'status', 'effectiveStatus', 'retiredAt', 'lastSeenAt', 'adminId', 'token', 'reason', 'weightGrams']
+      .map((field) => ({ [field]: 'unsupported' })),
+  ]) assertError(await patch(token, device.deviceId, data), 400, 'VALIDATION_ERROR');
+  assertError(await patch(token, light.deviceId, { sensorId: 'scale-a' }), 400, 'VALIDATION_ERROR');
+  assertError(await patch(token, '%ZZ', { hardwareAddress: 'fixture' }), 400, 'VALIDATION_ERROR');
+  assertError(await patch(token, device.deviceId + '?x=1', { hardwareAddress: 'fixture' }), 400, 'VALIDATION_ERROR');
+  assertError(await patch(token, device.deviceId, undefined, { raw: '{"sensorId":' }), 400, 'VALIDATION_ERROR');
+  assertError(await patch(token, device.deviceId, undefined, { raw: 'x'.repeat(8193) }), 413, 'PAYLOAD_TOO_LARGE');
+  assertError(await patch(token, randomUUID(), { hardwareAddress: 'fixture' }), 404, 'DEVICE_NOT_FOUND');
+  assertError(await patch(token, retired.deviceId, { hardwareAddress: retired.hardwareAddress }), 409, 'DEVICE_RETIRED');
+  assert.equal(await prisma.auditLog.count(), 0);
+});
+
+test('recorded contact, any reading or command, and commissioning audit evidence block effective corrections', async () => {
+  const { adminId, token } = await actor();
+  const now = new Date();
+  for (const evidence of ['status', 'contact', 'ignored', 'review_required', 'command', 'audit']) {
+    const { sectionId } = await fixture();
+    const data = evidence === 'command' ? led(sectionId) : sensor(sectionId);
+    const device = await prisma.device.create({ data: { ...data,
+      ...(evidence === 'status' && { status: 'error' }),
+      ...(evidence === 'contact' && { lastSeenAt: now }),
+    } });
+    const { deviceId } = device;
+    if (['ignored', 'review_required'].includes(evidence)) {
+      await prisma.weightReading.create({ data: {
+        deviceId, sectionId, sensorId: 'scale-a', sequence: 1n, deviceMessageId: 'use-fixture',
+        weightGrams: 0, stable: evidence !== 'ignored', measuredAt: now, receivedAt: now, processingStatus: evidence,
+      } });
+    }
+    if (evidence === 'command') {
+      await prisma.deviceCommand.create({ data: {
+        deviceId, sectionId, type: 'set_led', payload: { state: 'on', durationMs: 10000 }, status: 'expired',
+        issuedAt: now, expiresAt: new Date(now.getTime() + 30000), expiredAt: new Date(now.getTime() + 30000),
+      } });
+    }
+    if (evidence === 'audit') await prisma.auditLog.create({ data: {
+      adminId, action: 'device.update', entityType: 'device', entityId: deviceId, previousData: { lastSeenAt: now.toISOString() },
+    } });
+    const noOp = await patch(token, deviceId, { hardwareAddress: device.hardwareAddress });
+    assert.equal(noOp.status, 200);
+    const before = await snapshotApplicationRows(guard);
+    assertError(await patch(token, deviceId, { hardwareAddress: 'changed-address' }), 409, 'DEVICE_NOT_PRISTINE');
+    assert.deepEqual(await snapshotApplicationRows(guard), before);
+  }
+});
+
+test('PATCH uses immutable authenticator membership and fails closed under unavailable provisioning', async () => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const provisioned = await prisma.device.create({ data: { ...sensor(sectionId), deviceId: provisionedFixtureId } });
+  const unused = await prisma.device.create({ data: led(sectionId) });
+  const startup = process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS;
+  try {
+    process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = controllerConfig([unused.deviceId]);
+    assertError(await patch(token, provisioned.deviceId, { hardwareAddress: 'new-address' }), 409, 'DEVICE_PROVISIONED');
+    assert.equal((await patch(token, provisioned.deviceId, { hardwareAddress: provisioned.hardwareAddress })).status, 200);
+    assert.equal((await patch(token, unused.deviceId, { hardwareAddress: 'new-address' })).status, 200);
+  } finally {
+    process.env.SMART_BOOKSHELF_DEVICE_CONTROLLERS = startup;
+  }
+  const testApp = express();
+  const hardware = createDeviceRouter('invalid startup configuration');
+  testApp.use('/api/v1/admin', createAdminAuthRouter(hardware.isDeviceProvisioned));
+  testApp.use('/api/v1/devices', hardware);
+  testApp.use(errorHandler);
+  const listener = testApp.listen(0, '127.0.0.1');
+  try {
+    await once(listener, 'listening');
+    const base = `http://127.0.0.1:${listener.address().port}`;
+    assertError(await patch(token, unused.deviceId, { hardwareAddress: 'another-address' }, { base }), 503, 'SERVICE_UNAVAILABLE');
+    assert.equal((await patch(token, unused.deviceId, { hardwareAddress: 'new-address' }, { base })).status, 200);
+    assert.equal((await request(`/api/v1/devices/${unused.deviceId}/heartbeat`, {
+      method: 'POST', token: hardwareToken, base, data: { deviceId: unused.deviceId, status: 'online', reportedAt: new Date().toISOString() },
+    })).status, 503);
+  } finally {
+    await new Promise((resolve) => listener.close(resolve));
+  }
+  assert.equal(await prisma.auditLog.count(), 1);
+});
+
+test('PATCH protects both shelves and registration states, serializes assignment and rolls back audit failures', async () => {
+  const first = await actor();
+  const second = await actor();
+  const source = await fixture();
+  const target = await fixture();
+  const incomplete = await fixture(false);
+  await retiredSensor(target.sectionId);
+  const device = await prisma.device.create({ data: sensor(source.sectionId) });
+  const incompleteDevice = await prisma.device.create({ data: led(incomplete.sectionId) });
+  assertError(await patch(first.token, incompleteDevice.deviceId, { sectionId: target.sectionId }), 409, 'SHELF_STRUCTURE_INVALID');
+  assertError(await patch(first.token, device.deviceId, { sectionId: incomplete.sectionId }), 409, 'SHELF_STRUCTURE_INVALID');
+  assertError(await patch(first.token, device.deviceId, { sectionId: randomUUID() }), 404, 'SECTION_NOT_FOUND');
+  const book = await prisma.book.create({ data: { title: 'Active correction fixture', author: 'Fixture author' } });
+  for (const sectionId of [source.sectionId, target.sectionId]) {
+    const { registrationId } = await prisma.registrationSession.create({ data: {
+      sectionId, adminId: first.adminId, bookId: book.bookId,
+    } });
+    assertError(await patch(first.token, device.deviceId, { sectionId: target.sectionId }), 409, 'SECTION_REGISTRATION_ACTIVE');
+    await prisma.registrationSession.delete({ where: { registrationId } });
+  }
+  const before = await snapshotApplicationRows(guard);
+  await prisma.$executeRaw`ALTER TABLE audit_logs ADD CONSTRAINT device_fixture_reject_hold CHECK (action <> 'section.update')`;
+  try {
+    assertError(await patch(first.token, device.deviceId, { sectionId: target.sectionId }), 500, 'INTERNAL_ERROR');
+  } finally {
+    await prisma.$executeRaw`ALTER TABLE audit_logs DROP CONSTRAINT device_fixture_reject_hold`;
+  }
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  const [registered, changed] = await runBehindAdvisory(
+    () => post(second.token, sensor(target.sectionId)),
+    () => patch(first.token, device.deviceId, { sectionId: target.sectionId }),
+  );
+  assert.equal(registered.status, 201);
+  assertError(changed, 409, 'DEVICE_ASSIGNMENT_CONFLICT');
+  assert.equal((await prisma.device.findUniqueOrThrow({ where: { deviceId: device.deviceId } })).sectionId, source.sectionId);
+});
+
+test('heartbeat completing ahead of a waiting correction preserves recorded activity and prevents reassignment', async () => {
+  const { token } = await actor();
+  const source = await fixture();
+  const target = await fixture();
+  const device = await prisma.device.create({ data: { ...sensor(source.sectionId), deviceId: provisionedFixtureId } });
+  const client = await connectClient(testUrlString);
+  let pending;
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT section_id FROM sections WHERE section_id = $1 FOR UPDATE', [source.sectionId]);
+    pending = patch(token, device.deviceId, { sectionId: target.sectionId });
+    await waitForLock('%SELECT section_id FROM sections WHERE section_id = %FOR UPDATE%', 1);
+    const heartbeat = await request(`/api/v1/devices/${device.deviceId}/heartbeat`, {
+      method: 'POST', token: hardwareToken,
+      data: { deviceId: device.deviceId, status: 'online', reportedAt: new Date().toISOString() },
+    });
+    assert.equal(heartbeat.status, 200);
+    await client.query('COMMIT');
+  } finally {
+    await client.end();
+    await Promise.allSettled(pending ? [pending] : []);
+  }
+  assertError(await pending, 409, 'DEVICE_NOT_PRISTINE');
+  const current = await prisma.device.findUniqueOrThrow({ where: { deviceId: device.deviceId } });
+  assert.equal(current.sectionId, source.sectionId);
+  assert.equal(current.status, 'online');
+  assert.ok(current.lastSeenAt);
+  assert.equal(await prisma.auditLog.count(), 0);
+  const blocked = await connectClient(testUrlString);
+  try {
+    await blocked.query('BEGIN');
+    await blocked.query('SELECT device_id FROM devices WHERE device_id = $1 FOR UPDATE', [device.deviceId]);
+    assertError(await patch(token, device.deviceId, { sectionId: target.sectionId }), 503, 'SERVICE_UNAVAILABLE');
+  } finally {
+    await blocked.end();
+  }
 });

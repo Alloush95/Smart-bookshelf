@@ -5,38 +5,48 @@ import { activeRegistrationStates } from './weight-detection.service.js';
 
 const select = { sectionId: true, shelfId: true, position: true, side: true, requiresReconciliation: true };
 const policy = { entityType: 'section', operation: 'update', idField: 'sectionId',
-  reasons: ['manual_reconciliation_required', 'weight_sensor_registered'], fields: {
+  reasons: ['manual_reconciliation_required', 'weight_sensor_registered', 'weight_sensor_corrected'], fields: {
   sectionId: { type: 'uuid' }, shelfId: { type: 'uuid' }, position: { type: 'number' },
   side: { type: 'text' }, requiresReconciliation: { type: 'boolean' },
 } };
 
-async function lockSectionHierarchy(transaction, sectionId, candidate) {
-  const { shelfId, shelf: { bookcaseId } } = candidate;
-  const [bookcase] = await transaction.$queryRaw`
-    SELECT bookcase_id FROM bookcases WHERE bookcase_id = ${bookcaseId}::uuid FOR KEY SHARE
-  `;
-  if (!bookcase) return false;
-  const [shelf] = await transaction.$queryRaw`
-    SELECT shelf_id FROM shelves WHERE shelf_id = ${shelfId}::uuid AND bookcase_id = ${bookcaseId}::uuid FOR SHARE
-  `;
-  if (!shelf) return false;
-  // The target lock also blocks new registration FK references until commit.
-  const [section] = await transaction.$queryRaw`
-    SELECT section_id FROM sections WHERE section_id = ${sectionId}::uuid AND shelf_id = ${shelfId}::uuid FOR UPDATE
-  `;
-  return Boolean(section);
+export async function lockAdminSections(transaction, sectionIds) {
+  const where = { sectionId: { in: sectionIds } };
+  const candidates = await transaction.section.findMany({
+    where, orderBy: { sectionId: 'asc' },
+    select: { sectionId: true, shelfId: true, shelf: { select: { bookcaseId: true } } },
+  });
+  const parents = new Map(candidates.map(({ shelfId, shelf }) => [shelfId, shelf.bookcaseId]));
+  for (const bookcaseId of [...new Set(parents.values())].sort()) {
+    const [bookcase] = await transaction.$queryRaw`
+      SELECT bookcase_id FROM bookcases WHERE bookcase_id = ${bookcaseId}::uuid FOR KEY SHARE
+    `;
+    if (!bookcase) return { outcome: 'busy' };
+  }
+  for (const shelfId of [...parents.keys()].sort()) {
+    const [shelf] = await transaction.$queryRaw`
+      SELECT shelf_id FROM shelves WHERE shelf_id = ${shelfId}::uuid AND bookcase_id = ${parents.get(shelfId)}::uuid FOR SHARE
+    `;
+    if (!shelf) return { outcome: 'busy' };
+  }
+  // These locks also block new registration FK references until commit.
+  for (const { sectionId, shelfId } of candidates) {
+    const [section] = await transaction.$queryRaw`
+      SELECT section_id FROM sections WHERE section_id = ${sectionId}::uuid AND shelf_id = ${shelfId}::uuid FOR UPDATE
+    `;
+    if (!section) return { outcome: 'busy' };
+  }
+  const lockedIds = candidates.map(({ sectionId }) => sectionId);
+  return { sections: await transaction.section.findMany({
+    where: { sectionId: { in: lockedIds } }, orderBy: { sectionId: 'asc' }, select,
+  }) };
 }
 
 export async function lockAdminSection(transaction, sectionId) {
-  const where = { sectionId };
-  const candidate = await transaction.section.findUnique({
-    where, select: { shelfId: true, shelf: { select: { bookcaseId: true } } },
-  });
-  if (!candidate) return { outcome: 'missing' };
-  if (!await lockSectionHierarchy(transaction, sectionId, candidate)) {
-    return { outcome: await transaction.section.findUnique({ where, select: { sectionId: true } }) ? 'busy' : 'missing' };
-  }
-  return { section: await transaction.section.findUniqueOrThrow({ where, select }) };
+  const locked = await lockAdminSections(transaction, [sectionId]);
+  if (locked.outcome) return locked;
+  const [section] = locked.sections;
+  return section ? { section } : { outcome: 'missing' };
 }
 
 export async function setSectionReconciliation(transaction, authorization, previousData, reason) {

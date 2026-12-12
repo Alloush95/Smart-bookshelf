@@ -100,9 +100,14 @@ export function deleteShelf(context, shelfId) {
     }
     if (sections.some((section) => section.requiresReconciliation !== true ||
         measurementFields.some((field) => section[field] !== null))) return 'notPristine';
+    const sectionIds = sections.map(({ sectionId }) => sectionId);
     const historicalUse = await transaction.auditLog.findFirst({ where: { OR: [
       { entityType: 'shelf', entityId: shelfId, action: { notIn: ['shelf.create', 'shelf.update'] } },
-      { entityType: 'section', entityId: { in: sections.map(({ sectionId }) => sectionId) }, action: { not: 'section.create' } },
+      { entityType: 'section', entityId: { in: sectionIds }, action: { not: 'section.create' } },
+      ...sectionIds.flatMap((sectionId) => [
+        { entityType: 'device', previousData: { path: ['sectionId'], equals: sectionId } },
+        { entityType: 'device', newData: { path: ['sectionId'], equals: sectionId } },
+      ]),
     ] }, select: { auditId: true } });
     if (historicalUse) return 'notPristine';
 
