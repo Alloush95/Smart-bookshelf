@@ -1,5 +1,5 @@
-const maxReadingAgeMs = 120_000;
-const allowedFutureSkewMs = 5_000;
+export const maxReadingAgeMs = 120_000;
+export const allowedFutureSkewMs = 5_000;
 const defaultCapacityGrams = '20000';
 const gramLiteral = /^(0|[1-9]\d{0,8})(?:\.(\d{1,3}))?$/;
 const sequenceLiteral = /^(0|[1-9]\d{0,15})$/;

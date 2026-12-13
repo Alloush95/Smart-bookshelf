@@ -7,7 +7,8 @@ import {
   publishBorrowingPending, publishCopyReturned, publishWeightEventResolutionRequired,
 } from './event-stream.service.js';
 import { baselineBlockReason, baselineEvidenceBlockReason, activeRegistrationStates } from './weight-detection.service.js';
-import { timelyWeightObservation, weightCapacityMilligrams, weightMilligramsFromLiteral } from './weight-reading.service.js';
+import { allowedFutureSkewMs, maxReadingAgeMs, timelyWeightObservation,
+  weightCapacityMilligrams, weightMilligramsFromLiteral } from './weight-reading.service.js';
 import {
   isResolutionLockBusy, lockResolutionSection, lockSectionInventory, lockSectionWeightSensor, lockWeightResolution,
 } from './resolution-locks.js';
@@ -335,10 +336,49 @@ function isUniqueLocalReturn(match) {
     match.combinations[0].copyIds.length > 0;
 }
 
-async function isIndependentQueuedReturn(transaction, reading, localCopyIds, tolerances) {
+async function hasUnchangedTail(transaction, head, now, referenceWeight, noiseToleranceGrams) {
+  if (head.pendingCount === 1n) return true;
+  const capacity = weightCapacityMilligrams();
+  if (capacity === null) return false;
+  // Inspect the entire sequence through the last queued observation. Return
+  // only the aggregate proof, so memory and matching work do not grow with the tail.
+  const [{ complete }] = await transaction.$queryRaw`
+    WITH tail AS (
+      SELECT reading_id, section_id, sensor_id, sequence, weight_g, stable, processing_status,
+        measured_at, received_at,
+        lag(sequence, 1, ${head.sequence}::bigint) OVER stream AS previous_sequence,
+        lag(measured_at, 1, ${head.measuredAt}::timestamptz) OVER stream AS previous_measured_at,
+        lag(received_at, 1, ${head.receivedAt}::timestamptz) OVER stream AS previous_received_at
+      FROM weight_readings AS reading
+      WHERE device_id = ${head.deviceId}::uuid AND sequence > ${head.sequence}::bigint
+        AND sequence <= ${head.lastSequence}::bigint
+      WINDOW stream AS (ORDER BY sequence, reading_id)
+    )
+    SELECT count(*) FILTER (WHERE processing_status = 'queued') = ${head.pendingCount - 1n}::bigint
+      AND COALESCE(bool_and(
+        tail.section_id = ${head.sectionId}::uuid AND tail.sensor_id = ${head.sensorId}
+        AND sequence = previous_sequence + 1 AND sequence <= ${BigInt(Number.MAX_SAFE_INTEGER)}::bigint
+        AND measured_at >= previous_measured_at AND received_at >= previous_received_at
+        AND measured_at <= ${now}::timestamptz AND received_at <= ${now}::timestamptz
+        AND EXTRACT(EPOCH FROM (received_at - measured_at)) * 1000
+          BETWEEN ${-allowedFutureSkewMs}::numeric AND ${maxReadingAgeMs}::numeric
+        AND weight_g BETWEEN 0 AND ${capacity}::numeric / 1000 AND weight_g = trunc(weight_g, 3)
+        AND ((processing_status = 'queued' AND stable
+          AND abs(weight_g - ${referenceWeight}::numeric) <= ${noiseToleranceGrams}::numeric)
+          OR (processing_status = 'ignored' AND NOT stable))
+        AND NOT EXISTS (SELECT 1 FROM weight_events WHERE reading_id = tail.reading_id)
+        AND NOT EXISTS (SELECT 1 FROM registration_sessions
+          WHERE before_reading_id = tail.reading_id OR after_reading_id = tail.reading_id)
+      ), false) AS complete
+    FROM tail
+  `;
+  return complete;
+}
+
+async function isNonConflictingForeignStream(transaction, reading, localCopyIds, tolerances) {
   const { sectionId, readingId, measuredAt, receivedAt, hasEvent } = reading;
   const now = new Date();
-  if (hasEvent || measuredAt > now || receivedAt > now) return false;
+  if (hasEvent || measuredAt > now || receivedAt > now || !timelyWeightObservation(measuredAt, receivedAt)) return false;
 
   // The matcher locks this sensor again. Take the lock without waiting first,
   // since the transaction already holds the other section locks.
@@ -347,6 +387,11 @@ async function isIndependentQueuedReturn(transaction, reading, localCopyIds, tol
       AND type = 'weight_sensor' AND retired_at IS NULL FOR UPDATE NOWAIT
   `;
   const match = await matchQueuedWeightReading(transaction, { sectionId, readingId, ...tolerances });
+  if (match.reason === 'NO_MEANINGFUL_CHANGE') {
+    // A previous queue invocation may have committed the return and stopped
+    // at its work budget. Compare its remaining observations to the baseline.
+    return hasUnchangedTail(transaction, reading, now, reading.baselineWeightGrams, tolerances.noiseToleranceGrams);
+  }
   if (!isUniqueLocalReturn(match)) return false;
 
   // Resolving this return can only remove its own copies from the open-loan
@@ -357,7 +402,8 @@ async function isIndependentQueuedReturn(transaction, reading, localCopyIds, tol
     where: eligibleReturnCopies(sectionId, copyIds), select: { copyId: true, status: true },
   });
   return copies.length === copyIds.length &&
-    !(await loadReturnBorrowings(transaction, copies, sectionId, measuredAt)).reason;
+    !(await loadReturnBorrowings(transaction, copies, sectionId, measuredAt)).reason &&
+    await hasUnchangedTail(transaction, reading, now, reading.weightGrams, tolerances.noiseToleranceGrams);
 }
 
 async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGrams, independentReturn) {
@@ -373,25 +419,34 @@ async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGr
   });
   if (unresolvedRemoval) return 'FOREIGN_UNRESOLVED_REMOVAL';
 
-  const pending = await transaction.$queryRaw`
-    SELECT reading.reading_id AS "readingId", reading.section_id AS "sectionId",
-      reading.measured_at AS "measuredAt", reading.received_at AS "receivedAt",
-      reading.processing_status::text AS "status",
-      EXISTS (SELECT 1 FROM weight_events WHERE reading_id = reading.reading_id) AS "hasEvent"
+  const pendingEvidence = Prisma.sql`
     FROM weight_readings AS reading
     JOIN sections AS section ON section.section_id = reading.section_id
     WHERE section.section_id <> ${sectionId}::uuid
       AND ((reading.processing_status = 'queued') OR
         (reading.processing_status = 'review_required' AND
           reading.reading_id IS DISTINCT FROM section.baseline_reading_id))
-    ORDER BY reading.section_id, reading.reading_id
-    LIMIT ${matchingLimits.candidates + 1}
   `;
-  // Each independently matched return consumes at least one distinct candidate.
-  // Extra queued evidence in any one section has not been proven independent.
+  const pending = independentReturn ? await transaction.$queryRaw`
+    SELECT DISTINCT ON (reading.section_id)
+      reading.reading_id AS "readingId", reading.section_id AS "sectionId",
+      reading.device_id AS "deviceId", reading.sensor_id AS "sensorId",
+      reading.measured_at AS "measuredAt", reading.received_at AS "receivedAt",
+      reading.sequence, reading.weight_g::text AS "weightGrams",
+      section.baseline_weight_g::text AS "baselineWeightGrams",
+      count(*) OVER section_stream AS "pendingCount",
+      max(reading.sequence) OVER section_stream AS "lastSequence",
+      bool_or(reading.processing_status <> 'queued') OVER section_stream AS "requiresReview",
+      EXISTS (SELECT 1 FROM weight_events WHERE reading_id = reading.reading_id) AS "hasEvent"
+    ${pendingEvidence}
+    WINDOW section_stream AS (PARTITION BY reading.section_id)
+    ORDER BY reading.section_id, reading.sequence, reading.reading_id
+    LIMIT ${matchingLimits.candidates + 1}
+  ` : await transaction.$queryRaw`SELECT 1 ${pendingEvidence} LIMIT 1`;
+  // Existing candidate bounds also cap the number of foreign streams inspected
+  // here. Streams with only no-change work can be drained on their own.
   if ((!independentReturn && pending.length) || pending.length > matchingLimits.candidates ||
-      pending.some(({ status }) => status !== 'queued') ||
-      new Set(pending.map(({ sectionId }) => sectionId)).size !== pending.length) {
+      pending.some(({ requiresReview }) => requiresReview)) {
     return 'FOREIGN_READING_PENDING';
   }
 
@@ -422,7 +477,7 @@ async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGr
     }
   }
   for (const reading of pending) {
-    if (!await isIndependentQueuedReturn(transaction, reading, independentReturn.copyIds, {
+    if (!await isNonConflictingForeignStream(transaction, reading, independentReturn.copyIds, {
       noiseToleranceGrams, matchingToleranceGrams: independentReturn.matchingToleranceGrams,
     })) {
       return 'FOREIGN_READING_PENDING';
