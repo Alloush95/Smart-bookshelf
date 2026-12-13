@@ -1,5 +1,5 @@
 import { recordAdminAudit } from './admin-audit.js';
-import { sectionCapacity, capacityConflict } from './section-capacity.service.js';
+import { afterWeightBoundary, sectionCapacity, capacityConflict } from './section-capacity.service.js';
 import { createAuditedBook } from './admin-book.service.js';
 import { lockAdminSection } from './admin-section.service.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
@@ -114,6 +114,9 @@ async function eligibility(transaction, sectionId, now, starting) {
         await baselineEvidenceBlockReason(transaction, section, section.baselineReading) ||
         await hasUnanchoredProcessedReading(transaction, sectionId, noise)) return result('sectionUnsafe');
   } else {
+    // A pristine commissioning hold has no verification boundary. Once one
+    // exists, only reconciliation can establish the first trusted baseline.
+    if (section.weightEvidenceAfter) return result('sectionUnsafe');
     const [used] = await transaction.$queryRaw`
       SELECT 1 WHERE EXISTS (SELECT FROM book_copies WHERE section_id = ${sectionId}::uuid)
         OR EXISTS (SELECT FROM weight_events WHERE section_id = ${sectionId}::uuid)
@@ -208,7 +211,7 @@ async function registrationObservations(transaction, registration, check, now) {
   let prior = previous;
   for (const row of rows) {
     const mg = weightMilligramsFromLiteral(row.weightGrams.toFixed());
-    if (row.sectionId !== section.sectionId || row.sensorId !== sensor.sensorId ||
+    if (row.sectionId !== section.sectionId || row.sensorId !== sensor.sensorId || !afterWeightBoundary(section, row) ||
         row.receivedAt <= registration.createdAt || row.measuredAt <= registration.createdAt ||
         row.receivedAt > now || row.measuredAt > now || !timelyWeightObservation(row.measuredAt, row.receivedAt) ||
         (prior && (row.sequence !== prior.sequence + 1n || row.measuredAt < prior.measuredAt ||

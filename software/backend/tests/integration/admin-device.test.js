@@ -2103,6 +2103,168 @@ const placeCancellationHold = (sectionId, token) => request(`/api/v1/sections/${
   method: 'PATCH', token, data: { requiresReconciliation: true },
 });
 
+async function registerAuditCopy(sectionId, token, hardware, before, weight) {
+  const started = await registrationStart(sectionId, token, {
+    title: 'Verification fixture', author: 'Fixture', physicalInventoryConfirmed: true,
+  });
+  assert.equal(started.status, 201);
+  const step = (action) => registrationWrite(started.body.registrationId, token, { action });
+  await hardware.read(before);
+  assert.equal((await step('capture_before')).status, 200);
+  assert.equal((await step('placed')).status, 202);
+  await hardware.read(before + weight);
+  const completed = await step('finalize');
+  assert.equal(completed.status, 200);
+  assert.deepEqual((await step('finalize')).body, completed.body);
+  return completed.body.copyId;
+}
+
+for (const commissioned of [false, true]) {
+  for (const stage of ['before capture', 'after capture', 'after placement', 'before finalize']) {
+    test(`Final audit fault ${stage} during ${commissioned ? 'commissioned' : 'initial'} registration`, async (t) => {
+      const { token } = await actor();
+      const { sectionId } = await fixture();
+      const hardware = commissioned ? (await eventSection(t, token, sectionId, [])).hardware
+        : await registrationHardware(t, sectionId);
+      const section = () => prisma.section.findUniqueOrThrow({ where: { sectionId } });
+      const original = await section();
+      const started = await registrationStart(sectionId, token, {
+        title: 'Interrupted', author: 'Fixture', physicalInventoryConfirmed: true,
+      });
+      assert.equal(started.status, 201);
+      const step = (action) => registrationWrite(started.body.registrationId, token, { action });
+      await hardware.read(0);
+      if (stage !== 'before capture') assert.equal((await step('capture_before')).status, 200);
+      if (stage === 'after placement' || stage === 'before finalize') assert.equal((await step('placed')).status, 202);
+      if (stage === 'before finalize') await hardware.read(100);
+      assert.equal((await hardware.heartbeat('error')).status, 200);
+      assert.equal((await hardware.heartbeat()).status, 200);
+      if (stage === 'after placement') await hardware.read(100);
+      const action = stage === 'before capture' ? 'capture_before' : stage === 'after capture' ? 'placed' : 'finalize';
+      assert.equal((await step(action)).status, 409);
+      assert.equal((await step('finalize')).status, 409);
+      const held = await section();
+      assert.equal(held.requiresReconciliation, true);
+      assert.ok(held.weightEvidenceAfter);
+      assert.equal(held.baselineReadingId, original.baselineReadingId);
+      assert.deepEqual(held.baselineVerifiedAt, original.baselineVerifiedAt);
+      assert.equal(await prisma.bookCopy.count({ where: { sectionId } }), 0);
+      assert.equal((await registrationWrite(started.body.registrationId, token, { reason: 'sensor_failure' }, 'cancel')).status, 200);
+      await hardware.read(0);
+      const preview = (await reconciliationPreview(sectionId, token)).body;
+      assert.equal(preview.eligible, true, JSON.stringify(preview.blockingReasons));
+      assert.equal((await reconcile(sectionId, token, reconciliationSelection(preview))).status, 200);
+      await registerAuditCopy(sectionId, token, hardware, 0, 100);
+      assert.equal(await prisma.bookCopy.count({ where: { sectionId } }), 1);
+    });
+  }
+}
+
+test('Final audit rejects either timestamp at the persisted weight boundary', async () => {
+  const { afterWeightBoundary } = await import('../../src/services/section-capacity.service.js');
+  const cutoff = new Date(1000);
+  const later = new Date(1001);
+  const section = { weightEvidenceAfter: cutoff };
+  assert.equal(afterWeightBoundary(section, { measuredAt: cutoff, receivedAt: later }), false);
+  assert.equal(afterWeightBoundary(section, { measuredAt: later, receivedAt: cutoff }), false);
+  assert.equal(afterWeightBoundary(section, { measuredAt: later, receivedAt: later }), true);
+});
+
+test('Final audit preserves legacy explicit IDs and refuses incomplete digest evidence', async () => {
+  const { replayInventory } = await import('../../src/services/admin-reconciliation.service.js');
+  const presentCopyIds = [randomUUID(), randomUUID()].sort();
+  const legacy = { presentCopyIds: presentCopyIds.join(',') };
+  assert.deepEqual(replayInventory(legacy, { presentCopyIds }), { presentCopyIds });
+  assert.deepEqual(replayInventory({ presentCopyIds: '' }, { presentCopyIds: [] }), { presentCopyIds: [] });
+  const presentCopyDigest = createHash('sha256').update(presentCopyIds.join('\n')).digest('hex');
+  assert.equal(replayInventory({ presentCopyIds: presentCopyDigest }, {
+    presentCopyCount: 2, presentCopyDigest, inventorySnapshotToken: 'b'.repeat(64),
+  }), null);
+});
+
+test('Final audit capacity reduction needs a fresh post-fault measurement', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { hardware } = await eventSection(t, token, sectionId, [100]);
+  await hardware.heartbeat('error');
+  await hardware.heartbeat();
+  const reduce = () => configureCapacity(sectionId, token, 200);
+  const before = await snapshotApplicationRows(guard);
+  assertError(await reduce(), 409, 'SECTION_CAPACITY_MEASUREMENT_UNVERIFIED', { sectionId, proposedMaxWeightGrams: '200' });
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  await hardware.read(100);
+  const changed = await reduce();
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.requiresReconciliation, true);
+  const committed = await snapshotApplicationRows(guard);
+  assert.deepEqual((await reduce()).body, changed.body);
+  assert.deepEqual(await snapshotApplicationRows(guard), committed);
+});
+
+for (const cancellation of [true, false]) {
+  for (const size of [3, 33]) {
+    test(`Final audit digest ${cancellation ? 'cancellation' : 'restoration'} with ${size} copies`, async (t) => {
+      const { token } = await actor();
+      const { sectionId } = await fixture();
+      const { hardware, copies, total } = await eventSection(t, token, sectionId, Array(size - 1).fill(100));
+      const target = await registerAuditCopy(sectionId, token, hardware, total, 40);
+      const ids = [...copies.map(({ copyId }) => copyId), target].sort();
+      const event = await eventRead(hardware, cancellation ? total : total + 90);
+      if (cancellation) {
+        assert.deepEqual(event.copyIds, [target]);
+        await placeCancellationHold(sectionId, token);
+      } else assert.equal(event.resolutionStatus, 'unmatched');
+      const entityId = cancellation ? (await prisma.borrowing.findFirstOrThrow({ where: { copyId: target } })).borrowingId
+        : event.weightEventId;
+      const send = (body) => cancellation ? cancelLoan(entityId, token, body) : resolveAdminEvent(entityId, token, body);
+      const observed = await hardware.read(total + 40);
+      const preview = (await reconciliationPreview(sectionId, token)).body;
+      const common = { readingId: observed.body.readingId, physicalInventoryConfirmed: true,
+        ...(cancellation ? { reason: 'incorrect_borrowing' } : { action: 'confirm_restored_inventory' }) };
+      const digest = (values) => createHash('sha256').update(values.join('\n')).digest('hex');
+      const data = { ...common, inventorySnapshotToken: preview.inventorySnapshotToken,
+        presentCopyCount: size, presentCopyDigest: digest(ids) };
+      const conflict = cancellation ? 'BORROWING_CANCELLATION_CONFLICT' : 'WEIGHT_EVENT_RESOLUTION_CONFLICT';
+      const reason = cancellation ? 'incorrect_borrowing' : 'physical_inventory_restored';
+      if (cancellation) assertError(await send({ ...data, presentCopyCount: size - 1,
+        presentCopyDigest: digest(ids.filter((id) => id !== target)) }), 409, conflict);
+      const stream = await openEventStream(origin);
+      t.after(() => stream.close());
+      await assertEventHandshake(stream);
+      await prisma.$executeRaw`ALTER TABLE audit_logs ADD CONSTRAINT replay_failure_fixture
+        CHECK (reason NOT IN ('incorrect_borrowing', 'physical_inventory_restored'))`;
+      try {
+        const before = await snapshotApplicationRows(guard);
+        assertError(await send(data), 500, 'INTERNAL_ERROR');
+        assert.deepEqual(await snapshotApplicationRows(guard), before);
+      } finally {
+        await prisma.$executeRaw`ALTER TABLE audit_logs DROP CONSTRAINT replay_failure_fixture`;
+      }
+      const [first, concurrent] = await Promise.all([send(data), send(data)]);
+      assert.equal(first.status, 200, JSON.stringify(first.body));
+      assert.deepEqual(concurrent.body, first.body);
+      if (cancellation) {
+        assert.equal(first.body.presentCopyCount, size);
+        assert.equal(first.body.presentCopyDigest, data.presentCopyDigest);
+        assert.equal(first.body.presentCopyIds, undefined);
+        assert.notEqual((await reconciliationPreview(sectionId, token)).body.inventorySnapshotToken, data.inventorySnapshotToken);
+      } else assert.equal(first.body.resolutionStatus, 'dismissed');
+      assert.equal(await prisma.auditLog.count({ where: { entityId, reason } }), 1);
+      const committed = await snapshotApplicationRows(guard);
+      assert.deepEqual((await send(data)).body, first.body);
+      for (const change of [{ presentCopyCount: 999 }, { inventorySnapshotToken: 'f'.repeat(64) },
+        { presentCopyDigest: 'a'.repeat(64) }, { readingId: randomUUID() }]) {
+        assertError(await send({ ...data, ...change }), 409, conflict);
+      }
+      assertError(await send({ ...common, presentCopyIds: ids.slice(0, 32) }), 409, conflict);
+      assert.deepEqual(await snapshotApplicationRows(guard), committed);
+      const marker = { borrowingId: randomUUID(), copyId: randomUUID(), weightEventId: randomUUID() };
+      publishBorrowingPending(marker);
+      assert.deepEqual(await readPendingEvent(stream), marker);
+    });
+  }
+}
+
 test('borrowing cancellation corrects a pending loan atomically and requires fresh reconciliation', async (t) => {
   const { token, adminId } = await actor();
   const { sectionId, otherSectionId } = await fixture();

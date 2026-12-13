@@ -3,6 +3,11 @@ import { weightCapacityMilligrams } from './weight-reading.service.js';
 
 const Decimal = Prisma.Decimal.clone({ precision: 70 });
 
+export function afterWeightBoundary(section, reading) {
+  const cutoff = section.weightEvidenceAfter;
+  return !cutoff || (reading.measuredAt > cutoff && reading.receivedAt > cutoff);
+}
+
 export async function sectionCapacity(transaction, section) {
   const { _sum } = await transaction.bookCopy.aggregate({
     where: { sectionId: section.sectionId, status: { in: ['available', 'awaiting_borrower_name', 'borrowed'] } },

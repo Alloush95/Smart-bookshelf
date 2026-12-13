@@ -2,9 +2,9 @@ import { recordAdminAudit } from './admin-audit.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
 import { isResolutionLockBusy, lockWeightResolution } from './resolution-locks.js';
 import { activeRegistrationStates } from './weight-detection.service.js';
-import { sectionCapacity } from './section-capacity.service.js';
+import { afterWeightBoundary, sectionCapacity } from './section-capacity.service.js';
 import { effectiveDeviceStatus } from './device.service.js';
-import { timelyWeightObservation } from './weight-reading.service.js';
+import { maxReadingAgeMs, timelyWeightObservation } from './weight-reading.service.js';
 
 const select = { sectionId: true, shelfId: true, position: true, side: true, requiresReconciliation: true };
 const policy = { entityType: 'section', operation: 'update', idField: 'sectionId',
@@ -109,7 +109,8 @@ async function updateCapacity(transaction, proof, previous, proposed) {
   const trustworthy = latest && effectiveDeviceStatus(sensor, heldAt) === 'online' &&
     latest.sectionId === previous.sectionId && latest.sensorId === sensor.sensorId &&
     latest.stable && ['queued', 'processed'].includes(latest.processingStatus) &&
-    latest.measuredAt <= heldAt && latest.receivedAt <= heldAt && heldAt - latest.measuredAt <= 120_000 &&
+    afterWeightBoundary(section, latest) && latest.measuredAt <= heldAt && latest.receivedAt <= heldAt &&
+    heldAt - latest.measuredAt <= maxReadingAgeMs && heldAt - latest.receivedAt <= maxReadingAgeMs &&
     timelyWeightObservation(latest.measuredAt, latest.receivedAt);
   if (commissioned && reduction && !trustworthy) return { outcome: 'capacityMeasurement', details };
   if (trustworthy && latest.weightGrams.gt(proposed)) return { outcome: 'capacityMeasured', details: {

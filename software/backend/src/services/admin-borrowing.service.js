@@ -1,7 +1,7 @@
 import { recordAdminAudit } from './admin-audit.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
 import { lockAdminSection, manualHoldBoundary } from './admin-section.service.js';
-import { verifyCancellationInventory } from './admin-reconciliation.service.js';
+import { confirmationAudit, confirmationFields, replayInventory, verifyCancellationInventory } from './admin-reconciliation.service.js';
 import { isResolutionLockBusy, lockWeightResolution } from './resolution-locks.js';
 import { consistentEventReading } from './weight-resolution.service.js';
 
@@ -16,7 +16,7 @@ const policy = { entityType: 'borrowing', operation: 'update', idField: 'borrowi
     borrowingId: uuid, copyId: uuid, sectionId: uuid, removalEventId: uuid, lifecycleStatus: text,
     copyStatus: text, cancelledAt: optional(timestamp), cancelledByAdminId: optional(uuid),
     cancellationReason: optional(text), readingId: optional(uuid), deviceId: optional(uuid),
-    sensorId: optional(text), presentCopyIds: optional(text), physicalInventoryConfirmed: { type: 'boolean' },
+    sensorId: optional(text), ...confirmationFields, physicalInventoryConfirmed: { type: 'boolean' },
   } };
 
 const select = {
@@ -43,9 +43,10 @@ async function replayCancellation(transaction, loan, sectionId, request) {
       evidence?.lifecycleStatus !== 'cancelled' || evidence.cancelledAt !== loan.cancelledAt.toISOString() ||
       evidence.sectionId !== sectionId || evidence.copyId !== loan.copyId || evidence.removalEventId !== loan.removalEventId ||
       evidence.readingId !== request.readingId ||
-      evidence.presentCopyIds !== (request.presentCopyIds?.join(',') ?? request.presentCopyDigest) ||
       evidence.copyStatus !== 'available' || evidence.physicalInventoryConfirmed !== true) return conflict;
-  return { receipt: cancellationReceipt(loan, sectionId, request) };
+  const inventory = replayInventory(evidence, request);
+  if (!inventory) return conflict;
+  return { receipt: cancellationReceipt(loan, sectionId, { readingId: evidence.readingId, ...inventory }) };
 }
 
 function validOpenLoan(loan, copy, removal, sectionId) {
@@ -67,7 +68,7 @@ function cancellationAudit(loan, sectionId, copyStatus, evidence) {
   return { borrowingId, copyId, sectionId, removalEventId, lifecycleStatus, copyStatus, cancelledAt,
     cancelledByAdminId, cancellationReason, readingId: evidence?.readingId ?? null,
     deviceId: evidence?.deviceId ?? null, sensorId: evidence?.sensorId ?? null,
-    presentCopyIds: evidence?.presentCopyIds?.join(',') ?? evidence?.presentCopyDigest ?? null, physicalInventoryConfirmed: Boolean(evidence) };
+    ...confirmationAudit(evidence), physicalInventoryConfirmed: Boolean(evidence) };
 }
 
 export async function cancelAdminBorrowing(context, borrowingId, request) {
@@ -121,8 +122,7 @@ export async function cancelAdminBorrowing(context, borrowingId, request) {
       await recordAdminAudit(transaction, proof, policy, {
         entityId: borrowingId, reason: request.reason,
         previousData: cancellationAudit(prior, sectionId, copy.status),
-        newData: cancellationAudit(updated, sectionId, 'available', { ...reading,
-          presentCopyIds: request.presentCopyIds, presentCopyDigest: request.presentCopyDigest }),
+        newData: cancellationAudit(updated, sectionId, 'available', { ...request, ...reading }),
       });
       return { receipt: cancellationReceipt(updated, sectionId, request) };
     }, { isolationLevel: 'ReadCommitted', maxWait: 2000, timeout: 5000 });

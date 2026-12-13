@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client.ts';
 import { recordAdminAudit } from './admin-audit.js';
-import { sectionCapacity } from './section-capacity.service.js';
+import { afterWeightBoundary, sectionCapacity } from './section-capacity.service.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
 import { lockAdminSection } from './admin-section.service.js';
 import { effectiveDeviceStatus } from './device.service.js';
@@ -72,8 +72,7 @@ async function safeAnchor(transaction, section, sensor, candidate, now, capacity
   if (mg === null || mg > capacity) return false;
 
   const old = section.baselineReading;
-  if (section.weightEvidenceAfter && (candidate.measuredAt <= section.weightEvidenceAfter ||
-      candidate.receivedAt <= section.weightEvidenceAfter)) return false;
+  if (!afterWeightBoundary(section, candidate)) return false;
   if (section.baselineVerifiedAt && (candidate.measuredAt <= section.baselineVerifiedAt ||
       candidate.receivedAt <= section.baselineVerifiedAt)) return false;
   if (old?.deviceId === candidate.deviceId && candidate.sequence <= old.sequence) return false;
@@ -248,6 +247,36 @@ async function snapshot(transaction, sectionId, now, { restorationEventId, cance
   } : null;
   return { preview: { ...view, snapshotToken, ...(historicalReview && { historicalReview }) },
     section, current, readings, historyRows, presentCopies, inventory };
+}
+
+// Persist the verified inventory separately from the operation's reading ID.
+export const confirmationFields = {
+  confirmationMode: nullable(text), presentCopyIds: nullable(text), presentCopyCount: nullable({ type: 'number' }),
+  presentInventoryFingerprint: nullable(text), inventorySnapshotFingerprint: nullable(text),
+};
+
+export function confirmationAudit(request) {
+  return {
+    confirmationMode: request ? (request.presentCopyIds ? 'ids' : 'digest') : null,
+    presentCopyIds: request?.presentCopyIds?.join(',') ?? null,
+    presentCopyCount: request?.presentCopyCount ?? null,
+    presentInventoryFingerprint: request?.presentCopyDigest ?? null,
+    inventorySnapshotFingerprint: request?.inventorySnapshotToken ?? null,
+  };
+}
+
+export function replayInventory(evidence, request) {
+  // Legacy ID lists are complete. A legacy digest alone cannot prove the
+  // original count or snapshot, so it cannot authorize a replay.
+  if (request.presentCopyIds) {
+    if ((evidence.confirmationMode !== undefined && evidence.confirmationMode !== 'ids') ||
+        evidence.presentCopyIds !== request.presentCopyIds.join(',')) return null;
+    return { presentCopyIds: evidence.presentCopyIds ? evidence.presentCopyIds.split(',') : [] };
+  }
+  if (evidence.confirmationMode !== 'digest' || evidence.presentCopyCount !== request.presentCopyCount ||
+      evidence.presentInventoryFingerprint !== request.presentCopyDigest ||
+      evidence.inventorySnapshotFingerprint !== request.inventorySnapshotToken) return null;
+  return { presentCopyCount: evidence.presentCopyCount, presentCopyDigest: evidence.presentInventoryFingerprint };
 }
 
 function matchesInventory(state, request) {

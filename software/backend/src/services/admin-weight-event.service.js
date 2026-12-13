@@ -4,7 +4,7 @@ import { lockAdminSection, setSectionReconciliation } from './admin-section.serv
 import { encodeCursor } from './inventory.service.js';
 import { isResolutionLockBusy, lockWeightResolution } from './resolution-locks.js';
 import { consistentEventReading, validUnresolvedCandidates } from './weight-resolution.service.js';
-import { verifyRestoredInventory } from './admin-reconciliation.service.js';
+import { confirmationAudit, confirmationFields, replayInventory, verifyRestoredInventory } from './admin-reconciliation.service.js';
 
 export const openEventStatuses = ['awaiting_candidate_selection', 'unmatched', 'awaiting_admin_resolution'];
 const summary = { weightEventId: true, sectionId: true, direction: true, resolutionStatus: true,
@@ -17,7 +17,7 @@ const policy = { entityType: 'weight_event', operation: 'update', idField: 'weig
 const restoredReason = 'physical_inventory_restored';
 const restorationPolicy = { ...policy, reasons: [restoredReason], fields: {
   ...policy.fields, restorationReadingId: { type: 'uuid', nullable: true },
-  presentCopyIds: { type: 'text', nullable: true }, physicalInventoryConfirmed: { type: 'boolean' },
+  ...confirmationFields, physicalInventoryConfirmed: { type: 'boolean' },
 } };
 
 export function weightEventCursorScope(filters) {
@@ -103,7 +103,7 @@ export async function dismissAdminWeightEvent(context, weightEventId, restoratio
           entityType: 'weight_event', entityId: weightEventId, reason,
         }, select: { newData: true } });
         const sameRestoration = !restoration || (evidence?.newData?.restorationReadingId === restoration.readingId &&
-          evidence.newData.presentCopyIds === (restoration.presentCopyIds?.join(',') ?? restoration.presentCopyDigest) &&
+          replayInventory(evidence.newData, restoration) &&
           evidence.newData.resolvedAt === event.resolvedAt?.toISOString() &&
           evidence.newData.physicalInventoryConfirmed === true);
         return evidence && sameRestoration ? { event } : { outcome: 'conflict' };
@@ -121,11 +121,11 @@ export async function dismissAdminWeightEvent(context, weightEventId, restoratio
       await recordAdminAudit(transaction, proof, restoration ? restorationPolicy : policy, {
         entityId: weightEventId, reason,
         previousData: { ...snapshot(prior), ...(restoration && {
-          restorationReadingId: null, presentCopyIds: null, physicalInventoryConfirmed: false,
+          restorationReadingId: null, ...confirmationAudit(), physicalInventoryConfirmed: false,
         }) },
         newData: { ...snapshot(updated), ...(restoration && {
           restorationReadingId: restoration.readingId,
-          presentCopyIds: restoration.presentCopyIds?.join(',') ?? restoration.presentCopyDigest,
+          ...confirmationAudit(restoration),
           physicalInventoryConfirmed: true,
         }) },
       });

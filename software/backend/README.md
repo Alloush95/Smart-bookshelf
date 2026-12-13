@@ -235,7 +235,7 @@ Administrator login uses individual email/password credentials, opaque bearer to
 
 #### Administrator operator commands
 
-Apply all three checked-in migrations to the selected database and generate Prisma Client. From `software/backend` in Windows PowerShell, obtain the approved PostgreSQL connection URL from your private configuration or secret manager. The following prompt keeps its value out of PowerShell history and masks it on input. Run the command appropriate to the operation, and clear the process environment value when finished.
+Apply all four checked-in migrations to the selected database and generate Prisma Client. From `software/backend` in Windows PowerShell, obtain the approved PostgreSQL connection URL from your private configuration or secret manager. The following prompt keeps its value out of PowerShell history and masks it on input. Run the command appropriate to the operation, and clear the process environment value when finished.
 
 ```powershell
 $adminTarget = Read-Host 'Approved PostgreSQL connection URL' -AsSecureString
@@ -344,7 +344,7 @@ For a misplaced return, remove the book from the detecting section and use `conf
 
 ### Section reconciliation
 
-F02 uses administrator-configured section weight, with the old environment setting only as a legacy fallback. Configure the destination section before commissioning a sensor. Available and borrowed copies all reserve their registered grams. A physical overload stays in the reading history and advances the message sequence without becoming trustworthy. Remove an unregistered overweight item, cancel its registration, and reconcile from a fresh safe reading. For inventories larger than 32, use the paginated checklist and confirm its complete physical set via the count and digest described in the API contract.
+F02 uses administrator-configured section weight, with the old environment setting only as a legacy fallback. Configure the destination section before commissioning a sensor. Available and borrowed copies all reserve their registered grams. A physical overload stays in the reading history and advances the message sequence without becoming trustworthy. Remove an unregistered overweight item, cancel its registration, and reconcile from a fresh safe reading. After a sensor fault, an online heartbeat alone cannot authorize a capacity reduction or resume interrupted registration. Restore the inventory, cancel the interrupted registration with `sensor_failure` and reconcile from fresh evidence, even during initial commissioning. For inventories larger than 32, use the paginated checklist and confirm its complete physical set via the count and digest described in the API contract. For cancellation include the physically restored target. For cancellation and restoration retries retain the original reading, confirmation mode, count, digest and inventory snapshot token. Legacy digest-only audits return 409 because they lack complete replay evidence.
 
 After confirming the recorded inventory is physically present, obtain an administrator preview from `GET /api/v1/admin/sections/{sectionId}/reconciliation`. Compare individual copy IDs, review outstanding readings, resolve open weight events separately, and wait for a fresh stable observation from the current sensor. POST the preview's snapshot token, selected reading ID, exact present-copy IDs and reviewed-reading IDs, with explicit physical inventory confirmation. Empty sets are valid. A conflicting preview requires a fresh GET.
 
@@ -520,7 +520,7 @@ Repeat execution reuses matching fixtures without overwriting their states. To c
 
 ### Database integration tests
 
-Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify all three migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
+Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify all four migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
 
 Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
 
@@ -564,7 +564,7 @@ For the physical bench test, isolate one section, calibrate the load cell, provi
 
 #### Interactive hardware simulator
 
-Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies all three migrations only to its simulator database.
+Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies all four migrations only to its simulator database.
 
 ```powershell
 $env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')
