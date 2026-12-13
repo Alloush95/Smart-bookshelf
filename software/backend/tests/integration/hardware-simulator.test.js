@@ -648,14 +648,14 @@ test('one multi-copy simulator removal supports independent confirmations and a 
     } finally { await client.end(); }
   });
 
-test('failed ingestion preserves sequence and a post-commit failure can be retried without another reading',
+test('out-of-range input preserves sequence and a post-commit failure can be retried without another reading',
   { timeout: 30_000 }, async (t) => {
     const { cli, initial } = await started(t);
     const client = await connectClient(testUrlString);
     try {
       const before = await snapshotApplicationRows(client);
-      cli.send('weight 20001');
-      assert.deepEqual(await json(cli, 'HTTP'), { status: 400, code: 'VALIDATION_ERROR' });
+      cli.send('weight 1000000000');
+      await cli.read('help | status');
       cli.send('status');
       assert.deepEqual(await json(cli, 'State'), initial);
       assert.deepEqual(await snapshotApplicationRows(client), before);

@@ -103,14 +103,15 @@ export async function dismissAdminWeightEvent(context, weightEventId, restoratio
           entityType: 'weight_event', entityId: weightEventId, reason,
         }, select: { newData: true } });
         const sameRestoration = !restoration || (evidence?.newData?.restorationReadingId === restoration.readingId &&
-          evidence.newData.presentCopyIds === restoration.presentCopyIds.join(',') &&
+          evidence.newData.presentCopyIds === (restoration.presentCopyIds?.join(',') ?? restoration.presentCopyDigest) &&
           evidence.newData.resolvedAt === event.resolvedAt?.toISOString() &&
           evidence.newData.physicalInventoryConfirmed === true);
         return evidence && sameRestoration ? { event } : { outcome: 'conflict' };
       }
       if (!openEventStatuses.includes(prior.resolutionStatus) || prior.resolvedAt !== null) return { outcome: 'conflict' };
       if (restoration && (!(event.resolutionStatus === 'unmatched' ||
-          (event.direction === 'return' && event.resolutionStatus === 'awaiting_admin_resolution')) ||
+          (event.direction === 'return' && event.resolutionStatus === 'awaiting_admin_resolution') ||
+          (restoration.presentCopyDigest && event.direction === 'removal')) ||
           !validUnresolvedCandidates(prior) || !await verifyRestoredInventory(transaction, event, restoration))) {
         return { outcome: 'conflict' };
       }
@@ -123,7 +124,8 @@ export async function dismissAdminWeightEvent(context, weightEventId, restoratio
           restorationReadingId: null, presentCopyIds: null, physicalInventoryConfirmed: false,
         }) },
         newData: { ...snapshot(updated), ...(restoration && {
-          restorationReadingId: restoration.readingId, presentCopyIds: restoration.presentCopyIds.join(','),
+          restorationReadingId: restoration.readingId,
+          presentCopyIds: restoration.presentCopyIds?.join(',') ?? restoration.presentCopyDigest,
           physicalInventoryConfirmed: true,
         }) },
       });

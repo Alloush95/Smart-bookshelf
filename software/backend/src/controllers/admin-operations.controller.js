@@ -16,6 +16,7 @@ import { confirmReconciliation, previewReconciliation, reconciliationLimit } fro
 import { borrowingCancellationReason, cancelAdminBorrowing } from '../services/admin-borrowing.service.js';
 
 const copyErrors = {
+  capacity: [409, 'SECTION_WEIGHT_CAPACITY_EXCEEDED', 'The section would exceed its reserved weight capacity.'],
   missing: [404, 'COPY_NOT_FOUND', 'Copy not found.'],
   sectionMissing: [404, 'SECTION_NOT_FOUND', 'Section not found.'],
   conflict: [409, 'COPY_CORRECTION_CONFLICT', 'The copy or archive retry is ineligible.'],
@@ -32,7 +33,7 @@ async function writeCopy(request, response, field, limit) {
   if (data.sectionId) data.sectionId = data.sectionId.toLowerCase();
   const result = await correctAdminCopy(response.locals.adminAuth, copyId.toLowerCase(), data);
   if (result.outcome === 'unauthorized') return adminAuthRequired(response);
-  if (result.outcome) return sendError(response, ...copyErrors[result.outcome]);
+  if (result.outcome) return sendError(response, ...copyErrors[result.outcome], result.details);
   return response.status(200).json(result.copy);
 }
 
@@ -53,6 +54,7 @@ export async function getAdminRegistration(request, response) {
 }
 
 const registrationErrors = {
+  capacity: copyErrors.capacity,
   active: [409, 'REGISTRATION_ACTIVE', 'A registration is already active.'],
   expired: [409, 'REGISTRATION_EXPIRED', 'The registration has expired. Cancel it to release the section.'],
   state: [409, 'REGISTRATION_STATE_CONFLICT', 'The operation is incompatible with the registration state.'],
@@ -140,19 +142,34 @@ function reconciliationIds(values) {
   return new Set(ids).size === ids.length ? ids : null;
 }
 
+function inventoryConfirmation(body, fields) {
+  const keys = Object.keys(body).length;
+  if (keys === fields + 1) {
+    const presentCopyIds = reconciliationIds(body.presentCopyIds);
+    return presentCopyIds && { presentCopyIds };
+  }
+  const { presentCopyCount, presentCopyDigest, inventorySnapshotToken } = body;
+  if (keys !== fields + 3 || !Number.isSafeInteger(presentCopyCount) || presentCopyCount < 0 ||
+      typeof presentCopyDigest !== 'string' || !/^[a-f0-9]{64}$/.test(presentCopyDigest) ||
+      typeof inventorySnapshotToken !== 'string' || !/^[a-f0-9]{64}$/.test(inventorySnapshotToken)) return null;
+  return { presentCopyCount, presentCopyDigest, inventorySnapshotToken };
+}
+
 export async function postBorrowingCancellation(request, response) {
   const { borrowingId } = request.params;
   const { body } = request;
   if (!isInventoryId(borrowingId) || !request.is('application/json') || Object.keys(request.query).length ||
-      !body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 4 ||
+      !body || Object.getPrototypeOf(body) !== Object.prototype ||
       body.reason !== borrowingCancellationReason || !isInventoryId(body.readingId) ||
       body.physicalInventoryConfirmed !== true) {
     return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid borrowing cancellation request.');
   }
-  const presentCopyIds = reconciliationIds(body.presentCopyIds);
-  if (!presentCopyIds?.length) return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid present-copy IDs.');
+  const inventory = inventoryConfirmation(body, 3);
+  if (!inventory || !(inventory.presentCopyIds?.length ?? inventory.presentCopyCount)) {
+    return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid present-copy confirmation.');
+  }
   const { outcome, receipt } = await cancelAdminBorrowing(response.locals.adminAuth, borrowingId.toLowerCase(), {
-    reason: borrowingCancellationReason, readingId: body.readingId.toLowerCase(), presentCopyIds,
+    reason: borrowingCancellationReason, readingId: body.readingId.toLowerCase(), ...inventory,
   });
   if (outcome === 'unauthorized') return adminAuthRequired(response);
   if (outcome === 'missing') return sendError(response, 404, 'BORROWING_NOT_FOUND', 'Borrowing not found.');
@@ -164,8 +181,16 @@ export async function postBorrowingCancellation(request, response) {
 
 export async function getSectionReconciliation(request, response) {
   const { sectionId } = request.params;
-  if (!isInventoryId(sectionId)) return invalidReconciliation(response);
-  return reconciliationResponse(response, await previewReconciliation(sectionId.toLowerCase()));
+  const { inventoryLimit = '32', inventoryCursor } = request.query;
+  if (!isInventoryId(sectionId) || Object.keys(request.query).some((key) => !['inventoryLimit', 'inventoryCursor'].includes(key)) ||
+      request.headers['transfer-encoding'] || (request.headers['content-length'] && request.headers['content-length'] !== '0') ||
+      typeof inventoryLimit !== 'string' || !/^(?:[1-9]|[12][0-9]|3[012])$/.test(inventoryLimit) ||
+      (inventoryCursor !== undefined && (typeof inventoryCursor !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(inventoryCursor.split('.')[0]) ||
+        inventoryCursor.split('.').length !== 2 || !isInventoryId(inventoryCursor.split('.')[1])))) return invalidReconciliation(response);
+  return reconciliationResponse(response, await previewReconciliation(sectionId.toLowerCase(), {
+    limit: Number(inventoryLimit), cursor: inventoryCursor,
+  }));
 }
 
 export async function postSectionReconciliation(request, response) {
@@ -183,13 +208,13 @@ export async function postSectionReconciliation(request, response) {
       operation: body.operation, snapshotToken: body.snapshotToken, reviewedReadingIds,
     }));
   }
-  if (Object.keys(body).length !== 5 || !isInventoryId(body.readingId) || body.physicalInventoryConfirmed !== true) {
+  if (!isInventoryId(body.readingId) || body.physicalInventoryConfirmed !== true) {
     return invalidReconciliation(response);
   }
-  const presentCopyIds = reconciliationIds(body.presentCopyIds);
-  if (!presentCopyIds || !reviewedReadingIds) return invalidReconciliation(response);
+  const inventory = inventoryConfirmation(body, 4);
+  if (!inventory || !reviewedReadingIds) return invalidReconciliation(response);
   const result = await confirmReconciliation(response.locals.adminAuth, sectionId.toLowerCase(), {
-    readingId: body.readingId.toLowerCase(), presentCopyIds, reviewedReadingIds, snapshotToken: body.snapshotToken,
+    readingId: body.readingId.toLowerCase(), ...inventory, reviewedReadingIds, snapshotToken: body.snapshotToken,
   });
   return reconciliationResponse(response, result);
 }
@@ -249,9 +274,9 @@ export async function postAdminEventResolution(request, response) {
     if (result.error === 'SELECTION_LOCK_BUSY') return sendError(response, 503, 'SERVICE_UNAVAILABLE', 'Event resolution is temporarily unavailable.');
     return sendError(response, 409, 'WEIGHT_EVENT_RESOLUTION_CONFLICT', 'Event or candidate is ineligible for selection.');
   }
-  const presentCopyIds = body.action === 'confirm_restored_inventory' && reconciliationIds(body.presentCopyIds);
-  const restoration = fieldCount === 4 && presentCopyIds && body.physicalInventoryConfirmed === true && isInventoryId(body.readingId)
-    ? { readingId: body.readingId.toLowerCase(), presentCopyIds } : undefined;
+  const inventory = body.action === 'confirm_restored_inventory' && inventoryConfirmation(body, 3);
+  const restoration = inventory && body.physicalInventoryConfirmed === true && isInventoryId(body.readingId)
+    ? { readingId: body.readingId.toLowerCase(), ...inventory } : undefined;
   if (!restoration && (fieldCount !== 2 || body.action !== 'dismiss' || body.reason !== 'invalid_detection')) {
     return sendError(response, 400, 'VALIDATION_ERROR', 'Invalid event resolution action.');
   }

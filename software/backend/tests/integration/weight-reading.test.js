@@ -68,8 +68,10 @@ beforeEach(async () => {
   await prisma.$transaction([
     prisma.registrationSession.deleteMany({ where: { sectionId: section } }),
     prisma.weightReading.deleteMany({ where: { deviceId: { in: [sensor, otherSensor] }, readingId: { not: id(11) } } }),
-    prisma.section.update({ where: { sectionId: section }, data: baseline }),
-    prisma.section.update({ where: { sectionId: otherSection }, data: { currentWeightGrams: null, weightMeasuredAt: null } }),
+    prisma.section.update({ where: { sectionId: section }, data: { ...baseline, weightEvidenceAfter: null } }),
+    prisma.section.update({ where: { sectionId: otherSection }, data: {
+      currentWeightGrams: null, weightMeasuredAt: null, weightEvidenceAfter: null,
+    } }),
   ]);
 });
 
@@ -185,13 +187,13 @@ test('authentication, sensor type, assignment, and provisioning checks leave rec
   assert.deepEqual(await snapshotApplicationRows(guard), before);
 });
 
-test('invalid, oversized, imprecise and over-capacity inputs never persist', async (t) => {
+test('invalid, oversized, imprecise and out-of-protocol inputs never persist', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: clock });
   const before = await snapshotApplicationRows(guard);
   for (const invalid of [
     { sectionId: 'invalid' }, { readingId: '' }, { readingId: 'a'.repeat(129) }, { sensorId: 'invalid space' },
     { stable: 'true' }, { stable: undefined }, { weightGrams: -1 }, { weightGrams: '1' },
-    { weightGrams: 12000.126 }, { weightGrams: 1.2345 }, { sequence: -1 }, { sequence: 1.2 },
+    { weightGrams: 1000000000 }, { weightGrams: 1.2345 }, { sequence: -1 }, { sequence: 1.2 },
     { sequence: Number.MAX_SAFE_INTEGER + 1 }, { measuredAt: '2026-02-30T12:00:00Z' },
     { measuredAt: '2026-12-10T12:00:00+00:00' }, { unexpected: true },
   ]) assertError(await submit(payload(invalid)), 400, 'VALIDATION_ERROR');
@@ -204,6 +206,23 @@ test('invalid, oversized, imprecise and over-capacity inputs never persist', asy
   assertError(await submit(payload({ readingId: 'a'.repeat(110000) })), 413, 'PAYLOAD_TOO_LARGE');
   assert.deepEqual(await snapshotApplicationRows(guard), before);
   assert.equal((await submit(payload({ weightGrams: 12000.125 }))).status, 201);
+});
+
+test('overweight readings preserve evidence and consume their sequence without clearing the hold', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: clock });
+  const heavy = payload({ weightGrams: 12000.126 });
+  const first = await submit(heavy);
+  assert.equal(first.status, 201);
+  assert.equal(first.body.processingStatus, 'review_required');
+  assert.equal((await submit(heavy)).status, 200);
+  t.mock.timers.setTime(clock + 10);
+  const next = await submit(payload({ readingId: 'sensor-a-42', sequence: 42, measuredAt: new Date(clock + 10).toISOString() }));
+  assert.equal(next.status, 201);
+  assert.equal(next.body.processingStatus, 'queued');
+  const recorded = await prisma.weightReading.findUniqueOrThrow({ where: { readingId: first.body.readingId } });
+  assert.equal(recorded.weightGrams.toFixed(), '12000.126');
+  assert.equal((await prisma.section.findUniqueOrThrow({ where: { sectionId: recorded.sectionId } }))
+    .requiresReconciliation, true);
 });
 
 test('identities and sequence order survive retries, gaps and counter resets', async (t) => {

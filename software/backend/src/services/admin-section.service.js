@@ -2,6 +2,9 @@ import { recordAdminAudit } from './admin-audit.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
 import { isResolutionLockBusy, lockWeightResolution } from './resolution-locks.js';
 import { activeRegistrationStates } from './weight-detection.service.js';
+import { sectionCapacity } from './section-capacity.service.js';
+import { effectiveDeviceStatus } from './device.service.js';
+import { timelyWeightObservation } from './weight-reading.service.js';
 
 const select = { sectionId: true, shelfId: true, position: true, side: true, requiresReconciliation: true };
 const policy = { entityType: 'section', operation: 'update', idField: 'sectionId',
@@ -11,6 +14,11 @@ const policy = { entityType: 'section', operation: 'update', idField: 'sectionId
   side: { type: 'text' }, requiresReconciliation: { type: 'boolean' },
 } };
 const manualHoldReason = 'manual_reconciliation_required';
+const capacityReason = 'section_capacity_changed';
+const capacityPolicy = { ...policy, reasons: [capacityReason], fields: {
+  ...policy.fields, maxWeightGrams: { type: 'text', nullable: true },
+  heldAt: { type: 'timestamp', nullable: true },
+} };
 const manualHoldPolicy = { ...policy, fields: {
   ...policy.fields, baselineReadingId: { type: 'uuid', nullable: true },
   heldAt: { type: 'timestamp', nullable: true },
@@ -74,7 +82,50 @@ export async function setSectionReconciliation(transaction, authorization, previ
   return section;
 }
 
-export async function holdSection(context, sectionId) {
+async function updateCapacity(transaction, proof, previous, proposed) {
+  const where = { sectionId: previous.sectionId };
+  const section = await transaction.section.findUniqueOrThrow({ where });
+  const capacity = await sectionCapacity(transaction, section);
+  if (section.maxWeightGrams?.equals(proposed)) return { section: { ...previous, capacity: capacity.view } };
+  const active = await transaction.registrationSession.findFirst({
+    where: { ...where, state: { in: activeRegistrationStates } }, select: { registrationId: true },
+  });
+  if (active) return { outcome: 'capacityRegistration', details: active };
+  const details = { sectionId: previous.sectionId, proposedMaxWeightGrams: proposed };
+  if (capacity.reserved.gt(proposed)) return { outcome: 'capacityReserved', details: {
+    ...details, reservedWeightGrams: capacity.reserved.toFixed(),
+  } };
+  const [sensor] = await transaction.$queryRaw`
+    SELECT device_id AS "deviceId", status::text, sensor_id AS "sensorId", last_seen_at AS "lastSeenAt"
+    FROM devices WHERE section_id = ${previous.sectionId}::uuid AND type = 'weight_sensor'
+      AND retired_at IS NULL FOR UPDATE NOWAIT
+  `;
+  const [{ heldAt }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS "heldAt"`;
+  const commissioned = Boolean(sensor || section.baselineReadingId || section.weightMeasuredAt);
+  const reduction = capacity.maximum?.gt(proposed) ?? true;
+  const latest = sensor && await transaction.weightReading.findFirst({
+    where: { deviceId: sensor.deviceId }, orderBy: [{ sequence: 'desc' }, { readingId: 'desc' }],
+  });
+  const trustworthy = latest && effectiveDeviceStatus(sensor, heldAt) === 'online' &&
+    latest.sectionId === previous.sectionId && latest.sensorId === sensor.sensorId &&
+    latest.stable && ['queued', 'processed'].includes(latest.processingStatus) &&
+    latest.measuredAt <= heldAt && latest.receivedAt <= heldAt && heldAt - latest.measuredAt <= 120_000 &&
+    timelyWeightObservation(latest.measuredAt, latest.receivedAt);
+  if (commissioned && reduction && !trustworthy) return { outcome: 'capacityMeasurement', details };
+  if (trustworthy && latest.weightGrams.gt(proposed)) return { outcome: 'capacityMeasured', details: {
+    ...details, currentMeasuredWeightGrams: latest.weightGrams.toFixed(),
+  } };
+  const next = await transaction.section.update({ where, data: { maxWeightGrams: proposed,
+    ...(commissioned && { weightEvidenceAfter: new Date(Math.max(heldAt, section.weightEvidenceAfter ?? 0)) }),
+    requiresReconciliation: commissioned || previous.requiresReconciliation }, select });
+  await recordAdminAudit(transaction, proof, capacityPolicy, { entityId: previous.sectionId, reason: capacityReason,
+    previousData: { ...previous, maxWeightGrams: section.maxWeightGrams?.toFixed() ?? null, heldAt: null },
+    newData: { ...next, maxWeightGrams: proposed, heldAt } });
+  return { section: { ...next, capacity: { ...capacity.view, source: 'configured', maxWeightGrams: proposed,
+    effectiveMaxWeightGrams: proposed, remainingWeightGrams: capacity.reserved.negated().plus(proposed).toFixed() } } };
+}
+
+export async function holdSection(context, sectionId, proposedCapacity) {
   const { prisma } = await import('../config/database.js');
   try {
     return await prisma.$transaction(async (transaction) => {
@@ -85,6 +136,7 @@ export async function holdSection(context, sectionId) {
 
       const locked = await lockAdminSection(transaction, sectionId);
       if (locked.outcome) return locked;
+      if (proposedCapacity !== undefined) return updateCapacity(transaction, authorization, locked.section, proposedCapacity);
 
       const registration = await transaction.registrationSession.findFirst({
         where: { sectionId, state: { in: activeRegistrationStates } }, select: { registrationId: true },

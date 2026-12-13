@@ -125,7 +125,7 @@ test('creates exactly two unverified sections, audits all three inserts, and pre
     const persisted = await prisma.section.findMany({ orderBy: { position: 'asc' } });
     assert.deepEqual(persisted, sections.map((section) => ({ ...section, shelfId: shelf.shelfId,
       currentWeightGrams: null, weightMeasuredAt: null, baselineWeightGrams: null, baselineVerifiedAt: null,
-      baselineReadingId: null, requiresReconciliation: true,
+      baselineReadingId: null, maxWeightGrams: null, weightEvidenceAfter: null, requiresReconciliation: true,
     })));
     const rows = await audits();
     assert.equal(rows.length, 3);

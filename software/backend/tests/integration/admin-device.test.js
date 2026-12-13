@@ -92,7 +92,8 @@ async function fixture(complete = true) {
   const { bookcaseId } = await prisma.bookcase.create({ data: { name: 'Device fixture' } });
   const { shelfId, sections } = await prisma.shelf.create({ data: {
     bookcaseId, shelfNumber: 1, sections: { create: complete
-      ? [{ position: 1, side: 'left' }, { position: 2, side: 'right' }] : [{ position: 1, side: 'left' }] },
+      ? [{ position: 1, side: 'left', maxWeightGrams: 20_000 }, { position: 2, side: 'right', maxWeightGrams: 20_000 }]
+      : [{ position: 1, side: 'left', maxWeightGrams: 20_000 }] },
   }, include: { sections: { orderBy: { position: 'asc' } } } });
   return { shelfId, sectionId: sections[0].sectionId, otherSectionId: sections[1]?.sectionId };
 }
@@ -1046,6 +1047,8 @@ test('operator login through hierarchy, simulated controller, maintenance, retir
   assert.equal(shelf.status, 201);
   assert.equal(shelf.body.sections.length, 2);
   const { sectionId } = shelf.body.sections[0];
+  assertError(await post(token, sensor(sectionId)), 409, 'SECTION_CAPACITY_CONFIGURATION_REQUIRED');
+  assert.equal((await configureCapacity(sectionId, token, 5000)).status, 200);
   const scale = assertCreated(await post(token, sensor(sectionId)), sensor(sectionId));
   const light = assertCreated(await post(token, led(sectionId)), led(sectionId));
   const hardwareApp = express();
@@ -1088,7 +1091,7 @@ test('operator login through hierarchy, simulated controller, maintenance, retir
     assert.equal(dashboard.status, 200);
     assert.deepEqual(dashboard.body.devices, { active: 2, retired: 1, online: 1, offline: 1, error: 0 });
     assert.equal(dashboard.body.readings.queued, 1);
-    assert.equal(await prisma.auditLog.count({ where: { adminId: login.body.admin.adminId } }), 9);
+    assert.equal(await prisma.auditLog.count({ where: { adminId: login.body.admin.adminId } }), 10);
     const logout = await request('/api/v1/admin/auth/logout', { method: 'POST', token });
     assert.equal(logout.status, 204);
     assertError(await request('/api/v1/admin/dashboard', { token }), 401, 'ADMIN_AUTH_REQUIRED');
@@ -1110,18 +1113,21 @@ async function registrationHardware(t, sectionId) {
   const send = (suffix, data) => request(`/api/v1/devices/${scale.deviceId}/${suffix}`, {
     base, token: hardwareToken, method: 'POST', data,
   });
-  const heartbeat = () => send('heartbeat', {
-    deviceId: scale.deviceId, status: 'online', reportedAt: new Date().toISOString(),
+  const heartbeat = (status = 'online') => send('heartbeat', {
+    deviceId: scale.deviceId, status, reportedAt: new Date().toISOString(),
   });
   assert.equal((await heartbeat()).status, 200);
   let sequence = 0;
   return { ...scale, heartbeat, read: async (weightGrams, extra = {}) => {
     await delay(5);
     sequence += 1;
-    return send('readings', {
+    const [{ now }] = await prisma.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
+    const response = await send('readings', {
       readingId: `registration-${sequence}`, sectionId, deviceId: scale.deviceId, sensorId: 'scale-a',
-      weightGrams, stable: true, sequence, measuredAt: new Date().toISOString(), ...extra,
+      weightGrams, stable: true, sequence, measuredAt: now.toISOString(), ...extra,
     });
+    await delay(15);
+    return response;
   } };
 }
 
@@ -1320,6 +1326,212 @@ const reconciliationSelection = (preview) => ({
 });
 const reconcile = (sectionId, token, data) =>
   request(reconciliationPath(sectionId), { method: 'POST', token, data });
+
+const configureCapacity = (sectionId, token, maxWeightGrams) =>
+  request(`/api/v1/sections/${sectionId}`, { method: 'PATCH', token, data: { maxWeightGrams } });
+
+test('F02 capacity configuration is authenticated, section-specific and atomic', async () => {
+  const { token, adminId } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  assertError(await configureCapacity(sectionId, undefined, 3000), 401, 'ADMIN_AUTH_REQUIRED');
+  assert.equal((await configureCapacity(sectionId, token, 3000)).body.capacity.maxWeightGrams, '3000');
+  assert.equal((await configureCapacity(otherSectionId, token, 5000)).body.capacity.maxWeightGrams, '5000');
+  assert.equal((await configureCapacity(sectionId, token, 3000)).status, 200);
+  assert.equal(await prisma.auditLog.count({ where: { entityId: sectionId, adminId, reason: 'section_capacity_changed' } }), 1);
+  await prisma.$executeRaw`ALTER TABLE audit_logs ADD CONSTRAINT capacity_fixture
+    CHECK (reason IS DISTINCT FROM 'section_capacity_changed' OR new_data->>'maxWeightGrams' IS DISTINCT FROM '3500')`;
+  try {
+    assertError(await configureCapacity(sectionId, token, 3500), 500, 'INTERNAL_ERROR');
+    assert.equal((await prisma.section.findUniqueOrThrow({ where: { sectionId } })).maxWeightGrams.toFixed(), '3000');
+  } finally {
+    await prisma.$executeRaw`ALTER TABLE audit_logs DROP CONSTRAINT capacity_fixture`;
+  }
+});
+
+test('F02 registers 33 physical copies and reconciles full paginated inventory by digest', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  assert.equal((await configureCapacity(sectionId, token, 5000)).status, 200);
+  const hardware = await registrationHardware(t, sectionId);
+  let bookId;
+  const copyIds = [];
+  for (let index = 0; index < 33; index++) {
+    if (index % 8 === 0) assert.equal((await hardware.heartbeat()).status, 200);
+    const started = await registrationStart(sectionId, token, { ...(bookId ? { bookId } :
+      { title: 'Lightweight fixture', author: 'Fixture' }), physicalInventoryConfirmed: true });
+    assert.equal(started.status, 201, JSON.stringify(started.body));
+    bookId = started.body.bookId;
+    const advance = (action) => registrationWrite(started.body.registrationId, token, { action });
+    assert.equal((await hardware.read(index * 100)).status, 201);
+    assert.equal((await advance('capture_before')).status, 200);
+    assert.equal((await advance('placed')).status, 202);
+    assert.equal((await hardware.read((index + 1) * 100)).status, 201);
+    const completed = await advance('finalize');
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    copyIds.push(completed.body.copyId);
+  }
+  assert.equal((await placeCancellationHold(sectionId, token)).status, 200);
+  assert.equal((await hardware.read(3300)).status, 201);
+  const preview = (await reconciliationPreview(sectionId, token)).body;
+  assert.equal(preview.eligible, true, JSON.stringify(preview.blockingReasons));
+  assert.equal(preview.capacity.reservedWeightGrams, '3300');
+  assert.equal(preview.assignedCopyCount, 33);
+  assert.equal(preview.inventoryPage.items.length, 32);
+  assert.equal(preview.presentCopies, undefined);
+  const next = await request(reconciliationPath(sectionId) + '?inventoryCursor=' + preview.inventoryPage.nextCursor, { token });
+  assert.equal(next.status, 200);
+  assert.deepEqual([...preview.inventoryPage.items, ...next.body.inventoryPage.items].map(({ copyId }) => copyId), copyIds.sort());
+  const confirmation = { readingId: preview.reading.readingId, snapshotToken: preview.snapshotToken,
+    inventorySnapshotToken: preview.inventorySnapshotToken, reviewedReadingIds: [],
+    presentCopyCount: 33, presentCopyDigest: createHash('sha256').update(copyIds.join('\n')).digest('hex'),
+    physicalInventoryConfirmed: true };
+  assertError(await reconcile(sectionId, token, { ...confirmation, presentCopyDigest: 'a'.repeat(64) }),
+    409, 'RECONCILIATION_SELECTION_MISMATCH');
+  assert.equal((await reconcile(sectionId, token, confirmation)).status, 200);
+  assert.equal(await prisma.auditLog.count({ where: { reason: 'section_reconciled_inventory_batch' } }), 2);
+  const ambiguous = await eventRead(hardware, 3200);
+  assert.equal(ambiguous.outcome, 'recorded');
+  assert.equal(await prisma.borrowing.count(), 0);
+  const restored = await hardware.read(3300);
+  const restoration = await resolveAdminEvent(ambiguous.weightEventId, token, {
+    action: 'confirm_restored_inventory', readingId: restored.body.readingId, physicalInventoryConfirmed: true,
+    inventorySnapshotToken: confirmation.inventorySnapshotToken, presentCopyCount: 33, presentCopyDigest: confirmation.presentCopyDigest,
+  });
+  assert.equal(restoration.status, 200, JSON.stringify(restoration.body));
+  await hardware.read(3300);
+  const finalPreview = (await reconciliationPreview(sectionId, token)).body;
+  assert.equal((await reconcile(sectionId, token, { ...confirmation, readingId: finalPreview.reading.readingId,
+    snapshotToken: finalPreview.snapshotToken, reviewedReadingIds: finalPreview.readingsToReview.map(({ readingId }) => readingId),
+  })).status, 200);
+  const additional = await registrationStart(sectionId, token, { bookId, physicalInventoryConfirmed: true });
+  assert.equal(additional.status, 201);
+  const additionalStep = (action) => registrationWrite(additional.body.registrationId, token, { action });
+  await hardware.read(3300);
+  assert.equal((await additionalStep('capture_before')).status, 200);
+  assert.equal((await additionalStep('placed')).status, 202);
+  await hardware.read(3340);
+  const lighter = await additionalStep('finalize');
+  assert.equal(lighter.status, 200);
+  const removal = await eventRead(hardware, 3300);
+  assert.equal(removal.outcome, 'resolved');
+  assert.deepEqual(removal.copyIds, [lighter.body.copyId]);
+  assert.equal((await eventRead(hardware, 3340)).outcome, 'resolved');
+});
+
+test('F02 reservations include absent copies and block overweight registration and relocation', async (t) => {
+  const { token } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  await configureCapacity(sectionId, token, 3000);
+  await configureCapacity(otherSectionId, token, 5000);
+  const { hardware, copies } = await eventSection(t, token, sectionId, [2900]);
+  const other = await eventSection(t, token, otherSectionId, [500]);
+  assert.equal((await eventRead(hardware, 0)).outcome, 'resolved');
+  assertError(await request(`/api/v1/copies/${other.copies[0].copyId}`, {
+    method: 'PATCH', token, data: { sectionId },
+  }), 409, 'SECTION_WEIGHT_CAPACITY_EXCEEDED', {
+    sectionId, maxWeightGrams: '3000', reservedGrams: '2900', attemptedAdditionalGrams: '500', projectedReservedGrams: '3400',
+  });
+  const started = await registrationStart(sectionId, token, { bookId: copies[0].bookId, physicalInventoryConfirmed: true });
+  assert.equal(started.status, 201);
+  const advance = (action) => registrationWrite(started.body.registrationId, token, { action });
+  assertError(await configureCapacity(sectionId, token, 3100), 409, 'REGISTRATION_ACTIVE',
+    { registrationId: started.body.registrationId });
+  await hardware.read(0);
+  assert.equal((await advance('capture_before')).status, 200);
+  assert.equal((await advance('placed')).status, 202);
+  await hardware.read(101);
+  assertError(await advance('finalize'), 409, 'SECTION_WEIGHT_CAPACITY_EXCEEDED', {
+    sectionId, maxWeightGrams: '3000', reservedGrams: '2900', attemptedAdditionalGrams: '101',
+    projectedReservedGrams: '3001',
+  });
+  assert.equal((await registrationWrite(started.body.registrationId, token, { reason: 'incorrect_placement' }, 'cancel')).status, 200);
+  await hardware.read(0);
+  const preview = (await reconciliationPreview(sectionId, token)).body;
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(preview))).status, 200);
+  assert.equal(await prisma.bookCopy.count({ where: { sectionId } }), 1);
+});
+
+test('F02 a sensor fault holds matching until fresh verification after heartbeat recovery', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  const { hardware } = await eventSection(t, token, sectionId, [350]);
+  assert.equal((await hardware.heartbeat('error')).status, 200);
+  assert.equal((await hardware.read(0)).body.processingStatus, 'review_required');
+  assert.equal((await hardware.heartbeat()).status, 200);
+  assert.equal((await hardware.read(350)).body.processingStatus, 'queued');
+  assert.equal((await prisma.section.findUniqueOrThrow({ where: { sectionId } })).requiresReconciliation, true);
+  const preview = (await reconciliationPreview(sectionId, token)).body;
+  assert.equal(preview.eligible, true, JSON.stringify(preview.blockingReasons));
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(preview))).status, 200);
+  assert.equal((await eventRead(hardware, 0)).outcome, 'resolved');
+});
+
+test('F02 finalization accepts equality and a concurrent reduction cannot overbook the section', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  assert.equal((await configureCapacity(sectionId, token, 3000)).status, 200);
+  const hardware = await registrationHardware(t, sectionId);
+  const metadata = { title: 'Boundary fixture', author: 'Fixture', physicalInventoryConfirmed: true };
+  const started = await registrationStart(sectionId, token, metadata);
+  assert.equal(started.status, 201);
+  const advance = (action) => registrationWrite(started.body.registrationId, token, { action });
+  await hardware.read(0);
+  assert.equal((await advance('capture_before')).status, 200);
+  assert.equal((await advance('placed')).status, 202);
+  await hardware.read(3000);
+  const [complete, reduction] = await Promise.all([advance('finalize'), configureCapacity(sectionId, token, 2999)]);
+  assert.equal(complete.status, 200);
+  assert.equal(reduction.status, 409);
+  assert.ok(['REGISTRATION_ACTIVE', 'SECTION_CAPACITY_BELOW_RESERVED_WEIGHT'].includes(reduction.body.error.code));
+  assert.equal((await registrationStart(sectionId, token, metadata)).body.error.code, 'SECTION_WEIGHT_CAPACITY_EXCEEDED');
+  assert.equal((await request(`/api/v1/copies/${complete.body.copyId}/archive`, {
+    method: 'POST', token, data: { reason: 'Removed from fixture inventory' },
+  })).status, 200);
+  const held = (await reconciliationPreview(sectionId, token)).body;
+  assert.equal(held.capacity.reservedWeightGrams, '0');
+  assert.equal(held.requiresReconciliation, true);
+});
+
+test('F02 physical overload during placement can be cancelled and reconciled without resetting sequence', async (t) => {
+  const { token } = await actor();
+  const { sectionId } = await fixture();
+  await configureCapacity(sectionId, token, 3000);
+  const { hardware, copies } = await eventSection(t, token, sectionId, [2900]);
+  const started = await registrationStart(sectionId, token, { bookId: copies[0].bookId, physicalInventoryConfirmed: true });
+  assert.equal(started.status, 201);
+  const advance = (action) => registrationWrite(started.body.registrationId, token, { action });
+  await hardware.read(2900);
+  assert.equal((await advance('capture_before')).status, 200);
+  assert.equal((await advance('placed')).status, 202);
+  const overload = await hardware.read(3100);
+  assert.equal(overload.status, 201);
+  assert.equal(overload.body.processingStatus, 'review_required');
+  assertError(await advance('finalize'), 409, 'REGISTRATION_SECTION_UNSAFE');
+  assert.equal((await registrationWrite(started.body.registrationId, token, { reason: 'incorrect_placement' }, 'cancel')).status, 200);
+  assert.equal((await hardware.read(2900)).body.processingStatus, 'queued');
+  const preview = (await reconciliationPreview(sectionId, token)).body;
+  assert.equal(preview.eligible, true, JSON.stringify(preview.blockingReasons));
+  assert.equal((await reconcile(sectionId, token, reconciliationSelection(preview))).status, 200);
+  assert.equal(await prisma.bookCopy.count({ where: { sectionId } }), 1);
+  assert.equal((await prisma.weightReading.findUniqueOrThrow({ where: { readingId: overload.body.readingId } }))
+    .weightGrams.toFixed(), '3100');
+});
+
+test('F02 a concurrent capacity reduction and relocation cannot admit excess reserved weight', async (t) => {
+  const { token } = await actor();
+  const { sectionId, otherSectionId } = await fixture();
+  await configureCapacity(sectionId, token, 3000);
+  await configureCapacity(otherSectionId, token, 5000);
+  await eventSection(t, token, sectionId, [2400]);
+  const source = await eventSection(t, token, otherSectionId, [500]);
+  const [reduced, moved] = await Promise.all([
+    configureCapacity(sectionId, token, 2700),
+    request(`/api/v1/copies/${source.copies[0].copyId}`, { method: 'PATCH', token, data: { sectionId } }),
+  ]);
+  assert.deepEqual([reduced.status, moved.status].sort(), [200, 409]);
+  if (reduced.status === 200) assert.equal(moved.body.error.code, 'SECTION_WEIGHT_CAPACITY_EXCEEDED');
+  else assert.equal(reduced.body.error.code, 'SECTION_CAPACITY_BELOW_RESERVED_WEIGHT');
+});
 const reviewSelection = ({ historicalReview }) => ({
   operation: 'review_history', snapshotToken: historicalReview.snapshotToken,
   reviewedReadingIds: historicalReview.readings.map(({ readingId }) => readingId),
@@ -2448,6 +2660,9 @@ test('Phase 6 connected HTTP setup, registered inventory, Locate, borrowing, and
 
   const devices = [];
   for (const { sectionId } of sections) {
+    assert.equal((await request(`/api/v1/sections/${sectionId}`, {
+      method: 'PATCH', token, data: { maxWeightGrams: 5000 },
+    })).status, 200);
     const scale = assertCreated(await post(token, sensor(sectionId)), sensor(sectionId));
     const light = assertCreated(await post(token, led(sectionId)), led(sectionId));
     devices.push({ scale, light });

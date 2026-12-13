@@ -38,7 +38,7 @@ export function createAdminAuthRouter(isDeviceProvisioned) {
   router.post('/sections/:sectionId/registrations', authenticateAdmin, parseRegistration, postRegistration);
   router.post('/registrations/:registrationId/complete', authenticateAdmin, parseRegistration, postRegistrationComplete);
   router.post('/registrations/:registrationId/cancel', authenticateAdmin, parseRegistration, postRegistrationCancel);
-  router.get('/sections/:sectionId/reconciliation', authenticateAdmin, requireEmptyAdminRequest, getSectionReconciliation);
+  router.get('/sections/:sectionId/reconciliation', authenticateAdmin, getSectionReconciliation);
   router.post('/sections/:sectionId/reconciliation', authenticateAdmin, parseAdminMetadata('Reconciliation'), postSectionReconciliation);
   router.post('/borrowings/:borrowingId/cancel', authenticateAdmin, parseAdminMetadata('Borrowing cancellation'), postBorrowingCancellation);
   router.get('/weight-events', authenticateAdmin, getAdminWeightEvents);

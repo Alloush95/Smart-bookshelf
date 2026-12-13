@@ -27,7 +27,8 @@ const select = {
 const conflict = { outcome: 'conflict' };
 
 function cancellationReceipt(loan, sectionId, request) {
-  return { ...loan, sectionId, readingId: request.readingId, presentCopyIds: request.presentCopyIds,
+  return { ...loan, sectionId, readingId: request.readingId, ...(request.presentCopyIds
+    ? { presentCopyIds: request.presentCopyIds } : { presentCopyCount: request.presentCopyCount, presentCopyDigest: request.presentCopyDigest }),
     copyStatus: 'available', requiresReconciliation: true };
 }
 
@@ -41,7 +42,8 @@ async function replayCancellation(transaction, loan, sectionId, request) {
   if (!loan.cancelledAt || !loan.cancelledByAdminId || loan.cancellationReason !== request.reason ||
       evidence?.lifecycleStatus !== 'cancelled' || evidence.cancelledAt !== loan.cancelledAt.toISOString() ||
       evidence.sectionId !== sectionId || evidence.copyId !== loan.copyId || evidence.removalEventId !== loan.removalEventId ||
-      evidence.readingId !== request.readingId || evidence.presentCopyIds !== request.presentCopyIds.join(',') ||
+      evidence.readingId !== request.readingId ||
+      evidence.presentCopyIds !== (request.presentCopyIds?.join(',') ?? request.presentCopyDigest) ||
       evidence.copyStatus !== 'available' || evidence.physicalInventoryConfirmed !== true) return conflict;
   return { receipt: cancellationReceipt(loan, sectionId, request) };
 }
@@ -65,7 +67,7 @@ function cancellationAudit(loan, sectionId, copyStatus, evidence) {
   return { borrowingId, copyId, sectionId, removalEventId, lifecycleStatus, copyStatus, cancelledAt,
     cancelledByAdminId, cancellationReason, readingId: evidence?.readingId ?? null,
     deviceId: evidence?.deviceId ?? null, sensorId: evidence?.sensorId ?? null,
-    presentCopyIds: evidence?.presentCopyIds.join(',') ?? null, physicalInventoryConfirmed: Boolean(evidence) };
+    presentCopyIds: evidence?.presentCopyIds?.join(',') ?? evidence?.presentCopyDigest ?? null, physicalInventoryConfirmed: Boolean(evidence) };
 }
 
 export async function cancelAdminBorrowing(context, borrowingId, request) {
@@ -119,7 +121,8 @@ export async function cancelAdminBorrowing(context, borrowingId, request) {
       await recordAdminAudit(transaction, proof, policy, {
         entityId: borrowingId, reason: request.reason,
         previousData: cancellationAudit(prior, sectionId, copy.status),
-        newData: cancellationAudit(updated, sectionId, 'available', { ...reading, presentCopyIds: request.presentCopyIds }),
+        newData: cancellationAudit(updated, sectionId, 'available', { ...reading,
+          presentCopyIds: request.presentCopyIds, presentCopyDigest: request.presentCopyDigest }),
       });
       return { receipt: cancellationReceipt(updated, sectionId, request) };
     }, { isolationLevel: 'ReadCommitted', maxWait: 2000, timeout: 5000 });

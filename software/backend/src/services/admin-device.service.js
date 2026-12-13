@@ -94,6 +94,9 @@ export function registerAdminDevice(context, data) {
     if (locked.outcome) return locked;
     const ineligible = await assignmentEligibility(transaction, [locked.section]);
     if (ineligible) return ineligible;
+    if (data.type === 'weight_sensor' && !(await transaction.section.findUniqueOrThrow({
+      where: { sectionId: data.sectionId }, select: { maxWeightGrams: true },
+    })).maxWeightGrams) return { outcome: 'capacityRequired' };
 
     // The named partial unique index arbitrates active assignments.
     const device = await transaction.device.create({ data, select });
@@ -156,6 +159,9 @@ export function updateAdminDevice(context, deviceId, data, isDeviceProvisioned) 
     if (locked.sections.length !== sectionIds.length) return { outcome: 'missing' };
     const ineligible = await assignmentEligibility(transaction, locked.sections);
     if (ineligible) return ineligible;
+    if (previousData.type === 'weight_sensor' && !(await transaction.section.findUniqueOrThrow({
+      where: { sectionId: data.sectionId ?? previousData.sectionId }, select: { maxWeightGrams: true },
+    })).maxWeightGrams) return { outcome: 'capacityRequired' };
 
     const device = await transaction.device.update({ where, data, select });
     await recordAdminAudit(transaction, authorization, updatePolicy, { entityId: deviceId, previousData, newData: device });

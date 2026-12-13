@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client.ts';
 import { recordAdminAudit } from './admin-audit.js';
+import { sectionCapacity } from './section-capacity.service.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
 import { lockAdminSection } from './admin-section.service.js';
 import { effectiveDeviceStatus } from './device.service.js';
@@ -18,6 +19,7 @@ const decimal = Prisma.Decimal.clone({ precision: 70 });
 const readingSelect = { readingId: true, deviceId: true, sectionId: true, sensorId: true, sequence: true,
   weightGrams: true, stable: true, processingStatus: true, measuredAt: true, receivedAt: true };
 const baselineSelect = { sectionId: true, requiresReconciliation: true, baselineReadingId: true,
+  maxWeightGrams: true, weightEvidenceAfter: true, currentWeightGrams: true, weightMeasuredAt: true,
   baselineWeightGrams: true, baselineVerifiedAt: true, baselineReading: { select: readingSelect } };
 const eventSelect = { weightEventId: true, readingId: true, direction: true,
   resolutionStatus: true, detectedAt: true, resolvedAt: true };
@@ -36,10 +38,17 @@ const sectionPolicy = { entityType: 'section', operation: 'update', idField: 'se
     reviewedReadingIds: nullable(text),
     physicalInventoryConfirmed: nullable({ type: 'boolean' }),
     currentWeightGrams: nullable(text), weightMeasuredAt: nullable(instant) } };
+const sectionDigestPolicy = { ...sectionPolicy, fields: {
+  ...sectionPolicy.fields, presentCopyCount: nullable({ type: 'number' }), presentInventoryFingerprint: nullable(text),
+} };
 const historyReviewReason = 'reconciliation_history_reviewed';
 const historyPolicy = { entityType: 'section', operation: 'update', idField: 'sectionId',
   reasons: [historyReviewReason],
   fields: { sectionId: uuid, reviewedAt: nullable(instant), reviewedReadingIds: nullable(text) } };
+const inventoryAuditReason = 'section_reconciled_inventory_batch';
+const inventoryAuditPolicy = { entityType: 'section', operation: 'update', idField: 'sectionId',
+  reasons: [inventoryAuditReason], fields: { sectionId: uuid, readingId: uuid,
+    batch: { type: 'number' }, presentCopyIds: nullable(text) } };
 
 const bad = (outcome, details) => ({ outcome, details });
 const isBusy = (error) => isResolutionLockBusy(error) || ['P2028', 'P2034'].includes(error.code);
@@ -63,6 +72,8 @@ async function safeAnchor(transaction, section, sensor, candidate, now, capacity
   if (mg === null || mg > capacity) return false;
 
   const old = section.baselineReading;
+  if (section.weightEvidenceAfter && (candidate.measuredAt <= section.weightEvidenceAfter ||
+      candidate.receivedAt <= section.weightEvidenceAfter)) return false;
   if (section.baselineVerifiedAt && (candidate.measuredAt <= section.baselineVerifiedAt ||
       candidate.receivedAt <= section.baselineVerifiedAt)) return false;
   if (old?.deviceId === candidate.deviceId && candidate.sequence <= old.sequence) return false;
@@ -117,6 +128,9 @@ function historicalReadings(transaction, sectionId, current) {
   });
 }
 
+const hash = (value) => createHash('sha256').update(value).digest('hex');
+const presentDigest = (copies) => hash(copies.map(({ copyId }) => copyId).join('\n'));
+
 async function snapshot(transaction, sectionId, now, { restorationEventId, cancelledCopyId, history = false } = {}) {
   const section = await transaction.section.findUnique({ where: { sectionId }, select: baselineSelect });
   if (!section) return bad('missing');
@@ -130,19 +144,32 @@ async function snapshot(transaction, sectionId, now, { restorationEventId, cance
     where: { deviceId: sensor.deviceId }, orderBy: [{ sequence: 'desc' }, { readingId: 'desc' }],
     select: readingSelect,
   });
-  const capacity = weightCapacityMilligrams();
+  const capacity = weightCapacityMilligrams(section);
+  const capacityState = await sectionCapacity(transaction, section);
   const noise = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5';
   const configured = capacity !== null && isWeightNoiseTolerance(noise);
   const eligibleReading = configured && await safeAnchor(transaction, section, sensor, current, now, capacity);
-  const copies = await transaction.bookCopy.findMany({
-    where: { sectionId, status: { not: 'archived' } }, orderBy: { copyId: 'asc' }, take,
-    select: { copyId: true, status: true, registeredWeight: true, archivedAt: true },
-  });
-  const loans = await transaction.borrowing.findMany({
-    where: { copy: { sectionId }, lifecycleStatus: { in: openLoanStatuses } },
-    orderBy: { borrowingId: 'asc' }, take,
-    select: { copyId: true, borrowingId: true, lifecycleStatus: true, returnedAt: true },
-  });
+  const copies = [];
+  const loans = [];
+  let after;
+  for (;;) {
+    const page = await transaction.bookCopy.findMany({
+      where: { sectionId, ...(after && { copyId: { gt: after } }), OR: [
+        { status: { not: 'archived' } }, { borrowings: { some: { lifecycleStatus: { in: openLoanStatuses } } } },
+      ] }, orderBy: { copyId: 'asc' }, take: reconciliationLimit,
+      select: { copyId: true, status: true, registeredWeight: true, archivedAt: true, borrowings: {
+        where: { lifecycleStatus: { in: openLoanStatuses } }, orderBy: { borrowingId: 'asc' },
+        select: { copyId: true, borrowingId: true, lifecycleStatus: true, returnedAt: true },
+      } },
+    });
+    for (const { borrowings, ...copy } of page) {
+      copies.push(copy);
+      loans.push(...borrowings);
+    }
+    if (page.length < reconciliationLimit) break;
+    after = page.at(-1).copyId;
+  }
+  loans.sort((a, b) => a.borrowingId.localeCompare(b.borrowingId));
   const anchor = section.baselineReading;
   const priorWeight = anchor && configured && new decimal(anchor.weightGrams.toFixed());
   const unanchored = priorWeight ? { OR: [
@@ -171,10 +198,10 @@ async function snapshot(transaction, sectionId, now, { restorationEventId, cance
     where: { deviceId: sensor.deviceId, sectionId: { not: sectionId }, processingStatus: pending },
     select: { readingId: true },
   });
-  const bounded = [copies, loans, readings, events].every((rows) => rows.length <= reconciliationLimit);
+  const bounded = [readings, events].every((rows) => rows.length <= reconciliationLimit);
   const loansByCopy = new Map(loans.map((loan) => [loan.copyId, loan]));
   const validInventory = loansByCopy.size === loans.length &&
-    loans.every((loan) => !loan.returnedAt && copies.some((copy) => copy.copyId === loan.copyId)) &&
+    loans.every((loan) => !loan.returnedAt) &&
     copies.every((copy) => copy.archivedAt === null && copy.registeredWeight.isFinite() &&
       copy.registeredWeight.gt(0) && (copy.status === 'available' ? !loansByCopy.has(copy.copyId)
         : loansByCopy.get(copy.copyId)?.lifecycleStatus === copy.status));
@@ -194,27 +221,39 @@ async function snapshot(transaction, sectionId, now, { restorationEventId, cance
     [!bounded, 'EVIDENCE_LIMIT_EXCEEDED'],
     [bounded && !validInventory, 'INCONSISTENT_INVENTORY'],
     [!configured, 'WEIGHT_POLICY_UNAVAILABLE'],
+    [capacityState.maximum && capacityState.reserved.gt(capacityState.maximum), 'SECTION_WEIGHT_CAPACITY_EXCEEDED'],
     [!current || !current.stable, 'STABLE_READING_UNAVAILABLE'],
     [Boolean(foreignPending) || (current?.stable && configured && !eligibleReading), 'UNSAFE_READING_EVIDENCE'],
     [difference && difference.abs().gt(noise), 'WEIGHT_MISMATCH'],
   ].filter(([condition]) => condition).map(([, code]) => code);
+  const inventory = copies.map(({ copyId, status, registeredWeight }) => ({
+    copyId, status, registeredWeight: registeredWeight.toFixed(), openBorrowingId: loansByCopy.get(copyId)?.borrowingId ?? null,
+  }));
+  const inventorySnapshotToken = hash(JSON.stringify({ sectionId, inventory, loans }));
+  const large = copies.length > reconciliationLimit;
   const view = { sectionId, requiresReconciliation: section.requiresReconciliation, sensor,
+    capacity: capacityState.view, inventorySnapshotToken, assignedCopyCount: copies.length,
+    expectedPresentCopyCount: presentCopies.length, inventoryConfirmationMode: large ? 'digest' : 'ids',
     baseline: baselineView(section), reading: eligibleReading ? readingView(current) : null,
-    presentCopies: presentCopies.slice(0, reconciliationLimit), openBorrowings: loans.slice(0, reconciliationLimit)
-      .map(({ returnedAt: _returnedAt, ...loan }) => loan),
+    ...(!large && { presentCopies, openBorrowings: loans.map(({ returnedAt: _returnedAt, ...loan }) => loan) }),
     expectedWeightGrams: total?.toFixed() ?? null, differenceGrams: difference?.toFixed() ?? null,
     readingsToReview: readings.slice(0, reconciliationLimit).map(readingView),
     weightEvents: events.slice(0, reconciliationLimit), eligible: blockers.length === 0, blockingReasons: blockers };
   const snapshotToken = view.eligible && !restorationEventId && !cancelledCopyId ? createHash('sha256')
-    .update(JSON.stringify({ view, copies: copies.map(({ copyId, status, registeredWeight }) =>
-      [copyId, status, registeredWeight.toFixed()]), policy: [capacity.toString(), noise] })).digest('hex') : null;
+    .update(JSON.stringify({ view, boundary: section.weightEvidenceAfter, policy: [capacity.toString(), noise] })).digest('hex') : null;
   const historyRows = history && section.requiresReconciliation && !active && readings.length > reconciliationLimit
     ? await historicalReadings(transaction, sectionId, current) : [];
   const historicalReview = historyRows.length ? {
     readings: historyRows.map(readingView), snapshotToken: historyToken(section, sensor, historyRows),
   } : null;
   return { preview: { ...view, snapshotToken, ...(historicalReview && { historicalReview }) },
-    section, current, readings, historyRows };
+    section, current, readings, historyRows, presentCopies, inventory };
+}
+
+function matchesInventory(state, request) {
+  if (request.presentCopyIds) return sameIds(request.presentCopyIds, state.presentCopies.map(({ copyId }) => copyId));
+  return request.inventorySnapshotToken === state.preview.inventorySnapshotToken &&
+    request.presentCopyCount === state.presentCopies.length && request.presentCopyDigest === presentDigest(state.presentCopies);
 }
 
 // The event writer holds the shared resolution and Section locks. The assessment
@@ -236,30 +275,43 @@ async function lockEvidenceInventory(transaction, sectionId, readingId) {
 export async function verifyRestoredInventory(transaction, event, request) {
   const { sectionId, weightEventId, detectedAt } = event;
   if (!await lockEvidenceInventory(transaction, sectionId, request.readingId)) return false;
-  const { preview, current } = await snapshot(transaction, sectionId, await dbNow(transaction), { restorationEventId: weightEventId });
+  const state = await snapshot(transaction, sectionId, await dbNow(transaction), { restorationEventId: weightEventId });
+  const { preview, current } = state;
   return preview.eligible && current.readingId === request.readingId &&
     current.measuredAt > detectedAt && current.receivedAt > detectedAt &&
-    sameIds(request.presentCopyIds, preview.presentCopies.map(({ copyId }) => copyId));
+    matchesInventory(state, request);
 }
 
 // The cancellation writer already holds the resolution and Section locks.
 export async function verifyCancellationInventory(transaction, { sectionId, copyId, boundary }, request) {
   if (!await lockEvidenceInventory(transaction, sectionId, request.readingId)) return null;
-  const { preview, current } = await snapshot(transaction, sectionId, await dbNow(transaction), { cancelledCopyId: copyId });
+  const state = await snapshot(transaction, sectionId, await dbNow(transaction), { cancelledCopyId: copyId });
+  const { preview, current } = state;
   if (!preview.eligible || current.readingId !== request.readingId ||
       current.measuredAt <= boundary || current.receivedAt <= boundary ||
-      !request.presentCopyIds.includes(copyId) ||
-      !sameIds(request.presentCopyIds, preview.presentCopies.map(({ copyId: id }) => id))) return null;
+      !state.presentCopies.some((copy) => copy.copyId === copyId) || !matchesInventory(state, request)) return null;
   return current;
 }
 
-export async function previewReconciliation(sectionId) {
+export async function previewReconciliation(sectionId, { limit = reconciliationLimit, cursor } = {}) {
   const { prisma } = await import('../config/database.js');
   try {
     return await prisma.$transaction(async (transaction) => {
       await transaction.$queryRaw`SET TRANSACTION READ ONLY`;
       const state = await snapshot(transaction, sectionId, await dbNow(transaction), { history: true });
-      return state.outcome ? state : { preview: state.preview };
+      if (state.outcome) return state;
+      const { preview, inventory } = state;
+      let start = 0;
+      if (cursor) {
+        const [token, last] = cursor.split('.');
+        const index = inventory.findIndex(({ copyId }) => copyId === last);
+        if (token !== preview.inventorySnapshotToken || index < 0) return bad('changed');
+        start = index + 1;
+      }
+      const items = inventory.slice(start, start + limit);
+      preview.inventoryPage = { items, nextCursor: start + items.length < inventory.length
+        ? `${preview.inventorySnapshotToken}.${items.at(-1).copyId}` : null };
+      return { preview };
     }, { isolationLevel: 'RepeatableRead', maxWait: 2000, timeout: 5000 });
   } catch (error) {
     if (isBusy(error)) return bad('busy');
@@ -284,7 +336,7 @@ function sectionAudit(section, reading, request) {
   return { sectionId: section.sectionId, requiresReconciliation: section.requiresReconciliation,
     baselineReadingId: section.baselineReadingId, baselineWeightGrams: section.baselineWeightGrams?.toFixed() ?? null,
     baselineVerifiedAt: section.baselineVerifiedAt, deviceId: reading?.deviceId ?? null,
-    sensorId: reading?.sensorId ?? null, presentCopyIds: request?.presentCopyIds.join(',') ?? null,
+    sensorId: reading?.sensorId ?? null, presentCopyIds: request?.presentCopyIds?.join(',') ?? null,
     reviewedReadingIds: request?.reviewedReadingIds.join(',') ?? null,
     physicalInventoryConfirmed: request ? true : null,
     currentWeightGrams: section.currentWeightGrams?.toFixed() ?? null, weightMeasuredAt: section.weightMeasuredAt };
@@ -339,9 +391,10 @@ export async function confirmReconciliation(context, sectionId, request) {
       const { preview, section, current, readings } = state;
       if (!preview.eligible) return bad('blocked', { blockingReasons: preview.blockingReasons });
       if (request.snapshotToken !== preview.snapshotToken) return bad('changed');
-      const presentCopyIds = preview.presentCopies.map(({ copyId }) => copyId);
+      const presentCopyIds = state.presentCopies.map(({ copyId }) => copyId);
       const reviewedReadingIds = readings.map(({ readingId }) => readingId);
-      if (request.readingId !== current.readingId || !sameIds(request.presentCopyIds, presentCopyIds) ||
+      if (request.inventorySnapshotToken && request.inventorySnapshotToken !== preview.inventorySnapshotToken) return bad('changed');
+      if (request.readingId !== current.readingId || !matchesInventory(state, request) ||
           !sameIds(request.reviewedReadingIds, reviewedReadingIds)) return bad('selection');
       await transaction.$queryRaw`
         SELECT reading_id FROM weight_readings WHERE reading_id = ANY(${[current.readingId, ...reviewedReadingIds]}::uuid[])
@@ -357,9 +410,28 @@ export async function confirmReconciliation(context, sectionId, request) {
         baselineReadingId: current.readingId, baselineWeightGrams: current.weightGrams, baselineVerifiedAt: now,
         currentWeightGrams: current.weightGrams, weightMeasuredAt: current.measuredAt, requiresReconciliation: false,
       } });
-      await recordAdminAudit(transaction, proof, sectionPolicy, { entityId: sectionId, reason: reconciliationAnchorReason,
-        previousData: sectionAudit(prior, section.baselineReading), newData: sectionAudit(next, current, request) });
-      return { receipt: { sectionId, requiresReconciliation: false, baseline: baselineView(next), presentCopyIds, reviewedReadingIds } };
+      const previousData = sectionAudit(prior, section.baselineReading);
+      const newData = sectionAudit(next, current, request);
+      const digest = !request.presentCopyIds;
+      if (digest) {
+        Object.assign(previousData, { presentCopyCount: null, presentInventoryFingerprint: null });
+        Object.assign(newData, { presentCopyCount: request.presentCopyCount, presentInventoryFingerprint: request.presentCopyDigest });
+      }
+      await recordAdminAudit(transaction, proof, digest ? sectionDigestPolicy : sectionPolicy, {
+        entityId: sectionId, reason: reconciliationAnchorReason, previousData, newData,
+      });
+      if (!request.presentCopyIds) {
+        for (let offset = 0; offset < presentCopyIds.length; offset += reconciliationLimit) {
+          const batch = { sectionId, readingId: current.readingId, batch: offset / reconciliationLimit };
+          await recordAdminAudit(transaction, proof, inventoryAuditPolicy, { entityId: sectionId, reason: inventoryAuditReason,
+            previousData: { ...batch, presentCopyIds: null },
+            newData: { ...batch, presentCopyIds: presentCopyIds.slice(offset, offset + reconciliationLimit).join(',') } });
+        }
+      }
+      return { receipt: { sectionId, requiresReconciliation: false, baseline: baselineView(next), reviewedReadingIds,
+        ...(request.presentCopyIds ? { presentCopyIds } : {
+          presentCopyCount: presentCopyIds.length, presentCopyDigest: request.presentCopyDigest,
+        }) } };
     }, { isolationLevel: 'ReadCommitted', maxWait: 2000, timeout: 5000 });
   } catch (error) {
     if (isBusy(error)) return bad('busy');

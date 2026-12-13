@@ -1,4 +1,5 @@
 import { recordAdminAudit } from './admin-audit.js';
+import { sectionCapacity, capacityConflict } from './section-capacity.service.js';
 import { createAuditedBook } from './admin-book.service.js';
 import { lockAdminSection } from './admin-section.service.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
@@ -91,7 +92,7 @@ async function eligibility(transaction, sectionId, now, starting) {
     where: { sectionId }, include: { baselineReading: true },
   });
   const noise = process.env.SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS ?? '5';
-  const capacity = weightCapacityMilligrams();
+  const capacity = weightCapacityMilligrams(section);
   if (!capacity || !isWeightNoiseTolerance(noise)) return result('busy');
   const noiseMg = weightMilligramsFromLiteral(noise);
   const [invalidInventory] = await transaction.$queryRaw`
@@ -125,6 +126,8 @@ async function eligibility(transaction, sectionId, now, starting) {
     if (used || section.currentWeightGrams !== null || section.weightMeasuredAt !== null) return result('sectionUnsafe');
   }
   if (starting) {
+    const full = capacityConflict(sectionId, await sectionCapacity(transaction, section));
+    if (full) return full;
     const pending = await transaction.weightReading.findFirst({
       where: { OR: [{ sectionId }, { deviceId: sensor.deviceId }],
         readingId: section.baselineReadingId ? { not: section.baselineReadingId } : undefined,
@@ -351,6 +354,8 @@ export function advanceRegistration(context, registrationId, { action, reason })
     }
     const post = afterEvidence(evidence.rows, registration, now, check.noiseMg);
     if (post.outcome) return post;
+    const full = capacityConflict(found.sectionId, await sectionCapacity(transaction, check.section), post.weight);
+    if (full) return full;
     return finalize(transaction, proof, check.section, registration, evidence.rows, post, now);
   });
 }

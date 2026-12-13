@@ -29,8 +29,9 @@ export function weightMilligramsFromLiteral(literal) {
   return parts ? BigInt(parts[1]) * 1000n + BigInt((parts[2] ?? '').padEnd(3, '0')) : null;
 }
 
-export function weightCapacityMilligrams() {
-  const capacity = weightMilligramsFromLiteral(process.env.SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS ?? defaultCapacityGrams);
+export function weightCapacityMilligrams(section) {
+  const capacity = weightMilligramsFromLiteral(section?.maxWeightGrams?.toFixed() ??
+    process.env.SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS ?? defaultCapacityGrams);
   return capacity > 0n ? capacity : null;
 }
 
@@ -70,19 +71,18 @@ export async function findTrustedReadingClock(transaction, deviceId, beforeSeque
 }
 
 export async function ingestWeightReading(reading, weightMilligrams) {
-  const capacity = weightCapacityMilligrams();
-  if (capacity === null) return { error: 'READING_SERVICE_UNAVAILABLE' };
   const { prisma } = await import('../config/database.js');
   const { deviceId, sectionId, deviceMessageId, sensorId, weightGrams, stable, sequence, measuredAt, receivedAt } = reading;
 
   return prisma.$transaction(async (transaction) => {
     // Future matching and registration writers can serialize on the same section row.
     const [section] = await transaction.$queryRaw`
-      SELECT last_read_at AS "weightMeasuredAt" FROM sections
+      SELECT last_read_at AS "weightMeasuredAt", max_weight_g AS "maxWeightGrams",
+        weight_evidence_after AS "weightEvidenceAfter" FROM sections
       WHERE section_id = ${sectionId}::uuid FOR UPDATE
     `;
     const [device] = await transaction.$queryRaw`
-      SELECT section_id AS "sectionId", sensor_id AS "sensorId", type::text AS type
+      SELECT section_id AS "sectionId", sensor_id AS "sensorId", type::text AS type, status::text
       FROM devices WHERE device_id = ${deviceId}::uuid AND retired_at IS NULL FOR UPDATE
     `;
     if (!device) return { error: 'DEVICE_NOT_FOUND' };
@@ -102,7 +102,8 @@ export async function ingestWeightReading(reading, weightMilligrams) {
       }
       return { created: false, reading: receipt(previousMessage) };
     }
-    if (weightMilligrams > capacity) return { error: 'VALIDATION_ERROR' };
+    const capacity = weightCapacityMilligrams(section);
+    if (capacity === null) return { error: 'READING_SERVICE_UNAVAILABLE' };
 
     const prior = await transaction.weightReading.findFirst({
       where: { deviceId }, orderBy: { sequence: 'desc' },
@@ -129,7 +130,10 @@ export async function ingestWeightReading(reading, weightMilligrams) {
     const reconciledAt = lastReconciliation && Date.parse(lastReconciliation.boundary);
     const beforeReconciliation = lastReconciliation &&
       (!Number.isFinite(reconciledAt) || measuredAt <= reconciledAt || receivedAt <= reconciledAt);
-    const unsafe = Boolean(closedRegistration) || beforeReconciliation || !timelyWeightObservation(measuredAt, receivedAt) ||
+    const overload = weightMilligrams > capacity;
+    const unsafe = overload || device.status === 'error' ||
+      (section.weightEvidenceAfter && (measuredAt <= section.weightEvidenceAfter || receivedAt <= section.weightEvidenceAfter)) ||
+      Boolean(closedRegistration) || beforeReconciliation || !timelyWeightObservation(measuredAt, receivedAt) ||
       (lastTrusted && measuredAt < lastTrusted.measuredAt) ||
       (section.weightMeasuredAt !== null && measuredAt < section.weightMeasuredAt);
     const registration = !unsafe && await transaction.registrationSession.findFirst({
@@ -146,7 +150,8 @@ export async function ingestWeightReading(reading, weightMilligrams) {
       data: { ...reading, processingStatus }, select: receiptFields,
     });
     if (unsafe) {
-      await transaction.section.update({ where: { sectionId }, data: { requiresReconciliation: true } });
+      await transaction.section.update({ where: { sectionId }, data: { requiresReconciliation: true,
+        ...(overload && { weightEvidenceAfter: new Date(Math.max(receivedAt, section.weightEvidenceAfter ?? 0)) }) } });
     } else if (processingStatus === 'queued' && !registration) {
       await transaction.section.update({
         where: { sectionId }, data: { currentWeightGrams: weightGrams, weightMeasuredAt: measuredAt },

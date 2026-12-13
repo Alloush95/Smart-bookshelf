@@ -1,5 +1,5 @@
 import { Prisma } from '../generated/prisma/client.ts';
-import { reconciliationAnchorReason } from './weight-reading.service.js';
+import { reconciliationAnchorReason, weightCapacityMilligrams } from './weight-reading.service.js';
 
 // PostgreSQL stores weights as DECIMAL(65,30). Use enough precision for subtraction.
 const ExactDecimal = Prisma.Decimal.clone({ precision: 66 });
@@ -147,6 +147,10 @@ async function classifyWeightReading(transaction, {
   if (!sensor?.sensorId?.trim()) return blocked('SENSOR_NOT_CONFIGURED');
 
   const baseline = section.baselineReading;
+  const capacity = weightCapacityMilligrams(section);
+  if (capacity === null || (baseline && baseline.weightGrams.gt(new ExactDecimal(capacity.toString()).div(1000)))) {
+    return blocked('BASELINE_CAPACITY_UNSAFE');
+  }
   const baselineProblem = baselineBlockReason(section, baseline, sensor);
   if (baselineProblem) return blocked(baselineProblem);
   if (selection && (!section.baselineWeightGrams.eq(selection.previousWeightGrams) ||
@@ -174,7 +178,10 @@ async function classifyWeightReading(transaction, {
     return blocked('READING_ASSIGNMENT_INVALID');
   }
   const expectedStatus = selection ? 'processed' : 'queued';
-  if (!reading.stable || reading.processingStatus !== expectedStatus || !validWeight(reading.weightGrams)) {
+  if (!reading.stable || reading.processingStatus !== expectedStatus || !validWeight(reading.weightGrams) ||
+      reading.weightGrams.gt(new ExactDecimal(capacity.toString()).div(1000)) ||
+      (section.weightEvidenceAfter && (reading.measuredAt <= section.weightEvidenceAfter ||
+        reading.receivedAt <= section.weightEvidenceAfter))) {
     return blocked('READING_INELIGIBLE');
   }
   const registrationReading = await transaction.registrationSession.findFirst({

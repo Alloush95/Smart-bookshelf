@@ -172,6 +172,8 @@ model Section {
   side                   SectionSide
   /// Latest accepted stable sensor measurement; not the reconciled matching baseline.
   currentWeightGrams     Decimal?              @map("current_weight_g")
+  maxWeightGrams         Decimal?              @map("max_weight_g") @db.Decimal(65, 30)
+  weightEvidenceAfter    DateTime?             @map("weight_evidence_after") @db.Timestamptz(3)
   /// Timestamp of the latest accepted stable sensor measurement.
   weightMeasuredAt       DateTime?             @map("last_read_at") @db.Timestamptz(3)
   /// Reconciled reference for subsequent matching; a verified baseline does not prove book identity.

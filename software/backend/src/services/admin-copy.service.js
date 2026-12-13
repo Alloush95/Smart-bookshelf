@@ -1,4 +1,5 @@
 import { recordAdminAudit } from './admin-audit.js';
+import { capacityConflict, sectionCapacity } from './section-capacity.service.js';
 import { lockAdminSections, setSectionReconciliation } from './admin-section.service.js';
 import { authorizeAdminTransaction } from './admin-sessions.js';
 import { isResolutionLockBusy, lockWeightResolution } from './resolution-locks.js';
@@ -75,6 +76,11 @@ export async function correctAdminCopy(context, copyId, { sectionId, reason }) {
         }
       }
       let data = { sectionId };
+      if (sectionId !== undefined) {
+        const destination = await transaction.section.findUniqueOrThrow({ where: { sectionId } });
+        const full = capacityConflict(sectionId, await sectionCapacity(transaction, destination), prior.registeredWeight.toFixed());
+        if (full) return full;
+      }
       if (reason !== undefined) {
         const [{ now }] = await transaction.$queryRaw`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
         data = { status: 'archived', archivedAt: now, archivedByAdminId: proof.admin.adminId, archiveReason: reason };

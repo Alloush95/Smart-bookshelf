@@ -11,7 +11,9 @@ import { patchAdminCopy, postAdminCopyArchive } from '../controllers/admin-opera
 const router = express.Router();
 const parseBook = parseAdminMetadata('Book');
 const parseBookcase = parseAdminMetadata('Bookcase');
-const parseSection = parseAdminMetadata('Section');
+const parseSection = parseAdminMetadata('Section', (key, value, context) =>
+  key === 'maxWeightGrams' && typeof value === 'number' &&
+    !/^(0|[1-9]\d{0,8})(\.\d{1,3})?$/.test(context?.source) ? NaN : value);
 const parseShelf = parseAdminMetadata('Shelf', (key, value, context) =>
   // Validate the literal before a fraction can round to an integer.
   key === 'shelfNumber' && typeof value === 'number' && !/^[1-9]\d{0,9}$/.test(context?.source) ? NaN : value);

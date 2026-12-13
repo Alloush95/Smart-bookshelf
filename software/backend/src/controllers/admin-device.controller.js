@@ -13,6 +13,7 @@ const limits = new Map([['sectionId', 36], ['type', 13], ['hardwareAddress', 128
 const required = ['sectionId', 'type', 'hardwareAddress'];
 const updateLimits = new Map([['sectionId', 36], ['hardwareAddress', 128], ['sensorId', 128]]);
 const registrationErrors = {
+  capacityRequired: [409, 'SECTION_CAPACITY_CONFIGURATION_REQUIRED', 'Configure the section weight capacity before commissioning a sensor.'],
   missing: [404, 'SECTION_NOT_FOUND', 'Section not found.'],
   invalidStructure: [409, 'SHELF_STRUCTURE_INVALID', 'The shelf does not have the required section structure.'],
   assignmentConflict: [409, 'DEVICE_ASSIGNMENT_CONFLICT', 'An active device of this type is already assigned.'],

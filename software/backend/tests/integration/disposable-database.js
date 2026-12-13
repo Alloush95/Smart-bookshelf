@@ -25,6 +25,7 @@ const migrationNames = [
   '20261210172756_init_database',
   '20261210190000_registration_reading_dependencies',
   '20261211172301_admin_session_foundation',
+  '20261213090000_section_weight_capacity',
 ];
 export const disposableApplicationTables = [
   'admin_sessions',

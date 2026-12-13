@@ -338,7 +338,7 @@ function isUniqueLocalReturn(match) {
 
 async function hasUnchangedTail(transaction, head, now, referenceWeight, noiseToleranceGrams) {
   if (head.pendingCount === 1n) return true;
-  const capacity = weightCapacityMilligrams();
+  const capacity = weightCapacityMilligrams(head);
   if (capacity === null) return false;
   // Inspect the entire sequence through the last queued observation. Return
   // only the aggregate proof, so memory and matching work do not grow with the tail.
@@ -434,6 +434,7 @@ async function foreignReturnBlockReason(transaction, sectionId, noiseToleranceGr
       reading.measured_at AS "measuredAt", reading.received_at AS "receivedAt",
       reading.sequence, reading.weight_g::text AS "weightGrams",
       section.baseline_weight_g::text AS "baselineWeightGrams",
+      section.max_weight_g AS "maxWeightGrams",
       count(*) OVER section_stream AS "pendingCount",
       max(reading.sequence) OVER section_stream AS "lastSequence",
       bool_or(reading.processing_status <> 'queued') OVER section_stream AS "requiresReview",
@@ -615,7 +616,9 @@ function availableRemovalCopies(sectionId, copyIds) {
 }
 
 async function safeReturnObservation(transaction, reading, noise) {
-  const capacity = weightCapacityMilligrams();
+  const section = await transaction.section.findUniqueOrThrow({ where: { sectionId: reading.sectionId },
+    select: { maxWeightGrams: true } });
+  const capacity = weightCapacityMilligrams(section);
   const weight = weightMilligramsFromLiteral(reading.weightGrams.toFixed());
   if (!capacity || weight === null || weight > capacity || !timelyWeightObservation(reading.measuredAt, reading.receivedAt)) {
     return false;
