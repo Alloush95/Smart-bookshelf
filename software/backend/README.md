@@ -2,13 +2,17 @@
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
-The Express application serves `GET /api/health` and ten public inventory endpoints for books, copies, assigned copy locations, bookcases, and sections. Section detail includes effective device connectivity. Phase 3 implements public copy Locate and controller-authenticated heartbeat, LED command polling, and command acknowledgement. The [API contract](../../docs/API_CONTRACT.md) marks provisional behavior and future interfaces.
+## Current implementation status
+
+Phase 6 merged through PR #7. The 52 endpoints cover inventory and copy location, Locate, lending and returns, administrator sessions, audited inventory and device management, physical registration, section capacity, event resolution and reconciliation. Section detail includes effective device connectivity. The [API contract](../../docs/API_CONTRACT.md) distinguishes implemented behavior from proposals.
+
+Controllers use authenticated HTTP REST for heartbeats, weight readings, LED command polling and acknowledgements. The frontend can subscribe to four public SSE event types and refresh state through REST. [Post-merge verification](../../docs/PHASE_6_COMPLETION_REPORT.md#final-merged-checkpoint) passed 436 tests across 33 files using disposable PostgreSQL and simulated controllers. Phase 7 has not started. React integration, controlled queue activation and physical Arduino qualification remain pending.
 
 `GET /api/health` reports process liveness. It does not check database readiness. On SIGINT or SIGTERM, the server stops accepting connections, allows up to five seconds for HTTP requests to finish, then closes any remaining HTTP connections and disconnects Prisma. Shutdown has a ten-second overall deadline. Server-side HTTP errors emit a diagnostic with the error code and the same request ID returned to the caller.
 
 ## Device heartbeat
 
-Phase 3 implements `POST /api/v1/devices/{deviceId}/heartbeat`. HTTP REST, bearer credentials, a 10-second heartbeat interval, and a 30-second offline threshold are provisional pending hardware-team confirmation. Use HTTPS with certificate validation on deployed networks. A physical Arduino must use the backend's reachable LAN or deployment hostname. Its localhost points to the Arduino itself.
+Phase 3 introduced `POST /api/v1/devices/{deviceId}/heartbeat`. HTTP REST, bearer credentials, a 10-second heartbeat interval, and a 30-second offline threshold are provisional pending hardware-team confirmation. Use HTTPS with certificate validation on deployed networks. A physical Arduino must use the backend's reachable LAN or deployment hostname. Its localhost points to the Arduino itself.
 
 1. Identify the existing non-retired logical device UUIDs assigned to each Arduino. Include each sensor and LED that controller may report. Provision one credential per physical controller.
 2. Generate a 32-byte random token encoded as 64 hex characters. Give the token to the controller using the team's private provisioning channel. The server stores only the SHA-256 digest of the **token text**, including its original casing. For local PowerShell testing, these commands hold the token in memory and print only the digest:
@@ -62,7 +66,7 @@ Use the next sequence for an existing stream. New submissions return `201` with 
 
 If retries cannot restore continuity, stop the affected stream and notify an administrator. There is no automatic stream reset. The administrator uses the authenticated reconciliation GET and POST described in [Section reconciliation](#section-reconciliation). Historical review can cover up to 32 eligible readings at a time and preserves measurements, sequence history, and the hold. Ordinary processing can resume after final reconciliation with fresh, trustworthy sensor evidence and verified physical inventory. Controller credentials do not authorize either administrative request.
 
-Use nonnegative grams as a plain JSON decimal with up to three fractional digits. The provisional capacity is configurable through `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and ordinarily update measured section weight. During audited registration they queue for authenticated review without updating the section measurement. Unstable observations consume their sequence and are ignored for ordinary processing. Unsafe timing is retained for review and requires reconciliation. Ingestion leaves verified baselines and inventory untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
+Use nonnegative grams as a plain JSON decimal with up to three fractional digits. Administrators configure capacity per section. For legacy sections without an explicit limit, `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` supplies the fallback and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and ordinarily update measured section weight. During audited registration they queue for authenticated review without updating the section measurement. Unstable observations consume their sequence and are ignored for ordinary processing. Unsafe timing is retained for review and requires reconciliation. Ingestion leaves verified baselines and inventory untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
 
 ## Public Locate
 
@@ -201,15 +205,15 @@ The schema defines 15 models:
 | `BookCopy` | One physical copy, its section, registered weight, status, and archive fields. |
 | `Bookcase` | Bookcase identity and location. |
 | `Shelf` | Numbered shelf belonging to a bookcase. |
-| `Section` | Left/right shelf area, latest measured weight, verified baseline, and reconciliation flag. |
+| `Section` | Left/right shelf area, weight capacity, latest measured weight, verified baseline, evidence cutoff and reconciliation flag. |
 | `Device` | Logical weight-sensor or LED assignment to a section; not a physical Arduino controller mapping. |
 | `WeightReading` | Persisted device measurement and processing state. |
 | `WeightEvent` | Weight difference and its resolution state. |
-| `WeightEventCopy` | Association between a weight event and candidate physical copies. |
+| `WeightEventCopy` | Association between a resolved weight event and the confirmed physical copies. |
 | `Borrowing` | Removal, borrower confirmation, return, and cancellation timestamps/status. |
 | `RegistrationSession` | Administrative measured-weight registration snapshots and state. |
 | `DeviceCommand` | Persisted command target, payload, expiry, and lifecycle status. |
-| `Admin` | Administrative account record; authentication is not implemented. |
+| `Admin` | Administrator account used for email and password authentication. |
 | `AdminSession` | Administrator-owned opaque-token digest and issuance, expiry, and revocation timestamps. |
 | `AuditLog` | Administrative action history with polymorphic entity reference. |
 
@@ -336,7 +340,7 @@ Logical registration supplies a UUID and starts offline with null contact and re
 
 ### Administrative inventory and operational review
 
-The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited invalid-detection dismissal, selection of an offered removal, selection of an offered original-section return, and confirmation of restored physical inventory. Use the dashboard for bounded counts. Early LED OFF remains open in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited invalid-detection dismissal, selection of an offered removal, selection of an offered original-section return, and confirmation of restored physical inventory. Use the dashboard for bounded counts. For early LED release on confirmation, see the [automatic Locate LED lifecycle](#automatic-locate-led-lifecycle).
 
 For an ambiguous return, the operator verifies exactly one complete offered set with `select_return`. All selected copies must come from the detecting section and have open loans from that section. The backend rechecks the full candidate search and the original evidence before closing the loans. Refresh the event, section, inventory and borrowing views after a fresh decision.
 
@@ -458,7 +462,7 @@ Return and removal resolution remain internal. Database write coordination does 
 
 Complete matches retain nested candidate summaries in deterministic order. Return candidates include the original section ID for review. Unmatched and incomplete searches store empty lists. The event stores the selected measured weight and exact delta, with a server detection time and null resolution time. The reading becomes `processed` to indicate durable detection. Event resolution and confirmed copy associations are separate. A verified retry preserves the event ID, evidence, and timestamps. The transaction preserves inventory, borrowings, observations, and the verified baseline.
 
-Later stable readings still queue, and the unresolved event blocks matching. Public candidate selection is implemented in Phase 5. Administrative resolution remains Phase 6 work. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
+Later stable readings still queue, and the unresolved event blocks matching. Phase 5 introduced public candidate selection. Phase 6 added authenticated administrative resolution. See the [unresolved event contract](../../docs/API_CONTRACT.md#phase-4-internal-unresolved-event-persistence).
 
 ### Internal ordered queue processing
 
@@ -468,22 +472,26 @@ With an initial 1,400 g verified baseline and available 350 g, 450 g and 600 g c
 
 Before committing a unique local return, the processor checks the other sections for evidence that could hide a competing removal. Under the existing locks, a foreign stream can be shown non-conflicting when the normal classifier sees only unchanged readings or the complete matcher proves an independent original-section return followed by unchanged readings. The entire tail is checked against one fixed weight. It is not limited by the queue's per-invocation budget. The proof leaves the foreign stream untouched, so run the ordinary queue again for any remaining readings. Address genuine evidence conflicts through the existing review and reconciliation workflow. Delayed reports can still arrive after commit. Live ingestion remains disconnected from the processor pending hardware agreement on clock, ordering, delivery recovery and progress guarantees. See the [ordered processing contract](../../docs/API_CONTRACT.md#phase-4-internal-ordered-queue-processing).
 
-### Backend work still required
+### Application responsibilities and remaining integration work
 
-Database constraints do **not** implement these workflows or invariants:
+Database constraints alone cannot enforce every workflow. The application handles the following responsibilities.
 
 - Enforcing exactly two sections per shelf. Unique position/side constraints do not prevent a shelf from having fewer sections.
 - Validate that the selected baseline reading is stable, fresh, from the correct section and sensor, and agrees with the stored baseline weight. Validate reading, event, section, and copy associations in the same transaction that changes inventory or advances the baseline.
 - Section-level transactional locking for matching, registration, and reconciliation.
-- Live integration of the existing matcher and queue, plus reconciliation in Phase 6.
+- The controlled queue uses the matcher and supports administrative reconciliation. Live queue activation remains an integration task.
 - Borrowing creation, mandatory-name confirmation, return/cancellation processing, and copy-status transitions.
 - Registration lifecycle and baseline initialization/advancement; reconciliation procedures.
+- Device authentication and provisioning, command delivery, acknowledgement, idempotency and expiry processing.
+- Transactional administrative corrections with allowlisted audit snapshots.
+
+Remaining integration and deployment tasks include the following.
+
 - Confirm device and sensor identity and the scope of sequence numbers across device restarts and replacement. Test freshness, ordering, and replay handling using the agreed rules. The database deduplicates a repeated message ID for one device; equal sequences with distinct message IDs are possible.
-- Device authentication/provisioning, command delivery, acknowledgement, idempotency, and expiry processing.
-- Enforce append-only audit history through runtime permissions or SQL protections. Allowlist snapshot fields and write administrative corrections and their audit records in the same transaction.
+- Enforce append-only audit history through runtime permissions or SQL protections.
 - Before deployment, provision a least-privilege application role separately from database bootstrap and migration authority. The local Compose bootstrap role is a superuser.
 
-SSE is the selected frontend notification transport. Hardware HTTP versus MQTT, authentication/provisioning, and physical hardware identity and sequence decisions remain unresolved. The API contract distinguishes implemented notification behavior from later proposals.
+The backend uses SSE for frontend notifications and authenticated HTTP REST for controllers. MQTT was a design proposal. Verify device identity and sequence persistence on physical hardware during integration. The API contract distinguishes implemented notification behavior from later proposals.
 
 ## Fresh-clone setup
 
@@ -712,7 +720,7 @@ data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction
 
 ```
 
-For unresolved removals, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Use only the candidate combinations offered by the pending response. For unresolved returns, a connected client can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrative retrieval and resolution of unresolved events belong to Phase 6.
+For unresolved removals, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Use only the candidate combinations offered by the pending response. For unresolved returns, a connected client can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrators can retrieve and resolve outstanding events through the Phase 6 review endpoints.
 
 Phase 5 retains the four documented SSE events. Inventory-wide and raw removal notifications are outside this workflow. A healthy stream can coexist with stale telemetry. Stable readings can update currentWeightGrams and weightMeasuredAt without a notification. Heartbeats update device status and lastSeenAt, while effectiveStatus can change on a REST read as contact ages. These changes have no Phase 5 SSE trigger.
 

@@ -229,3 +229,13 @@ Against the original services at `38202eee`, nine of 13 new HTTP cases failed. F
 All 15 focused tests and 146 affected integration tests passed. The full regression passed **436 tests across 33 files** (431 host and five seed), including the previous 421 tests, with zero failures, skips or cancellations. Focused and affected runs overlap the full suite. Prisma validation passed and all four migrations deployed to clean disposable PostgreSQL 17 databases. Both host and seed schemas reported up to date. All 100 JavaScript syntax checks, 62 documented JSON examples, 52 route pairs and whitespace checks passed. The backend retains 15 models, 11 enums and four public SSE event types. The disposable project was removed and the stopped development volume's read-only content fingerprints matched.
 
 The PostgreSQL driver concurrent-query deprecation warning remains. Dependency advisories remain unverified. These corrections are ready for targeted independent verification.
+
+## Final merged checkpoint
+
+[PR #7](https://github.com/Alloush95/Smart-bookshelf/pull/7) merged verified feature commit `c41a3dd2aaa570a12e50539e7850bb3438662239` into `main` at `76dad3201d8575b01aa18e883b724131f1f2aa00`. Both commits have Git tree `34808fcf0d3169a398a7476419404cc75fc7d976`.
+
+Before the merge, the first targeted run passed 11 of 15 tests. Four recovery previews returned `UNSAFE_READING_EVIDENCE` after the backend correctly blocked interrupted registrations. Four consecutive focused reruns and the complete suite passed. The root cause remains unresolved. The observation did not recur during local post-merge verification.
+
+Local post-merge verification passed. `GET /api/health` returned HTTP 200. All 15 focused tests passed on the first run. The complete suite passed **436 tests across 33 files** (431 host and five seed), with zero failures, skips or cancellations. The focused tests are included in that total. All four migrations deployed successfully to clean disposable PostgreSQL 17 databases.
+
+The development database remained stopped. Its read-only SHA-256 content fingerprint was identical before and after verification (`a0cab43d88529282fc5f5a42739f99106df2703fb9596561e3e637be67ebc844`). The disposable project was removed and the working tree was clean at that checkpoint. These are the recorded post-merge results. DOC-01 made documentation changes only and did not rerun the tests.
