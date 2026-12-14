@@ -4,6 +4,8 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { processWeightQueue } from '../../src/services/weight-queue.service.js';
+import { matchQueuedWeightReading } from '../../src/services/weight-matching.service.js';
+import { assertEventHandshake, openEventStream, readReturnedFrame } from './event-stream.js';
 import { recordUnresolvedWeightEvent, resolveUniqueRemoval, resolveUniqueReturn } from '../../src/services/weight-resolution.service.js';
 import {
   connectClient, countApplicationRows, snapshotApplicationRows, testUrlString, verifyTestDatabase,
@@ -125,6 +127,272 @@ async function assertStop(reason, sectionIds = [local], extra) {
   assert.deepEqual(await snapshotApplicationRows(guard), before);
   return result.stops[0];
 }
+
+async function queueIndependentReturns() {
+  await addCopy(20, 350, local);
+  await addCopy(21, 450, foreign);
+  await remove(local, 1050);
+  await remove(foreign, 950);
+  return [await addReading(local, 42, 1400), await addReading(foreign, 42, 1400)];
+}
+
+async function submitReturnSamples(sectionId, weights) {
+  const { deviceId, sensorId } = readingData(sectionId, 42, 1400);
+  const samples = [];
+  for (const [index, weightGrams] of weights.entries()) {
+    const sequence = 42 + index;
+    const response = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/devices/${deviceId}/readings`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ readingId: `http-${sequence}`, deviceId, sectionId, sensorId,
+        weightGrams, stable: true, sequence, measuredAt: new Date().toISOString() }),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 201, JSON.stringify(body));
+    assert.equal(body.processingStatus, 'queued');
+    samples.push(body.readingId);
+  }
+  return samples;
+}
+
+for (const [first, second] of [[local, foreign], [foreign, local]]) {
+  test(`F01 resolves returns with stable tails when ${first === local ? 'left' : 'right'} runs first`, async () => {
+    await addCopy(20, 350, local);
+    await addCopy(21, 450, foreign);
+    await remove(local, 1050);
+    await remove(foreign, 950);
+    const [head, tail] = await submitReturnSamples(first, [1400, 1400]);
+    const [otherHead, otherTail] = await submitReturnSamples(second, [1400, 1400]);
+    const priorBaseline = (await sectionState(second)).baselineReadingId;
+    const loans = await prisma.borrowing.findMany({ where: { copy: { bookId } }, include: { copy: true } });
+    const stream = await openEventStream(`http://127.0.0.1:${http.address().port}`);
+    try {
+      await assertEventHandshake(stream);
+      const step = await run([first], { limit: 1 });
+      assert.deepEqual(step.stops, [], 'An unchanged foreign tail must not stall an independent return');
+      assert.deepEqual(step.processed.map(({ readingId }) => readingId), [head]);
+      assert.equal((await sectionState(second)).baselineReadingId, priorBaseline);
+      assert.equal(await readingStatus({ readingId: otherHead }), 'queued');
+      assert.equal(await readingStatus({ readingId: otherTail }), 'queued');
+      const otherLoan = loans.find(({ copy }) => copy.sectionId === second);
+      assert.equal((await prisma.borrowing.findUniqueOrThrow({ where: { borrowingId: otherLoan.borrowingId } }))
+        .lifecycleStatus, 'awaiting_borrower_name');
+      assert.deepEqual((await run([second])).processed.map(({ readingId, outcome }) => [readingId, outcome]),
+        [[otherHead, 'resolved'], [otherTail, 'no_change']]);
+      assert.deepEqual((await run([first])).processed.map(({ readingId, outcome }) => [readingId, outcome]),
+        [[tail, 'no_change']]);
+      for (const [sectionId, returnId] of [[first, head], [second, otherHead]]) {
+        const before = loans.find(({ copy }) => copy.sectionId === sectionId);
+        const loan = await prisma.borrowing.findUniqueOrThrow({ where: { borrowingId: before.borrowingId },
+          include: { copy: true, returnEvent: { include: { copies: true } } } });
+        assert.equal(loan.lifecycleStatus, 'returned_unconfirmed');
+        assert.equal(loan.removalEventId, before.removalEventId);
+        assert.equal(loan.copy.status, 'available');
+        assert.equal(loan.returnEvent.readingId, returnId);
+        assert.deepEqual(loan.returnEvent.copies.map(({ copyId }) => copyId), [loan.copyId]);
+        const section = await sectionState(sectionId);
+        assert.equal(section.baselineReadingId, returnId);
+        assert.equal(section.baselineWeightGrams.toString(), '1400');
+        await readReturnedFrame(stream, loan, sectionId);
+      }
+      assert.equal(await readingStatus({ readingId: tail }), 'processed');
+      assert.equal(await readingStatus({ readingId: otherTail }), 'processed');
+      assert.equal(await prisma.weightEvent.count({ where: { direction: 'return' } }), 2);
+      assert.deepEqual(await run(sections), { outcome: 'drained', processed: [], stops: [] });
+      assert.equal(await Promise.race([stream.read(), delay(75, 'no extra frame')]), 'no extra frame');
+    } finally {
+      stream.close();
+    }
+  });
+}
+
+for (const first of sections) {
+  test(`independent correct-section returns progress with ${first === local ? 'left' : 'right'} processed first`, async () => {
+    const readings = await queueIndependentReturns();
+    const firstReading = readings.find(({ sectionId }) => sectionId === first);
+    const secondReading = readings.find(({ sectionId }) => sectionId !== first);
+    const loans = await prisma.borrowing.findMany({ where: { copy: { bookId } }, include: { copy: true } });
+    const stream = await openEventStream(`http://127.0.0.1:${http.address().port}`);
+    try {
+      await assertEventHandshake(stream);
+      const firstPass = await run([first]);
+      assert.deepEqual(firstPass.stops, [], 'An independently matched foreign return must not defer the local return');
+      assert.deepEqual(firstPass.processed.map(({ readingId }) => readingId), [firstReading.readingId]);
+      const secondPass = await run(sections);
+      assert.equal(secondPass.outcome, 'drained');
+      assert.deepEqual(secondPass.processed.map(({ readingId }) => readingId), [secondReading.readingId]);
+      for (const reading of [firstReading, secondReading]) {
+        const prior = loans.find(({ copy }) => copy.sectionId === reading.sectionId);
+        const loan = await prisma.borrowing.findUniqueOrThrow({
+          where: { borrowingId: prior.borrowingId }, include: { copy: true, returnEvent: { include: { copies: true } } },
+        });
+        assert.equal(loan.lifecycleStatus, 'returned_unconfirmed');
+        assert.equal(loan.borrowerName, null);
+        assert.equal(loan.removalEventId, prior.removalEventId);
+        assert.deepEqual(loan.returnedAt, reading.measuredAt);
+        assert.equal(loan.copy.status, 'available');
+        assert.equal(loan.returnEvent.readingId, reading.readingId);
+        assert.equal(loan.returnEvent.sectionId, reading.sectionId);
+        assert.deepEqual(loan.returnEvent.copies.map(({ copyId }) => copyId), [loan.copyId]);
+        const section = await sectionState(reading.sectionId);
+        assert.equal(section.baselineReadingId, reading.readingId);
+        assert.equal(section.baselineWeightGrams.toString(), '1400');
+        assert.equal(await readingStatus(reading), 'processed');
+        await readReturnedFrame(stream, loan, reading.sectionId);
+      }
+      const snapshot = await snapshotApplicationRows(guard);
+      assert.deepEqual(await run(sections), { outcome: 'drained', processed: [], stops: [] });
+      assert.deepEqual(await snapshotApplicationRows(guard), snapshot);
+      assert.equal(await Promise.race([stream.read(), delay(75, 'no extra frame')]), 'no extra frame');
+    } finally {
+      stream.close();
+    }
+  });
+}
+
+test('F01 checks all unchanged observations beyond the queue processing budget', async () => {
+  const [returned, candidate] = await queueIndependentReturns();
+  await addReading(local, 43, 1395);
+  const unstable = await addReading(foreign, 43, 800, { stable: false, processingStatus: 'ignored' });
+  const foreignTails = await prisma.weightReading.createManyAndReturn({
+    data: Array.from({ length: 102 }, (_, index) => readingData(foreign, 44 + index, index % 2 ? 1405 : 1395)),
+    select: { readingId: true, sequence: true },
+  });
+  foreignTails.sort((a, b) => Number(a.sequence - b.sequence));
+  // A meaningful change at the very end must still defer the other return.
+  const last = foreignTails.at(-1);
+  await prisma.weightReading.update({ where: { readingId: last.readingId }, data: { weightGrams: 1406 } });
+  await assertStop('FOREIGN_READING_PENDING');
+  await prisma.weightReading.update({ where: { readingId: last.readingId }, data: { weightGrams: 1405 } });
+  const first = await run([local]);
+  assert.equal(first.outcome, 'drained');
+  assert.deepEqual(first.processed.map(({ outcome }) => outcome), ['resolved', 'no_change']);
+  assert.equal((await sectionState()).baselineReadingId, returned.readingId);
+  assert.equal(await prisma.weightReading.count({ where: { sectionId: foreign, processingStatus: 'queued' } }), 103);
+  const batch = await run([foreign], { limit: 100 });
+  const remaining = await run([foreign]);
+  assert.equal(batch.outcome, 'budget_exhausted');
+  assert.equal(remaining.outcome, 'drained');
+  const processed = [...batch.processed, ...remaining.processed];
+  assert.deepEqual(processed.map(({ readingId }) => readingId), [candidate.readingId, ...foreignTails.map(({ readingId }) => readingId)]);
+  assert.equal(processed[0].outcome, 'resolved');
+  assert.ok(processed.slice(1).every(({ outcome }) => outcome === 'no_change'));
+  assert.equal(await readingStatus(unstable), 'ignored');
+  assert.equal((await sectionState(foreign)).baselineReadingId, candidate.readingId);
+});
+
+test('F01 rejects cumulative drift, gaps, unsafe timestamps, and a conflicting sensor assignment', async () => {
+  const [, candidate] = await queueIndependentReturns();
+  await addReading(foreign, 43, 1402);
+  await addReading(foreign, 44, 1404);
+  const tail = await addReading(foreign, 45, 1406);
+  const where = { readingId: tail.readingId };
+  await assertStop('FOREIGN_READING_PENDING');
+  await prisma.weightReading.update({ where, data: { weightGrams: 1405, sequence: 46n } });
+  await assertStop('FOREIGN_READING_PENDING');
+  await prisma.weightReading.update({ where, data: { sequence: 45n, measuredAt: candidate.measuredAt } });
+  await assertStop('FOREIGN_READING_PENDING');
+  await prisma.weightReading.update({ where, data: { measuredAt: tail.measuredAt,
+    receivedAt: new Date(tail.measuredAt.getTime() + 120_001) } });
+  await assertStop('FOREIGN_READING_PENDING');
+  await prisma.weightReading.update({ where, data: { receivedAt: tail.receivedAt, sensorId: 'old-scale' } });
+  await assertStop('FOREIGN_READING_PENDING');
+  await prisma.weightReading.update({ where, data: { sensorId: tail.sensorId } });
+  await prisma.registrationSession.create({ data: { sectionId: foreign, adminId, bookId } });
+  await assertStop('FOREIGN_READING_PENDING');
+});
+
+test('foreign return proof rejects a meaningful queue tail, wrong-section match, and reconciliation hold', async () => {
+  const [returned, candidate] = await queueIndependentReturns();
+  const tail = await addReading(foreign, 43, 950);
+  await assertStop('FOREIGN_READING_PENDING');
+  await prisma.weightReading.delete({ where: { readingId: tail.readingId } });
+
+  // The foreign sensor now reports the weight of the local loan instead.
+  await prisma.weightReading.update({ where: { readingId: candidate.readingId }, data: { weightGrams: 1300 } });
+  await assertStop('FOREIGN_READING_PENDING');
+  await prisma.weightReading.update({ where: { readingId: candidate.readingId }, data: { weightGrams: 1400 } });
+
+  await prisma.section.update({ where: { sectionId: foreign }, data: { requiresReconciliation: true } });
+  await assertStop('FOREIGN_READING_PENDING');
+  assert.equal(await readingStatus(returned), 'queued');
+});
+
+test('foreign return proof rejects ambiguous same-section candidates even when the local return is unique', async () => {
+  const [returned, candidate] = await queueIndependentReturns();
+  await prisma.weightReading.delete({ where: { readingId: candidate.readingId } });
+  await addCopy(22, 450, foreign);
+  const secondRemoval = await addReading(foreign, 42, 500);
+  assert.equal((await resolveUniqueRemoval(options(secondRemoval))).outcome, 'resolved');
+  await addReading(foreign, 43, 950);
+  await assertStop('FOREIGN_READING_PENDING');
+  assert.equal(await readingStatus(returned), 'queued');
+});
+
+test('foreign return proof rejects an incomplete search even when the local return is unique', async () => {
+  const [returned, candidate] = await queueIndependentReturns();
+  await prisma.weightReading.delete({ where: { readingId: candidate.readingId } });
+  for (let copy = 22; copy < 31; copy++) await addCopy(copy, 60, foreign);
+  const removal = await addReading(foreign, 42, 410);
+  assert.equal((await resolveUniqueRemoval(options(removal))).outcome, 'resolved');
+  const incomplete = await addReading(foreign, 43, 710);
+  const match = await prisma.$transaction((transaction) => matchQueuedWeightReading(transaction, options(incomplete)));
+  assert.equal(match.reason, 'COMBINATION_LIMIT');
+  assert.equal(match.searchComplete, false);
+  await assertStop('FOREIGN_READING_PENDING');
+  assert.equal(await readingStatus(returned), 'queued');
+});
+
+test('independent returns preserve history after rollback and concurrent retries', async () => {
+  const readings = await queueIndependentReturns();
+  const before = await snapshotApplicationRows(guard);
+  const [, foreignReading] = readings;
+  const retry = await fetch(`http://127.0.0.1:${http.address().port}/api/v1/devices/${foreignReading.deviceId}/readings`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      readingId: foreignReading.deviceMessageId, deviceId: foreignReading.deviceId, sectionId: foreign,
+      sensorId: foreignReading.sensorId, weightGrams: 1400, stable: true, sequence: 42,
+      measuredAt: foreignReading.measuredAt.toISOString(),
+    }),
+  });
+  assert.equal(retry.status, 200);
+  assert.equal((await retry.json()).readingId, foreignReading.readingId);
+  assert.deepEqual(await snapshotApplicationRows(guard), before);
+  const client = await connectClient(testUrlString);
+  try {
+    await client.query(`
+    CREATE FUNCTION fail_independent_return() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.baseline_weight_g = 1400 THEN RAISE EXCEPTION 'injected baseline failure'; END IF;
+      RETURN NEW;
+    END; $$;
+    CREATE TRIGGER fail_independent_return BEFORE UPDATE ON sections
+    FOR EACH ROW EXECUTE FUNCTION fail_independent_return();
+    `);
+    try {
+      await assertStop('PROCESSING_FAILED');
+      assert.deepEqual(await snapshotApplicationRows(guard), before);
+    } finally {
+      await client.query('DROP TRIGGER fail_independent_return ON sections; DROP FUNCTION fail_independent_return();');
+    }
+  } finally {
+    await client.end();
+  }
+  const results = await Promise.all([run(sections), run(sections)]);
+  results.push(await run(sections));
+  assert.deepEqual(results.flatMap(({ processed }) => processed.map(({ readingId }) => readingId)).sort(),
+    readings.map(({ readingId }) => readingId).sort());
+  const events = await prisma.weightEvent.findMany({
+    where: { sectionId: { in: sections } }, include: { copies: true },
+  });
+  assert.equal(events.length, 4);
+  assert.ok(events.every(({ copies }) => copies.length === 1));
+  for (const reading of readings) {
+    const loan = await prisma.borrowing.findFirstOrThrow({ where: { copy: { sectionId: reading.sectionId } } });
+    assert.equal(loan.removalEventId, events.find(({ sectionId, direction }) =>
+      sectionId === reading.sectionId && direction === 'removal').weightEventId);
+    assert.equal(loan.returnEventId, events.find(({ readingId }) => readingId === reading.readingId).weightEventId);
+  }
+});
 
 test('ordered removal, removal and unconfirmed return use their own measurements', async (t) => {
   await addCopy(20, 350);

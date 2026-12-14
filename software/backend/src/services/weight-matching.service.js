@@ -1,5 +1,5 @@
 import { Prisma } from '../generated/prisma/client.ts';
-import { classifyAmbiguousRemovalReading, classifyQueuedWeightReading } from './weight-detection.service.js';
+import { classifyAmbiguousRemovalReading, classifyAmbiguousReturnReading, classifyQueuedWeightReading } from './weight-detection.service.js';
 
 // Each DECIMAL(65,30) input has up to 65 significant digits; sums need extra headroom.
 const ExactDecimal = Prisma.Decimal.clone({ precision: 70 });
@@ -72,7 +72,7 @@ export function searchWeightCombinations(candidates, targetWeightGrams, matching
   return { outcome, searchComplete: true, combinations };
 }
 
-async function loadCandidates(transaction, sectionId, direction) {
+async function loadCandidates(transaction, sectionId, direction, upperWeight) {
   // The open-loan partial unique index makes this at most one row per copy.
   return transaction.$queryRaw`
     WITH candidates AS (
@@ -99,8 +99,9 @@ async function loadCandidates(transaction, sectionId, direction) {
     )
     SELECT "copyId", "sectionId", "weightGrams", consistent
     FROM candidates
-    WHERE NOT consistent OR (${direction} = 'removal' AND status = 'available')
-       OR (${direction} = 'return' AND status IN ('borrowed', 'awaiting_borrower_name'))
+    WHERE NOT consistent OR ("weightGrams" <= ${upperWeight}::numeric AND (
+      (${direction} = 'removal' AND status = 'available') OR
+      (${direction} = 'return' AND status IN ('borrowed', 'awaiting_borrower_name'))))
     ORDER BY consistent, "copyId"
     LIMIT ${matchingLimits.candidates + 1}
   `;
@@ -114,6 +115,11 @@ export async function matchQueuedWeightReading(transaction, { sectionId, reading
 
 export async function matchAmbiguousRemoval(transaction, event, noiseToleranceGrams) {
   const change = await classifyAmbiguousRemovalReading(transaction, event, noiseToleranceGrams);
+  return matchClassifiedReading(transaction, { sectionId: event.sectionId, readingId: event.readingId }, change);
+}
+
+export async function matchAmbiguousReturn(transaction, event, noiseToleranceGrams) {
+  const change = await classifyAmbiguousReturnReading(transaction, event, noiseToleranceGrams);
   return matchClassifiedReading(transaction, { sectionId: event.sectionId, readingId: event.readingId }, change);
 }
 
@@ -131,7 +137,8 @@ async function matchClassifiedReading(
   const direction = change.classification === 'possible_removal' ? 'removal' : 'return';
   const targetWeightGrams = new ExactDecimal(deltaWeightGrams).abs().toFixed();
   const evidence = { ...context, direction, deltaWeightGrams, targetWeightGrams, matchingToleranceGrams: tolerance.toFixed() };
-  const candidates = await loadCandidates(transaction, context.sectionId, direction);
+  const candidates = await loadCandidates(transaction, context.sectionId, direction,
+    new ExactDecimal(targetWeightGrams).plus(tolerance).toFixed());
   if (candidates.some(({ consistent }) => !consistent)) {
     return { ...evidence, outcome: 'blocked', reason: 'INVENTORY_INCONSISTENT' };
   }

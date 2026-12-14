@@ -1,4 +1,5 @@
 import { Prisma } from '../generated/prisma/client.ts';
+import { reconciliationAnchorReason, weightCapacityMilligrams } from './weight-reading.service.js';
 
 // PostgreSQL stores weights as DECIMAL(65,30). Use enough precision for subtraction.
 const ExactDecimal = Prisma.Decimal.clone({ precision: 66 });
@@ -82,6 +83,23 @@ export async function baselineEvidenceBlockReason(transaction, section, baseline
       return 'BASELINE_PROVENANCE';
     }
   }
+  const reconciliation = await transaction.auditLog.findFirst({
+    where: { entityType: 'weight_reading', entityId: baseline.readingId, reason: reconciliationAnchorReason },
+    select: { adminId: true, previousData: true, newData: true },
+  });
+  if (reconciliation) {
+    const sectionAudit = await transaction.auditLog.findFirst({
+      where: { entityType: 'section', entityId: section.sectionId, adminId: reconciliation.adminId,
+        reason: reconciliationAnchorReason, newData: { path: ['baselineReadingId'], equals: baseline.readingId } },
+      select: { newData: true },
+    });
+    const evidence = sectionAudit?.newData;
+    if (reconciliation.previousData?.processingStatus !== 'queued' ||
+        reconciliation.newData?.processingStatus !== 'processed' || evidence?.requiresReconciliation !== false ||
+        evidence.deviceId !== baseline.deviceId || evidence.sensorId !== baseline.sensorId ||
+        evidence.baselineWeightGrams !== baseline.weightGrams.toFixed() ||
+        evidence.baselineVerifiedAt !== section.baselineVerifiedAt.toISOString()) return 'BASELINE_PROVENANCE';
+  }
   return null;
 }
 
@@ -92,6 +110,13 @@ export function classifyQueuedWeightReading(transaction, options) {
 
 export function classifyAmbiguousRemovalReading(transaction, event, noiseToleranceGrams) {
   if (event.direction !== 'removal' || event.resolutionStatus !== 'awaiting_candidate_selection' || event.resolvedAt !== null) {
+    return blocked('WEIGHT_EVENT_NOT_SELECTABLE');
+  }
+  return classifyWeightReading(transaction, { sectionId: event.sectionId, readingId: event.readingId, noiseToleranceGrams }, event);
+}
+
+export function classifyAmbiguousReturnReading(transaction, event, noiseToleranceGrams) {
+  if (event.direction !== 'return' || event.resolutionStatus !== 'awaiting_admin_resolution' || event.resolvedAt !== null) {
     return blocked('WEIGHT_EVENT_NOT_SELECTABLE');
   }
   return classifyWeightReading(transaction, { sectionId: event.sectionId, readingId: event.readingId, noiseToleranceGrams }, event);
@@ -122,6 +147,10 @@ async function classifyWeightReading(transaction, {
   if (!sensor?.sensorId?.trim()) return blocked('SENSOR_NOT_CONFIGURED');
 
   const baseline = section.baselineReading;
+  const capacity = weightCapacityMilligrams(section);
+  if (capacity === null || (baseline && baseline.weightGrams.gt(new ExactDecimal(capacity.toString()).div(1000)))) {
+    return blocked('BASELINE_CAPACITY_UNSAFE');
+  }
   const baselineProblem = baselineBlockReason(section, baseline, sensor);
   if (baselineProblem) return blocked(baselineProblem);
   if (selection && (!section.baselineWeightGrams.eq(selection.previousWeightGrams) ||
@@ -149,7 +178,10 @@ async function classifyWeightReading(transaction, {
     return blocked('READING_ASSIGNMENT_INVALID');
   }
   const expectedStatus = selection ? 'processed' : 'queued';
-  if (!reading.stable || reading.processingStatus !== expectedStatus || !validWeight(reading.weightGrams)) {
+  if (!reading.stable || reading.processingStatus !== expectedStatus || !validWeight(reading.weightGrams) ||
+      reading.weightGrams.gt(new ExactDecimal(capacity.toString()).div(1000)) ||
+      (section.weightEvidenceAfter && (reading.measuredAt <= section.weightEvidenceAfter ||
+        reading.receivedAt <= section.weightEvidenceAfter))) {
     return blocked('READING_INELIGIBLE');
   }
   const registrationReading = await transaction.registrationSession.findFirst({

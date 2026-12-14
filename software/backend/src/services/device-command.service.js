@@ -1,4 +1,6 @@
 import { effectiveDeviceStatus } from './device.service.js';
+import { currentLeaseCommand, hasPotentiallyActiveLease, leaseProfile,
+  queueManagedLocate, supportsLocateLease } from './locate-lease.service.js';
 
 const locatePayload = { state: 'on', durationMs: 10_000 };
 const locateLifetimeMs = 30_000;
@@ -37,7 +39,9 @@ export async function acknowledgeDeviceCommand(deviceId, commandId, status, fail
     `;
     if (!command) return { error: 'COMMAND_NOT_FOUND' };
     if (device.sectionId !== command.sectionId) return { error: 'DEVICE_ASSIGNMENT_CHANGED' };
-    if (!isLocateCommand(command)) return { error: 'COMMAND_UNSUPPORTED' };
+    const legacy = isLocateCommand(command);
+    const managed = command.type === 'set_led' && supportsLocateLease(deviceId) && leaseProfile(command.payload);
+    if (!legacy && !managed) return { error: 'COMMAND_UNSUPPORTED' };
 
     const result = { commandId, status };
     if (terminalStatuses.has(command.status)) {
@@ -54,10 +58,14 @@ export async function acknowledgeDeviceCommand(deviceId, commandId, status, fail
       if (status !== 'accepted' && command.status !== 'accepted') {
         return { error: 'COMMAND_STATE_CONFLICT' };
       }
-      if (status === 'accepted' && remaining <= locatePayload.durationMs) {
+      if (status === 'accepted' && managed) {
+        const current = await currentLeaseCommand(transaction, deviceId, device.sectionId);
+        if (current?.commandId !== commandId) return { error: 'COMMAND_STATE_CONFLICT' };
+      }
+      if (status === 'accepted' && legacy && remaining <= locatePayload.durationMs) {
         return { error: 'COMMAND_INSUFFICIENT_TIME' };
       }
-      if (status === 'completed') {
+      if (status === 'completed' && legacy) {
         if (command.acceptedAt === null) return { error: 'COMMAND_STATE_CONFLICT' };
         const earliestCompletion = command.acceptedAt.getTime() + command.payload.durationMs;
         if (now.getTime() < earliestCompletion) return { error: 'COMMAND_COMPLETION_TOO_EARLY' };
@@ -75,12 +83,33 @@ export async function acknowledgeDeviceCommand(deviceId, commandId, status, fail
 
 export async function listQueuedLedCommands(deviceId) {
   const { prisma } = await import('../config/database.js');
+  if (supportsLocateLease(deviceId)) {
+    return prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw`SET TRANSACTION READ ONLY`;
+      const { device, items, error } = await legacyPoll(transaction, deviceId);
+      if (error) return { error };
+      if (items.length) return { items };
+      const command = await currentLeaseCommand(transaction, deviceId, device.sectionId);
+      if (command?.status !== 'queued' || command.expiresAt <= device.checkedAt || !leaseProfile(command.payload)) {
+        return { items: [] };
+      }
+      const { commandId, sectionId, type, issuedAt, expiresAt, payload } = command;
+      const { borrowingId: _borrowingId, ...wirePayload } = payload;
+      return { items: [{ commandId, deviceId, sectionId, type, issuedAt, expiresAt, payload: wirePayload }] };
+    }, { isolationLevel: 'RepeatableRead' });
+  }
+  const { items, error } = await legacyPoll(prisma, deviceId);
+  return error ? { error } : { items };
+}
+
+async function legacyPoll(client, deviceId) {
   // Read health, assignment, and eligible commands from the same database snapshot.
-  const rows = await prisma.$queryRaw`
+  const rows = await client.$queryRaw`
     SELECT device.type::text AS "deviceType", device.status::text AS status, device.last_seen_at AS "lastSeenAt",
+           device.section_id AS "sectionId",
            statement_timestamp() AS "checkedAt",
            command.command_id AS "commandId", command.device_id AS "deviceId",
-           command.section_id AS "sectionId", command.type::text AS type,
+           command.type::text AS type,
            command.payload, command.issued_at AS "issuedAt", command.expires_at AS "expiresAt"
     FROM devices AS device
     LEFT JOIN LATERAL (
@@ -103,7 +132,7 @@ export async function listQueuedLedCommands(deviceId) {
     ({ commandId, deviceId, sectionId, type, payload, issuedAt, expiresAt }) =>
       ({ commandId, deviceId, sectionId, type, payload, issuedAt, expiresAt }),
   );
-  return { items };
+  return { device, items };
 }
 
 export async function queueLocate(copyId) {
@@ -119,13 +148,23 @@ export async function queueLocate(copyId) {
     if (!copy || copy.status === 'archived') return { error: 'COPY_NOT_FOUND' };
     if (copy.status !== 'available') return { error: 'COPY_UNAVAILABLE' };
 
-    // Requests for different copies in the same section serialize on the same LED.
-    const [led] = await transaction.$queryRaw`
+    const result = await queueSectionLed(transaction, copy.sectionId, false, copyId);
+    if (result.error) return result;
+    return { commandId: result.commandId };
+  }, { isolationLevel: 'ReadCommitted' });
+}
+
+export async function queueSectionLed(transaction, sectionId, nowait = false, copyId) {
+    // Administrator operations already hold the Section lock. A public Locate
+    // can hold the LED while waiting on its Section foreign-key reference.
+    const query = nowait ? await transaction.$queryRaw`
       SELECT device_id AS "deviceId", status::text AS status, last_seen_at AS "lastSeenAt"
-      FROM devices
-      WHERE section_id = ${copy.sectionId}::uuid AND type = 'led' AND retired_at IS NULL
-      FOR UPDATE
+      FROM devices WHERE section_id = ${sectionId}::uuid AND type = 'led' AND retired_at IS NULL FOR UPDATE NOWAIT
+    ` : await transaction.$queryRaw`
+      SELECT device_id AS "deviceId", status::text AS status, last_seen_at AS "lastSeenAt"
+      FROM devices WHERE section_id = ${sectionId}::uuid AND type = 'led' AND retired_at IS NULL FOR UPDATE
     `;
+    const [led] = query;
     if (!led) return { error: 'LED_NOT_ASSIGNED' };
 
     const issuedAt = new Date();
@@ -139,27 +178,41 @@ export async function queueLocate(copyId) {
       },
       take: 2,
       select: { commandId: true, sectionId: true, type: true, status: true, payload: true },
-    });
+  });
+  if (copyId && supportsLocateLease(led.deviceId)) {
+    const [legacyOutstanding] = await transaction.$queryRaw`
+      SELECT command_id FROM device_commands WHERE device_id = ${led.deviceId}::uuid
+        AND status IN ('queued', 'accepted') AND expires_at > ${issuedAt}
+        AND NOT COALESCE(payload->>'mode' IN ('locate_lease','locate_deadline','locate_release'), false)
+      LIMIT 1
+    `;
+    if (legacyOutstanding || outstanding.some((command) => !leaseProfile(command.payload))) {
+      return { error: 'LED_COMMAND_IN_PROGRESS' };
+    }
+    return queueManagedLocate(transaction, led, sectionId, copyId, issuedAt);
+  }
+  if (await hasPotentiallyActiveLease(transaction, led.deviceId, issuedAt)) return { error: 'LED_COMMAND_IN_PROGRESS' };
     if (outstanding.length > 0) {
       const [command] = outstanding;
       if (outstanding.length === 1 && command.status === 'queued' &&
-          command.sectionId === copy.sectionId && isLocateCommand(command)) {
+          command.sectionId === sectionId && isLocateCommand(command)) {
         return { commandId: command.commandId };
       }
       return { error: 'LED_COMMAND_IN_PROGRESS' };
     }
 
-    return transaction.deviceCommand.create({
+    const command = await transaction.deviceCommand.create({
       data: {
         deviceId: led.deviceId,
-        sectionId: copy.sectionId,
+        sectionId,
         type: 'set_led',
         status: 'queued',
         payload: locatePayload,
         issuedAt,
         expiresAt: new Date(issuedAt.getTime() + locateLifetimeMs),
       },
-      select: { commandId: true },
+      select: { commandId: true, deviceId: true, sectionId: true, status: true, issuedAt: true, expiresAt: true, payload: true },
     });
-  }, { isolationLevel: 'ReadCommitted' });
+    const { payload, ...persisted } = command;
+    return { commandId: command.commandId, created: { ...persisted, ...payload } };
 }

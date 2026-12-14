@@ -4,7 +4,8 @@ import { createDeviceAuth } from '../middleware/device-auth.js';
 
 export function createDeviceRouter(configuration) {
   const router = Router();
-  const authenticateDevice = createDeviceAuth(configuration);
+  const { authenticateDevice, isDeviceProvisioned } = createDeviceAuth(configuration);
+  Object.defineProperty(router, 'isDeviceProvisioned', { value: isDeviceProvisioned });
   router.post('/:deviceId/heartbeat', authenticateDevice, postHeartbeat);
   router.post('/:deviceId/readings', authenticateDevice, postWeightReading);
   router.get('/:deviceId/commands', (request, response, next) => {

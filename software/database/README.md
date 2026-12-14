@@ -17,7 +17,9 @@ notepad software\backend\.env
 
 Replace the example password with a locally generated value. Configure the backend `DATABASE_URL` to use the same local database name and credentials, at `127.0.0.1:5432`. If the password contains reserved URL characters, percent-encode the password component in `DATABASE_URL` using `[Uri]::EscapeDataString(...)`. Use the original password in `POSTGRES_PASSWORD`. Keep both `.env` files private; `.gitignore` excludes them. Do not paste connection strings into logs or issue reports.
 
-The role created by `POSTGRES_USER` is the Compose bootstrap superuser. The local backend uses this role for the PoC. For deployment, use separate migration credentials and a least-privilege backend runtime role with grants limited to the required tables and operations. Restrict changes to audit history.
+The role created by `POSTGRES_USER` is the Compose bootstrap superuser. The local backend uses this role for the PoC. The audit writer is append-only at the application layer. The migrations create an actor foreign key and nonblank checks, with no independent prohibition on update, deletion, or truncation. For deployment, separately approve a non-owner runtime role and restrict audit table grants to insertion plus the limited read access needed for the inserted ID and the existing historical-use checks. Keep broader privileges with dedicated database authority.
+
+Safe deletion uses the existing restrictive foreign keys. A bookcase must have no shelves. An eligible shelf is deleted after explicitly deleting its two uncommissioned sections in the same transaction. The parent and section row locks conflict with concurrent foreign-key references. The audit target UUID is polymorphic, so deleting hierarchy rows preserves prior audit history. Preserve historical-use evidence when moving a copy or device association in future work.
 
 ## Start and verify PostgreSQL
 
@@ -34,7 +36,13 @@ The port is bound to `127.0.0.1:5432`, not exposed on all network interfaces. Th
 
 ## Run independent integration tests
 
-The separate [test Compose file](docker-compose.test.yml) starts a PostgreSQL 17 cluster on a dynamic loopback port with temporary storage. It uses its own credentials and has no access to the development volume. Follow the [backend test guide](../backend/README.md#database-integration-tests) to apply both migrations, run the database and seed suites, and stop the test project.
+The additive [admin session migration](../backend/prisma/migrations/20261211172301_admin_session_foundation/migration.sql) creates `admin_sessions` without rewriting administrator records or provisioning credentials. Its required administrator foreign key restricts deletion. Only unique lowercase 64-character hexadecimal SHA-256 digests are stored. Issuance and expiry are required, expiry is later than issuance, and revocation is nullable or at or after issuance. Revocation after expiry is valid. The digest index serves token lookup, the administrator/revocation index serves per-admin lookup and revocation, and the expiry index serves future maintenance.
+
+Apply all three migrations before running the [administrator operator CLI](../backend/README.md#administrator-operator-commands). It provisions accounts with asynchronous Node.js scrypt hashes and atomically revokes unrevoked sessions during password reset or deactivation. Deactivation preserves the last active administrator. In an installation with no active administrators, an authorized operator can provision a new account with an unused canonical email. Audit attribution for external operators remains outside the existing administrator-actor audit table.
+
+The login API now issues opaque bearer tokens with a 60-minute absolute lifetime and stores only their digests in `admin_sessions`. Administrator profile and logout validate sessions using PostgreSQL time. Logout sets the current session's revocation timestamp and retains the row. Automatic session cleanup is pending.
+
+The separate [test Compose file](docker-compose.test.yml) starts a PostgreSQL 17 cluster on a dynamic loopback port with temporary storage. It uses its own credentials and has no access to the development volume. Follow the [backend test guide](../backend/README.md#database-integration-tests) to apply all three migrations, run the database and seed suites, and stop the test project.
 
 ## Stop and troubleshoot
 

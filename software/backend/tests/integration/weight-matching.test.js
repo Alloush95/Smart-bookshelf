@@ -182,6 +182,10 @@ test('a complete no-match search and the eligible candidate cap are kept distinc
   await prisma.bookCopy.createMany({ data: Array.from({ length: 25 }, (_, index) => ({
     copyId: id(index + 30), bookId, sectionId: local, registeredWeight: index ? 1000 : 350,
   })) });
+  const reduced = await match(reading);
+  assert.equal(reduced.outcome, 'unique');
+  assert.deepEqual(reduced.combinations[0].copyIds, [id(30)]);
+  await prisma.bookCopy.updateMany({ where: { sectionId: local }, data: { registeredWeight: 350 } });
   const exceeded = await match(reading);
   assert.equal(exceeded.outcome, 'search_limit_exceeded');
   assert.equal(exceeded.reason, 'CANDIDATE_LIMIT');

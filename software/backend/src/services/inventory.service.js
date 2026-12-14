@@ -67,7 +67,7 @@ function cursorFingerprint(scope) {
   return createHash('sha256').update(scope).digest('hex');
 }
 
-function encodeCursor(id, scope) {
+export function encodeCursor(id, scope) {
   return Buffer.from(`1:${id}:${cursorFingerprint(scope)}`).toString('base64url');
 }
 
@@ -277,6 +277,7 @@ export async function findSection(sectionId) {
     where: { sectionId },
     select: {
       ...sectionSummary,
+      maxWeightGrams: true,
       shelf: {
         select: {
           shelfId: true,
@@ -292,10 +293,13 @@ export async function findSection(sectionId) {
   });
   if (section === null) return null;
 
-  const { shelf: { bookcase, ...shelf }, devices, ...summary } = section;
+  const { shelf: { bookcase, ...shelf }, devices, maxWeightGrams, ...summary } = section;
+  const { sectionCapacity } = await import('./section-capacity.service.js');
+  const capacity = maxWeightGrams ? (await sectionCapacity(prisma, section)).view : undefined;
   const now = new Date();
   return {
     ...serializeSection(summary),
+    ...(capacity && { capacity }),
     bookcase,
     shelf,
     devices: {

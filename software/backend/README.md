@@ -60,7 +60,9 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$devic
 
 Use the next sequence for an existing stream. New submissions return `201` with the database-generated `readingId`, original `deviceMessageId`, server `receivedAt`, and `processingStatus`. An identical retry returns `200` with the original identifiers and receipt time. Resend the same serialized body after a timeout. Persist unacknowledged messages and the contiguous sequence counter across reboot. A sequence conflict or gap must be resolved before proceeding. There is no automatic counter reset.
 
-Use nonnegative grams as a plain JSON decimal with up to three fractional digits. The provisional capacity is configurable through `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and update measured section weight; unstable observations are ignored for processing and still consume their sequence. Unsafe timing is retained for review and requires reconciliation. Active registration readings are also held for review. Verified baselines and inventory remain untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
+If retries cannot restore continuity, stop the affected stream and notify an administrator. There is no automatic stream reset. The administrator uses the authenticated reconciliation GET and POST described in [Section reconciliation](#section-reconciliation). Historical review can cover up to 32 eligible readings at a time and preserves measurements, sequence history, and the hold. Ordinary processing can resume after final reconciliation with fresh, trustworthy sensor evidence and verified physical inventory. Controller credentials do not authorize either administrative request.
+
+Use nonnegative grams as a plain JSON decimal with up to three fractional digits. The provisional capacity is configurable through `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and ordinarily update measured section weight. During audited registration they queue for authenticated review without updating the section measurement. Unstable observations consume their sequence and are ignored for ordinary processing. Unsafe timing is retained for review and requires reconciliation. Ingestion leaves verified baselines and inventory untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
 
 ## Public Locate
 
@@ -70,9 +72,17 @@ Send a bodyless `POST /api/v1/copies/{copyId}/locate` with an available physical
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/copies/$copyId/locate"
 ```
 
-`202 Accepted` returns `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. The provisional command requests a 10-second LED duration and expires 30 seconds after issuance. Sequential and concurrent requests for the same LED reuse its equivalent live queued command without extending expiry. An accepted or incompatible live command yields `409 LED_COMMAND_IN_PROGRESS`. Expired and completed commands remain in history.
+`202 Accepted` returns `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. Legacy LEDs receive the original 10-second pulse with a 30-second delivery window. An equivalent queued legacy command can be reused without extending its deadline. Upgraded LEDs use the copy-specific lifecycle below.
 
-The public Locate policy assumes a controlled lab network. Deduplication limits outstanding commands for each LED, but successive requests can queue new commands after earlier commands finish or expire. Review the intended exposure and agree on a traffic policy before wider deployment.
+### Automatic Locate LED lifecycle
+
+List only verified, provisioned logical LED UUIDs in `SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS`, a JSON array with distinct IDs. Unset, empty, malformed, duplicate or unprovisioned IDs leave the legacy profile in use. Install and bench-test compatible firmware, let existing LED activity drain, then restart the backend with the approved allowlist. Drain leases before removing an upgraded ID from the list. Firmware version and heartbeat status do not enable the profile.
+
+The Arduino starts a 30-second monotonic timer when it applies Locate ON. A verified removal replaces the deadline with resolved removal time plus 120 seconds. Borrowing confirmation requests immediate guarded OFF. A verified return before confirmation replaces the deadline with resolved return time plus 10 seconds. A timer expiry leaves the borrowing unchanged. Borrowing without Locate creates no LED action.
+
+While a lease is active, send heartbeat and poll every 1–2 seconds. Heartbeat prepares durable commands from committed borrowing evidence. Keep polling read-only. Pending deadlines expire at `offAt`. A terminal return deadline remains deliverable until `offAt + 30 seconds` so an overdue command can switch OFF a still-active matching lease. Immediate release expires 30 seconds after confirmation. The controller must guard every change by lease ID, generation and revision, use trustworthy UTC for absolute deadlines, deduplicate actuation, persist its generation high-water mark, and boot OFF. A missed update or disconnection follows the installed local fail-safe timer. A late update cannot revive an expired lease. GPIO execution and timing still require Arduino integration verification. See the [API contract](../../docs/API_CONTRACT.md#upgraded-locate-led-lifecycle).
+
+The public Locate policy assumes a controlled lab network. Legacy pulses can reuse an equivalent queued pulse and block incompatible unexpired commands. Upgraded Locate can reuse the latest eligible command for the same copy without extending its deadline. A different available copy on the same LED, or the same copy after an intervening removal and return, can create a higher generation while older commands remain stored and unexpired. Generation and revision checks protect delivery and actuation from obsolete commands. They do not limit request rate or strictly bound outstanding or retained rows. Command accumulation is a non-blocking limitation in the controlled university lab. Agree on a request-rate or command-creation limit before wider deployment.
 
 Malformed input yields `400 VALIDATION_ERROR`, missing or archived copies yield `404 COPY_NOT_FOUND`, and unavailable copies or LEDs yield the documented `409` errors. A queued command provides no evidence of physical illumination. See the [Locate contract](../../docs/API_CONTRACT.md#phase-3-locate-implementation) for the full error list and provisional policies.
 
@@ -85,7 +95,7 @@ Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:3000/api/v1/devices/$device
     -Headers @{ Authorization = "Bearer $controllerToken" }
 ```
 
-The proposed response has an `items` array with up to 20 queued, unexpired Locate commands ordered by issuance time and command UUID. Each item includes `commandId`, `deviceId`, `sectionId`, `type`, `payload`, `issuedAt`, and `expiresAt`. An empty queue returns `{"items":[]}`. Responses carry `Cache-Control: no-store`. The proposed 1–2 second poll interval, payload profile, limit, and delivery policy await hardware-team confirmation.
+The response has an `items` array with up to 20 queued, unexpired legacy pulses ordered by issuance time and command UUID. An upgraded LED with no eligible legacy pulse can receive one queued, unexpired lease command from its newest generation and highest prepared revision. Each item includes `commandId`, `deviceId`, `sectionId`, `type`, `payload`, `issuedAt`, and `expiresAt`. A poll with no eligible commands returns `{"items":[]}`. Responses carry `Cache-Control: no-store`. The proposed 1–2 second poll interval, payload profile, limit, and delivery policy await hardware-team confirmation.
 
 Keep heartbeat reporting separate from polling. An offline or faulted LED receives `409 LED_UNAVAILABLE`. Retry transport and temporary service failures with backoff and jitter. Check provisioning on authentication or authorization failures. Duplicate polls can return the same command ID. Firmware must deduplicate and honor expiry. A GET changes neither command lifecycle nor LED state. See the [command polling contract](../../docs/API_CONTRACT.md#phase-3-command-polling-implementation) for full HTTP and JSON examples and error codes.
 
@@ -183,7 +193,7 @@ In the simulator, run `process` after the HTTP selection to continue eligible qu
 
 ## Model responsibilities
 
-The schema defines 14 models:
+The schema defines 15 models:
 
 | Model | Responsibility |
 |---|---|
@@ -200,6 +210,7 @@ The schema defines 14 models:
 | `RegistrationSession` | Administrative measured-weight registration snapshots and state. |
 | `DeviceCommand` | Persisted command target, payload, expiry, and lifecycle status. |
 | `Admin` | Administrative account record; authentication is not implemented. |
+| `AdminSession` | Administrator-owned opaque-token digest and issuance, expiry, and revocation timestamps. |
 | `AuditLog` | Administrative action history with polymorphic entity reference. |
 
 ## Integrity and implementation status
@@ -215,6 +226,182 @@ The partial unique indexes are:
 - `registration_sessions_one_active_per_section_idx`: one registration in `awaiting_baseline`, `awaiting_book`, or `awaiting_stable_reading` per section.
 
 The initial [migration](prisma/migrations/20261210172756_init_database/migration.sql) contains those checks and indexes. The forward-only [registration correction](prisma/migrations/20261210190000_registration_reading_dependencies/migration.sql) adds a 31st check. A completion request requires a before-reading, and an after-reading requires both. The original reading/weight pair check still applies. Early failures can retain no readings, the before-reading alone, or the before-reading with a completion request.
+
+The additive [admin session migration](prisma/migrations/20261211172301_admin_session_foundation/migration.sql) creates `admin_sessions` without rewriting administrators. An administrator may have multiple sessions. The required foreign key restricts administrator deletion while sessions reference the administrator. The three new checks require a lowercase 64-character hexadecimal SHA-256 digest, expiry after issuance, and a nullable revocation timestamp at or after issuance. All timestamps use `TIMESTAMPTZ(3)`. Revocation after expiry is valid.
+
+The unique `token_hash` index serves token-digest lookup. The composite `(admin_id, revoked_at)` index covers per-admin lookup and revoking sessions where `revoked_at` is null, without a separate `admin_id` index. The `expires_at` index supports future maintenance. The table stores no raw bearer token or session status enum.
+
+Administrator login uses individual email/password credentials, opaque bearer tokens, and a 60-minute absolute lifetime. The operator commands below manage administrator accounts. The profile and logout routes use administrator session validation. Automatic session cleanup remains future work. Reader and device access are unchanged.
+
+#### Administrator operator commands
+
+Apply all four checked-in migrations to the selected database and generate Prisma Client. From `software/backend` in Windows PowerShell, obtain the approved PostgreSQL connection URL from your private configuration or secret manager. The following prompt keeps its value out of PowerShell history and masks it on input. Run the command appropriate to the operation, and clear the process environment value when finished.
+
+```powershell
+$adminTarget = Read-Host 'Approved PostgreSQL connection URL' -AsSecureString
+$env:SMART_BOOKSHELF_ADMIN_DATABASE_URL = [System.Net.NetworkCredential]::new('', $adminTarget).Password
+try {
+    node scripts/admin.js create
+    # Other operations
+    # node scripts/admin.js reset-password
+    # node scripts/admin.js deactivate
+} finally {
+    Remove-Item Env:SMART_BOOKSHELF_ADMIN_DATABASE_URL
+    $adminTarget.Dispose()
+}
+```
+
+The target must explicitly supply the network host, database name, user and password. A missing port means PostgreSQL port 5432. The CLI accepts `sslmode=require` or `sslmode=verify-full` as its sole URL option. The CLI uses only `SMART_BOOKSHELF_ADMIN_DATABASE_URL` to select the target. It displays the host, port, and database and requires typing the operation name to confirm the write. It checks the connected database name before making a change. Create and reset use two hidden interactive password prompts. Noninteractive input and extra command-line arguments are rejected. Ctrl+C cancels during prompts. Exit codes are `0` for success, `1` for an operational error, `2` for invalid invocation or password mismatch, and `130` for cancellation before mutation. Keep the connection URL in the trusted operator environment only.
+
+Use long, unique passphrases or passwords stored in a password manager. Creation allows 15–128 Unicode code points and up to 512 UTF-8 bytes, with no composition rules, trimming, or normalization. Malformed Unicode, control characters, bidi controls, and line/paragraph separators are rejected. Verification uses the original representation and the same safe bounds. Breached-password screening is pending. Administrator emails are trimmed and lowercased, with ASCII dot-atom local parts and dotted DNS-style domains, up to 254 characters overall and 64 for the local part. Provider-specific transformations are avoided. An existing noncanonical variant that matches the requested email needs operator review. The CLI does not rewrite it.
+
+The only accepted stored format is `scrypt$1$131072$8$1$<32 lowercase hex salt characters>$<128 lowercase hex key characters>`. Native asynchronous scrypt uses `N=131072`, `r=8`, `p=1`, a fresh random 16-byte salt, a 64-byte key, and `maxmem=256 MiB`. The two-derivation process limit rejects excess work immediately. Future profiles can be added as explicit versions with their own validated parameters and resource limits. Automatic rehashing is pending. [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#scrypt), [Node.js scrypt](https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoscryptpassword-salt-keylen-options-callback)
+
+Create adds an active administrator without replacing an existing account. Reset hashes before locking the target `Admin` row, then replaces its hash and revokes all its unrevoked sessions, including expired ones, in one transaction. Deactivation first takes the transaction advisory lock `(170024, 6)`, then the target row lock, checks the active-administrator count, marks the account inactive, and revokes its sessions. Existing revocation timestamps and historical references are preserved. Future-issued sessions cause a rollback so operators can review the database clock and session data. Reset preserves inactive status. If no active administrators exist, an authorized database operator can use `create` with a new, unused canonical email. Reactivation is pending.
+
+Operator commands leave the existing `AuditLog` untouched because it requires a verified administrator actor. See the [audit logging attribution policy](#administrative-audit-logging) for operator actions and authentication outcomes.
+
+#### Administrator login API
+
+An authorized operator must first provision the account with `node scripts/admin.js create`. Then send this placeholder request through an authorized HTTPS client in a deployed environment.
+
+```http
+POST /api/v1/admin/auth/login
+Content-Type: application/json
+
+{"email":"admin@example.test","password":"<administrator-password>"}
+```
+
+Login accepts at most 4,096 bytes of uncompressed UTF-8 JSON, only those two string fields, and no query parameters. It uses normalized email and exact password input under the verification bounds. Responses, including parser errors, have `Cache-Control: no-store`. Invalid credentials return a generic `401 INVALID_CREDENTIALS`. Dummy scrypt covers missing, inactive, malformed, or ambiguous credentials without a second derivation. A saturated two-operation scrypt limit returns `503 AUTHENTICATION_BUSY` with `Retry-After: 1`. Use the shared API envelope for other errors. Avoid logging credentials, tokens, or request bodies.
+
+The provisional rolling limit is five admitted attempts per normalized email and 30 per socket IP in 15 minutes. Each map holds at most 4,096 keys and rejects new keys at capacity until expired entries can be reclaimed. Successful attempts count. Blocked requests receive `429 LOGIN_RATE_LIMITED` and a positive `Retry-After` without doing password work. The limiter ignores forwarding headers, resets at restart, and shares the IP allowance across users behind NAT or a proxy. Account throttling can be intentionally triggered by someone who knows the email. Before deploying behind a reverse proxy or running multiple processes, approve trusted-source and shared-rate-limit controls.
+
+A successful `200` returns the opaque token once, its persisted UTC expiry, `expiresIn: 3600`, and the active administrator profile. The 43-character base64url token encodes 32 random bytes. The session table stores the SHA-256 digest only. The PostgreSQL clock sets issuance and the 60-minute absolute expiry. Login leaves independent sessions alone. It verifies the password outside the transaction, acquires the same `Admin` row lock used by reset and deactivation, then rechecks the verified hash, canonical identity, and activity before committing the new session. A later reset or deactivation may revoke the session before the token can be used.
+
+#### Administrator profile and logout
+
+Send the token in exactly one `Authorization` header. The Bearer scheme is case-insensitive. The token is the original unpadded canonical base64url string from login. Administrator tokens and device credentials are separate.
+
+```http
+GET /api/v1/admin/me
+Authorization: Bearer <accessToken>
+```
+
+```http
+POST /api/v1/admin/auth/logout
+Authorization: Bearer <accessToken>
+```
+
+Both require an empty body and no query parameters. Profile returns `200` with `adminId`, `email`, and `isActive`. Implicit `HEAD` uses the same read-only authentication and sends no payload. Logout returns `204` after revoking the current session and preserves independent sessions, issuance, and expiry. All responses use `Cache-Control: no-store`. Missing or invalid authentication returns the generic `401 ADMIN_AUTH_REQUIRED` with `WWW-Authenticate: Bearer`. Temporary contention returns `503 SERVICE_UNAVAILABLE`.
+
+The middleware checks an active canonical administrator, null revocation, and PostgreSQL time in `[issuedAt, expiresAt)` on each request. It does not cache, slide, or clean up sessions. Logout reauthorizes inside the write transaction after acquiring the administrator row lock. A concurrent logout, password reset, deactivation, or expiry can make that recheck fail with `401`. This preserves an earlier revocation timestamp. Future writes must reuse that transactional authorization before taking any weight-resolution or inventory locks and keep it through commit.
+
+Discard the local token on logout or rejected authentication and return to login. A failed or uncertain network logout does not establish server-side revocation. Use HTTPS for deployed administrator access. The simulator's existing borrowing preflight policy remains unchanged and does not grant browser access to the administrator routes. It does not provision administrator accounts. Browser authentication is unverified, and authentication-event auditing is pending. [Profile and logout contract](../../docs/API_CONTRACT.md#administrator-profile-and-logout)
+
+### Administrator book metadata
+
+Use the administrator Bearer token and uncompressed UTF-8 `application/json` (maximum 8 KiB) with no query parameters. `POST /api/v1/books` requires title and author and accepts an optional ISBN. It returns 201 with the server-generated UUID and persisted metadata. `PATCH /api/v1/books/{bookId}` accepts any nonempty subset of title, author, and ISBN. It preserves omitted fields and accepts null to clear ISBN. Both return exactly `bookId`, `title`, `author`, and `isbn`. Duplicate ISBNs and duplicate metadata are allowed.
+
+The write transaction reauthorizes the administrator. PATCH takes a row lock before reading the previous state. Actual writes commit with `book.create` or `book.update` audit evidence, and an unchanged PATCH returns 200 without adding an audit record. These routes manage metadata only. Public catalogue reads remain available without authentication, metadata creation starts with zero physical copies, and clients refresh the relevant REST views after saving. See the [request, response, and error contract](../../docs/API_CONTRACT.md#administrator-book-metadata).
+
+### Administrator bookcase metadata
+
+`POST /api/v1/bookcases` creates a bookcase and returns 201. `PATCH /api/v1/bookcases/{bookcaseId}` updates name or location and returns 200. Both require the administrator Bearer token and uncompressed UTF-8 `application/json` (maximum 8 KiB), with no query parameters. The response has exactly `bookcaseId`, `name`, and `location`. Creation requires a name and defaults omitted location to null. PATCH preserves omitted fields and accepts null to clear location. Names may repeat. The UUID identifies the bookcase.
+
+The write transaction reauthorizes the administrator. PATCH takes a PostgreSQL `FOR NO KEY UPDATE` lock before reading its previous values. That lock serializes metadata writers and remains compatible with child foreign-key key-share locks. Changes commit with their `bookcase.create` or `bookcase.update` audit rows. A no-op PATCH returns 200 and leaves audit history intact.
+
+Public bookcase reads keep their existing hierarchy shape and show a newly created bookcase with an empty shelf array. Name and location edits preserve dependent records. Clients refresh the relevant REST resources after saving. See the [complete contract](../../docs/API_CONTRACT.md#administrator-bookcase-metadata).
+
+### Administrator shelf creation and renumbering
+
+`POST /api/v1/bookcases/{bookcaseId}/shelves` returns 201 after creating the shelf and its two sections in one transaction. `PATCH /api/v1/shelves/{shelfId}` returns 200 with the shelf and existing sections. Both require administrator Bearer authentication, uncompressed UTF-8 JSON up to 8 KiB, no query parameters, and a single `shelfNumber` field. Supply a positive integer literal from 1 to 2147483647. Numbers are unique per bookcase.
+
+The server generates all IDs. Position 1 is left and position 2 is right. New sections have unknown measurements, no verified baseline, and `requiresReconciliation: true`. Renumbering leaves sections and dependent records intact. Incomplete shelves remain readable and return `409 SHELF_STRUCTURE_INVALID` on PATCH. Creation writes one shelf audit row and two section audit rows. A changed PATCH writes one shelf audit row. A no-op leaves audit history intact.
+
+Hierarchy writers acquire the administrator lock through transactional authorization, then the Bookcase row, then the Shelf row where applicable. PATCH reads the parent identifier before locking and rechecks the association under lock. Frontends refresh the relevant REST views after saving. Standalone section creation and deletion remain proposed. See the [complete contract](../../docs/API_CONTRACT.md#administrator-shelf-creation-and-renumbering).
+
+### Administrator device listing and registration
+
+`GET /api/v1/admin/devices` lists logical devices with recorded and effective health. Send the administrator Bearer token and omit the body. The optional filters are `sectionId`, `type`, and `lifecycle` (defaults to `active`). Pages sort by ascending device UUID and use a filter-bound cursor. Retired devices retain their recorded history and report effective status offline.
+
+`POST /api/v1/admin/devices` requires the administrator Bearer token, uncompressed UTF-8 JSON up to 8 KiB, and no query parameters. A valid two-section shelf and a free active type slot are required. The transaction locks the administrator, weight resolution, Bookcase, Shelf, and Section in that order. Active physical-copy registration blocks the write. A sensor puts the section on reconciliation hold and preserves its observed weight and baseline provenance. An LED preserves the existing weight state. The logical device and its audit row commit with any resulting section audit row.
+
+Logical registration supplies a UUID and starts offline with null contact and retirement timestamps. An operator must separately add that UUID to the approved controller scope in `SMART_BOOKSHELF_DEVICE_CONTROLLERS` and restart the backend before the controller can use the hardware routes. Physical installation, heartbeat, calibration, and baseline reconciliation have separate requirements. Refresh the device and inventory REST views after registration. See the [complete contract](../../docs/API_CONTRACT.md#administrator-device-listing-and-logical-registration).
+
+### Device retirement and LED maintenance
+
+`DELETE /api/v1/admin/devices/{deviceId}` idempotently retires a logical assignment and returns an empty 204. It retains controller history, blocks fresh retirement during physical-copy registration, and sets a reconciliation hold for a weight sensor. An LED with an unexpired outstanding command cannot be retired. Physical disconnection remains an operator action.
+
+`POST /api/v1/admin/sections/{sectionId}/led` queues the existing timed ON pulse with `{"state":"on","durationMs":10000}`. It keeps the legacy pulse acknowledgement rules and conflicts with a potentially illuminated Locate lease. Automatic releases apply only to borrowing-driven Locate leases. Device retirement also checks for potentially illuminated leases. Refresh relevant REST views after the administrative action. See the [API contract](../../docs/API_CONTRACT.md#administrator-device-retirement).
+
+### Administrative inventory and operational review
+
+The copy correction and archive routes write audited changes and hold affected sections while preserving historical locations and measurements. Event review is available through the protected list and detail. The event action route supports audited invalid-detection dismissal, selection of an offered removal, selection of an offered original-section return, and confirmation of restored physical inventory. Use the dashboard for bounded counts. Early LED OFF remains open in the [Phase 6 completion report](../../docs/PHASE_6_COMPLETION_REPORT.md).
+
+For an ambiguous return, the operator verifies exactly one complete offered set with `select_return`. All selected copies must come from the detecting section and have open loans from that section. The backend rechecks the full candidate search and the original evidence before closing the loans. Refresh the event, section, inventory and borrowing views after a fresh decision.
+
+For a misplaced return, remove the book from the detecting section and use `confirm_restored_inventory` with a fresh stable reading and the exact IDs of the recorded copies still physically present. Then obtain another stable reading and reconcile that section. Return the misplaced copy to its original section through the ordinary workflow. An unmatched change can use the same restoration action once the section actually matches recorded inventory. See the [API contract](../../docs/API_CONTRACT.md#advanced-administrator-weight-event-decisions).
+
+### Section reconciliation
+
+F02 uses administrator-configured section weight, with the old environment setting only as a legacy fallback. Configure the destination section before commissioning a sensor. Available and borrowed copies all reserve their registered grams. A physical overload stays in the reading history and advances the message sequence without becoming trustworthy. Remove an unregistered overweight item, cancel its registration, and reconcile from a fresh safe reading. After a sensor fault, an online heartbeat alone cannot authorize a capacity reduction or resume interrupted registration. Restore the inventory, cancel the interrupted registration with `sensor_failure` and reconcile from fresh evidence, even during initial commissioning. For inventories larger than 32, use the paginated checklist and confirm its complete physical set via the count and digest described in the API contract. For cancellation include the physically restored target. For cancellation and restoration retries retain the original reading, confirmation mode, count, digest and inventory snapshot token. Legacy digest-only audits return 409 because they lack complete replay evidence.
+
+After confirming the recorded inventory is physically present, obtain an administrator preview from `GET /api/v1/admin/sections/{sectionId}/reconciliation`. Compare individual copy IDs, review outstanding readings, resolve open weight events separately, and wait for a fresh stable observation from the current sensor. POST the preview's snapshot token, selected reading ID, exact present-copy IDs and reviewed-reading IDs, with explicit physical inventory confirmation. Empty sets are valid. A conflicting preview requires a fresh GET.
+
+A successful confirmation establishes a new baseline and clears the hold. It keeps all readings and events, audits each reading disposition and the confirmed inventory, and leaves copies and loans unchanged. Refresh section, hierarchy, inventory, review and dashboard views after success. The 32-entry reading and event review bounds stay in force. See the [API contract](../../docs/API_CONTRACT.md#administrator-section-reconciliation).
+
+If queued reading evidence exceeds 32 entries, inspect the optional `historicalReview` offer. For each offered batch, review those readings and POST `operation: "review_history"`, the nested snapshot token, and the exact offered reading UUIDs to the same reconciliation endpoint. Each batch audits at most 32 dispositions, preserves the readings, and keeps the section on hold. Refetch after each successful batch or conflict. Once the remaining evidence fits, wait for a stable observation measured and received after the last batch, verify the physical inventory, and submit the normal final confirmation. Protected evidence, open events, and other collection limits still apply.
+
+### Borrowing cancellation
+
+For an erroneous pending or confirmed loan, explicitly hold its original section using the existing administrative Section endpoint. Obtain a fresh stable reading and use the reconciliation preview to verify the exact physical inventory with the loaned copy included. Send the reading, verified copy IDs, confirmation, and reason `incorrect_borrowing` to `POST /api/v1/admin/borrowings/{borrowingId}/cancel`. The copy must be physically present. A copy brought back after a legitimate borrowing uses ordinary return processing.
+
+Cancellation preserves the original loan history and leaves the section on hold. After cancellation, obtain a new reading and reconcile before ordinary weight matching resumes. Refresh borrowing, pending, inventory, section, and reconciliation REST views. See the [API contract](../../docs/API_CONTRACT.md#administrator-borrowing-cancellation).
+
+### Physical book registration
+
+With an effectively online sensor and administrator session, start registration with confirmed physical inventory. For a pristine section, start before sending readings and capture a stable zero observation. For a commissioned section, capture a stable weight consistent with its verified baseline. Use the authenticated completion actions `capture_before`, `placed`, and `finalize` in order, and get a new stable reading after `placed`. Each transition returns the persisted registration detail. A retryable evidence conflict calls for another stable observation.
+
+The session lasts 15 minutes. Expiry preserves the evidence and holds the section for authenticated cancellation. Any authorized administrator can resume an unexpired session or cancel it. Cancellation preserves readings and leaves the section on reconciliation hold. Refresh affected REST resources after finalization or cancellation. See the [API contract](../../docs/API_CONTRACT.md#physical-copy-registration-writes).
+
+### Administrator device corrections and reassignment
+
+`PATCH /api/v1/admin/devices/{deviceId}` accepts a nonempty subset of `sectionId`, `hardwareAddress`, and `sensorId` and returns the existing device projection with 200. It requires administrator Bearer authentication, uncompressed UTF-8 JSON up to 8 KiB, and no query parameters. A valid no-op for a non-retired device adds no audit record.
+
+Effective corrections require an unused logical device outside the running controller scope. The check shares the startup configuration with hardware authentication and fails closed if it is missing or invalid. This covers one backend instance. Before reprovisioning, operators must verify prior assignments are out of use and coordinate every instance. Physical use may be absent from database history. Used devices require the future retirement-and-replacement workflow.
+
+The transaction reauthorizes the administrator and takes the shared weight-resolution lock, then locks affected Bookcases, Shelves, Sections, and finally the Device. Each hierarchy level locks in UUID order. Both shelves and registration states are rechecked. The destination assignment index prevents duplicates. Sensor corrections preserve measurements and baselines and place both affected sections on hold. LED corrections preserve weight state. Deletion checks device audit snapshots for the original assignment. Refresh the device and inventory REST views after saving. See the [complete contract and conflict precedence](../../docs/API_CONTRACT.md#administrator-device-corrections-and-reassignment).
+
+### Administrator section reconciliation hold
+
+`PATCH /api/v1/sections/{sectionId}` accepts only `{"requiresReconciliation":true}`. Send the administrator Bearer token and uncompressed UTF-8 JSON up to 8 KiB, with no query parameters. The 200 response contains `sectionId`, `shelfId`, `position`, `side`, and `requiresReconciliation`. An active registration returns `409 SECTION_REGISTRATION_ACTIVE`, even when the flag is already set.
+
+The service reauthorizes inside the transaction, takes the shared weight-resolution lock, and locks Bookcase, Shelf, and Section in that order. The target Section lock serializes with sensor ingestion and blocks concurrent registration FK references while the state is checked. A changed request writes both persisted snapshots with `section.update` and reason `manual_reconciliation_required`. An eligible no-op adds no audit row.
+
+The existing reconciliation guards defer automatic processing and fresh decisions that require safe weight evidence. Sensor ingestion can continue to record observations and queue readings. The hold itself preserves measurement and baseline provenance, inventory, assignments, and history. Device assignment belongs to Step 6. Reconciliation completion and baseline establishment require a later workflow. The PATCH response provides the hold state to its caller. Public reads keep their current projection, and clients refresh relevant REST resources after success. No SSE notification is emitted. See the [complete contract](../../docs/API_CONTRACT.md#administrator-section-reconciliation-hold).
+
+### Safe bookcase and shelf deletion
+
+The administrator-only DELETE routes accept a resource UUID, no body and no query parameters. They return an empty `204` after commit. Delete a bookcase only after explicitly deleting every shelf. A shelf must have its two expected sections and pass the dependency and commissioning checks. The administrator must verify the physical shelf is unused. The database checks recorded evidence only.
+
+Shelf deletion takes the shared weight-resolution advisory lock after transactional administrator authorization. It then locks Bookcase, Shelf, and Section rows, ordering sections by UUID. Bookcase deletion locks the Bookcase and verifies it has zero shelves. `FOR UPDATE` prevents new foreign-key references from passing while eligibility and deletion are in progress. Existing restrictive foreign keys are the final integrity check. Reassignment and inventory correction features must preserve attributable historical-use evidence on the original section.
+
+Deletion appends before-state audit records with SQL NULL new snapshots. Resource deletes and the audit rows commit together. Refresh the relevant inventory reads after success. See the [deletion contract and conflict precedence](../../docs/API_CONTRACT.md#safe-bookcase-and-shelf-deletion).
+
+### Administrative audit logging
+
+`recordAdminAudit(transaction, authorization, policy, evidence)` inserts one internal audit row through the existing Prisma transaction and returns its generated `auditId`. Start an interactive transaction and call `authorizeAdminTransaction` with the server-owned context from administrator middleware. Reject absent authorization before any business work. The audit writer accepts only that authorization result with the same transaction client and uses the actor captured at authorization. Take applicable domain locks after the administrator lock. Read the previous persisted projection, make the business change, and pass the new persisted projection to the writer. Let any business or audit error escape the transaction callback so PostgreSQL rolls back both writes. The service uses the database default for `createdAt` (PostgreSQL transaction time).
+
+- Define a server-owned policy for each action. Use lower snake case for `entityType` and form `action` as `entity_type.create`, `entity_type.update`, or `entity_type.delete`. The `entityId` is a UUID and must match the identity field in every supplied snapshot.
+- Select exact, typed fields from persisted rows using that policy. Creation has SQL NULL for `previousData` and a populated `newData`. Update requires both. Nullable projected fields use JSON null, and JavaScript dates serialize as UTC ISO strings. Each snapshot is limited to 8,192 UTF-8 bytes. Invalid or oversized evidence fails instead of being truncated.
+- Use null or a server-allowlisted lower snake case reason code of at most 64 characters. Select the code in trusted application logic. Free-form notes, raw request bodies, passwords and hashes, credentials, authorization headers, tokens and digests, and database connection details must stay out of both snapshots and reasons. Omit borrower names and unnecessary personal data. Use the existing borrowing UUID and appropriate status fields when future audit evidence needs a borrowing reference. Review the provenance of each allowlisted text field. A type check cannot determine whether a text value contains a secret.
+- Deletion requires the prior persisted snapshot and SQL NULL as the new value. Reserve `entity_type.archive` for a future soft archive with both persisted snapshots.
+- The writer is insert-only. The existing PostgreSQL schema permits a sufficiently privileged role to update, delete, or truncate audit rows. For deployment, separately approve a non-owner runtime role with only the required table privileges, audit insert and the limited read privilege needed for its returned ID. Keep update, delete, and truncate privileges with controlled database authority. Administrative access or future audit retrieval requires its own access policy.
+- For operator actions, prefer a durable deployment or operator audit sink with the authenticated operator principal, target administrator ID if known, action, outcome, and timestamp. Use a separate security-event stream for authentication, with an optional verified actor and a separate subject identifier where justified. Unverified attempts can have no actor. For logout, use the verified session actor when available and record the outcome without tokens or digests. If the deployment lacks a durable sink, a separately approved security-event model is needed. Keep this table for authenticated business mutations.
+
+No audit API or SSE event is provided. Future administrative endpoint contracts must specify the exact request, response, validation, authorization, errors, and audit effects before implementation.
+
+### Registration migration preflight
 
 Prisma schema validation covers the Prisma definitions. PostgreSQL enforces these SQL checks and partial-index predicates after deployment. Keep applied migrations intact. Before deploying the correction to an existing database, use this read-only check and investigate any returned IDs through the normal data review process.
 
@@ -243,7 +430,7 @@ Set `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` to a nonnegative plain decimal with up 
 
 The matching tolerance is controlled separately by `SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS`, with a provisional 5 g default. The matcher compares exact registered decimals against the absolute classified delta. It enumerates distinct subsets in UUID order and prunes totals above the tolerance band and branches that cannot reach the lower bound. For 350, 450, and 600 g copies, an 800 g decrease matches the first two copies. Adding an 800 g copy makes that decrease ambiguous.
 
-The provisional limits are 24 candidates, 100,000 explored states, and 64 retained matches. A search exceeding a limit reports `search_limit_exceeded`; retained matches are partial. Complete unmatched and ambiguous results are distinct. These settings, the calibrated matching tolerance, and the installation-wide return comparison policy require team confirmation. See the [matching contract](../../docs/API_CONTRACT.md#phase-4-internal-candidate-matching).
+The provisional limits are 24 eligible candidates, 100,000 explored states, and 64 retained matches. Because all copy weights are positive, a copy heavier than the target plus tolerance cannot participate. The resolver excludes these copies from the search while retaining inventory consistency checks. A search exceeding a limit reports `search_limit_exceeded` and retained matches are partial. Complete unmatched and ambiguous results are distinct. These settings, the calibrated matching tolerance, and the installation-wide return comparison policy require team confirmation. See the [matching contract](../../docs/API_CONTRACT.md#phase-4-internal-candidate-matching).
 
 Matching holds the detecting section and sensor locks via classification. The write paths serialize candidate-changing resolutions with the shared advisory lock, recheck affected copies and loans, and scope writes to the original section. Direct and queue-driven returns also lock foreign sections without waiting before checking known foreign evidence. Live ingestion leaves matching and resolution to explicitly invoked processing.
 
@@ -279,7 +466,7 @@ Use `processWeightQueue({ sectionIds, limit })` explicitly in a controlled backe
 
 With an initial 1,400 g verified baseline and available 350 g, 450 g and 600 g copies, sequences 41–43 at 1,050 g, 600 g and 950 g remove the first two copies and return the first. The final baseline is 950 g, with one open borrowing and one returned unconfirmed. Newer observations remain untouched. Insignificant readings are processed without events and leave the baseline fixed so accumulated drift remains detectable.
 
-Before committing a unique local return, the processor checks the other sections for known evidence that could hide a competing removal. It uses section locks shared with ingestion and defers on contention or potentially relevant evidence regardless of device timestamps. Delayed reports can still arrive after commit. Live ingestion remains disconnected from the processor pending hardware agreement on clock, ordering, delivery recovery and progress guarantees. See the [ordered processing contract](../../docs/API_CONTRACT.md#phase-4-internal-ordered-queue-processing).
+Before committing a unique local return, the processor checks the other sections for evidence that could hide a competing removal. Under the existing locks, a foreign stream can be shown non-conflicting when the normal classifier sees only unchanged readings or the complete matcher proves an independent original-section return followed by unchanged readings. The entire tail is checked against one fixed weight. It is not limited by the queue's per-invocation budget. The proof leaves the foreign stream untouched, so run the ordinary queue again for any remaining readings. Address genuine evidence conflicts through the existing review and reconciliation workflow. Delayed reports can still arrive after commit. Live ingestion remains disconnected from the processor pending hardware agreement on clock, ordering, delivery recovery and progress guarantees. See the [ordered processing contract](../../docs/API_CONTRACT.md#phase-4-internal-ordered-queue-processing).
 
 ### Backend work still required
 
@@ -333,9 +520,11 @@ Repeat execution reuses matching fixtures without overwriting their states. To c
 
 ### Database integration tests
 
-Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify both migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
+Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify all four migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
 
 Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
+
+Run the administrative audit transaction regressions with `node --test --test-concurrency=1 tests/integration/admin-audit.test.js` after configuring the verified disposable PostgreSQL instance below. They exercise a test-only write, audit validation, rollback, and session revocation.
 
 Run the heartbeat integration suite in the same disposable setup with `node --test tests/integration/device.test.js`, serially with the inventory and database suites. It creates its own logical devices and credentials and protects the target with the same database guard.
 
@@ -375,7 +564,7 @@ For the physical bench test, isolate one section, calibrate the load cell, provi
 
 #### Interactive hardware simulator
 
-Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies the two existing migrations only to its simulator database.
+Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies all four migrations only to its simulator database.
 
 ```powershell
 $env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')

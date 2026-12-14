@@ -268,7 +268,7 @@ test('ambiguous, unmatched, incomplete, return and insignificant results leave r
   await prisma.bookCopy.createMany({ data: Array.from({ length: 22 }, (_, n) => ({
     copyId: id(30 + n), bookId, sectionId, registeredWeight: 900,
   })) });
-  await prisma.weightReading.update({ where: { readingId: reading.readingId }, data: { weightGrams: 1050 } });
+  await prisma.weightReading.update({ where: { readingId: reading.readingId }, data: { weightGrams: 450 } });
   await assertNoWrite(reading, { outcome: 'search_limit_exceeded', reason: 'CANDIDATE_LIMIT' });
 });
 

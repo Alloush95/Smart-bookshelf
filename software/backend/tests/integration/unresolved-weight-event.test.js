@@ -156,8 +156,9 @@ async function assertNoWrite(reading, expected, extra) {
   assert.deepEqual(await snapshotApplicationRows(guard), before);
 }
 
-const candidate = (n, originalSectionId) => ({
+const candidate = (n, originalSectionId, registeredWeightGrams) => ({
   copyId: id(n), bookId, title: 'Review fixture', ...(originalSectionId && { originalSectionId }),
+  ...(registeredWeightGrams && { registeredWeightGrams }),
 });
 
 async function verifyEvent(reading, result, { direction, status, candidates, previous = '1500', delta }, before) {
@@ -338,7 +339,7 @@ for (const [direction, measured, delta] of [['removal', 1350, '-150'], ['return'
 for (const [label, localWeight, foreignWeight, returnedGrams, candidates] of [
   ['wrong-section', null, 350, 350, [[candidate(21, foreign)]]],
   ['mixed-section', 350, 450, 800, [[candidate(20, local), candidate(21, foreign)]]],
-  ['ambiguous local versus foreign', 350, 352, 350, [[candidate(20, local)], [candidate(21, foreign)]]],
+  ['ambiguous local versus foreign', 350, 352, 350, [[candidate(20, local, '350')], [candidate(21, foreign, '352')]]],
 ]) {
   test(`${label} return persists source section evidence for admin review without changing loans`, async (t) => {
     if (localWeight) {

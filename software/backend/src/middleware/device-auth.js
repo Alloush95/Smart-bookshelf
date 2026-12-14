@@ -35,10 +35,14 @@ function parseControllers(configuration) {
   return controllers;
 }
 
+export function isDeviceInControllerConfiguration(configuration, deviceId) {
+  return parseControllers(configuration)?.some(({ deviceIds }) => deviceIds.has(deviceId)) ?? false;
+}
+
 export function createDeviceAuth(configuration) {
   const controllers = parseControllers(configuration);
 
-  return async function authenticateDevice(request, response, next) {
+  async function authenticateDevice(request, response, next) {
     const receivedAt = new Date();
     if (!controllers) {
       return sendError(response, 503, 'SERVICE_UNAVAILABLE', 'Device authentication is unavailable.');
@@ -71,5 +75,12 @@ export function createDeviceAuth(configuration) {
     response.locals.device = device;
     response.locals.deviceReceivedAt = receivedAt;
     return next();
-  };
+  }
+
+  function isDeviceProvisioned(deviceId) {
+    if (!controllers) return null;
+    return controllers.some(({ deviceIds }) => deviceIds.has(deviceId.toLowerCase()));
+  }
+
+  return { authenticateDevice, isDeviceProvisioned };
 }
