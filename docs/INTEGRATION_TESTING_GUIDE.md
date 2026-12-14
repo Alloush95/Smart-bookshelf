@@ -265,7 +265,7 @@ Compare [Prisma schema](../software/backend/prisma/schema.prisma), [migration SQ
 | Admin, AdminSession, AuditLog | Account ownership, token hash uniqueness, expiry and revocation ordering, transaction-bound audit snapshots |
 | Bookcase, Shelf, Section | Foreign keys, shelf number uniqueness within case, section position and side, measured versus verified baseline and nullable capacity |
 | Book, BookCopy, Borrowing | Metadata links, archive evidence, registered weight, one open loan per copy and consistent lifecycle |
-| Device, DeviceCommand, WeightReading | Active type slot per section, assignment, command times, per-device unique message and sequence, exact decimal grams |
+| Device, DeviceCommand, WeightReading | Active type slot per section, assignment, command times, database-enforced per-device message ID uniqueness and application-enforced sequence continuity, exact decimal grams |
 | WeightEvent, WeightEventCopy, RegistrationSession | Reading links, signed change, copy associations, before/after dependencies and one active registration per section |
 
 Check all 11 enums against migration history: `SectionSide`, `BookCopyStatus`, `DeviceType`, `DeviceStatus`, `DeviceCommandType`, `DeviceCommandStatus`, `WeightReadingProcessingStatus`, `WeightEventDirection`, `WeightEventResolutionStatus`, `BorrowingLifecycleStatus`, `RegistrationState`.

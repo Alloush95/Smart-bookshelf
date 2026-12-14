@@ -1,12 +1,12 @@
 # Smart Bookshelf backend final report
 
-**DOC-08 · Technical assessment and handover · Awaiting independent review and owner commit**
+**DOC-08 · Technical assessment and handover · Approved and committed**
 
 | Record | Checkpoint |
 |---|---|
 | Repository | Alloush95/Smart-bookshelf |
 | Backend implementation | `main` at `76dad3201d8575b01aa18e883b724131f1f2aa00`, merged through PR #7 from `c41a3dd` |
-| Documentation baseline | `docs/backend-handoff` at `60b35a24317bfe73f3a36bc5677db4348796040e`, through DOC-07 |
+| Documentation baseline | `docs/backend-handoff` at `85a92b580fdc850a015d12a0cace90d29d3b3762`, through DOC-08 |
 | Evidence boundary | Repository inspection and previously recorded results. DOC-08 involved no runtime testing. |
 
 **Contents**
@@ -126,7 +126,7 @@ flowchart LR
     G --> H[PR 7 merged]
 ```
 
-The [Phase 6 record](PHASE_6_COMPLETION_REPORT.md) starts its partial checkpoint at **46 routes**. Registration (`518b684`) brought the count to 49 and reconciliation (`84d3755`) to 51. Advanced event resolution (`3b11697`) reused existing operations. Cancellation (`c433b20`) brought the count to **52**. Upgraded leases (`064cc58`) reused controller operations. The connected case (`e4e1bcb`) preceded independent corrections through `c41a3dd` and the merge. DOC-01 through DOC-07 subsequently changed documentation only.
+The [Phase 6 record](PHASE_6_COMPLETION_REPORT.md) starts its partial checkpoint at **46 routes**. Registration (`518b684`) brought the count to 49 and reconciliation (`84d3755`) to 51. Advanced event resolution (`3b11697`) reused existing operations. Cancellation (`c433b20`) brought the count to **52**. Upgraded leases (`064cc58`) reused controller operations. The connected case (`e4e1bcb`) preceded independent corrections through `c41a3dd` and the merge. DOC-01 through DOC-08 subsequently changed documentation only.
 
 ## Final system architecture
 
@@ -188,7 +188,7 @@ flowchart LR
 
 Arrows group related records from parent to dependent. The [full ERD](DATABASE_DESIGN.md#complete-entity-relationship-diagram) supplies cardinalities and additional links. One title can have several copies with different weights, locations, availability and histories. The section groups copies and logical devices. Registration links before and after evidence to the creation of a copy. Reading-derived events can involve multiple copies through the association table. A borrowing records the removal and any subsequent return. Commands retain delivery state independently of readings. Administrator sessions and attributed audit entries support accountability.
 
-Foreign keys protect references. Composite uniqueness distinguishes device messages and sequences. Partial unique indexes restrict a copy to one open loan, a section to one active device per type and a section to one active registration. Checks constrain values and lifecycle combinations. Exact decimals preserve fractional grams. Services additionally enforce ordered processing, matching, authorization and cross-record consistency. Archival and retirement preserve historical references.
+Foreign keys protect references. A composite unique index prevents duplicate device and message ID pairs. The device and sequence index is non-unique. For new readings after the first, the ingestion service enforces sequence continuity and rejects repeated or decreasing sequences and sequence gaps. Partial unique indexes restrict a copy to one open loan, a section to one active device per type and a section to one active registration. Checks constrain values and lifecycle combinations. Exact decimals preserve fractional grams. Services additionally enforce ordered processing, matching, authorization and cross-record consistency. Archival and retirement preserve historical references.
 
 ## Core implemented functionality
 
@@ -428,8 +428,8 @@ The [focused assertions](../software/backend/tests/integration/admin-device.test
 | DOC-05 [Frontend integration](FRONTEND_INTEGRATION_GUIDE.md) | Browser workflows, sessions and synchronization | Completed |
 | DOC-06 [Hardware integration](HARDWARE_INTEGRATION_GUIDE.md) | Controller protocol, recovery and qualification | Completed |
 | DOC-07 [Integration testing](INTEGRATION_TESTING_GUIDE.md) | Procedures, proposed cases, evidence and acceptance gates | Completed |
-| DOC-08 This report | Technical assessment and handover synthesis | Awaiting independent review and owner commit |
-| DOC-09 Final documentation review | Pending review of the documentation set | Pending |
+| DOC-08 This report | Technical assessment and handover synthesis | Approved and committed |
+| DOC-09 [Final documentation consolidation](../README.md#documentation-index) | Navigation, operational guide consolidation and consistency review | Awaiting independent review and owner commit |
 
 ## Remaining integration responsibilities
 
@@ -462,7 +462,7 @@ Use the [end-to-end matrix](INTEGRATION_TESTING_GUIDE.md#end-to-end-matrix) and 
 |---|---|
 | Backend source | Phases 1–6 implemented and merged on main through PR #7 |
 | Automated verification | Historical full regression passed with synthetic controllers and disposable databases |
-| Documentation | DOC-01 through DOC-07 complete. DOC-08 awaiting review and commit. DOC-09 pending |
+| Documentation | DOC-01 through DOC-08 complete. DOC-09 awaits independent review and owner commit. Push and final documentation pull request remain pending |
 | Frontend and hardware | Actual React integration and physical controller qualification pending |
 | Physical circulation | Event-dependent trials blocked until processing and bench prerequisites are met |
 | Deployment | Future verification and separate approval required |
