@@ -1,4 +1,4 @@
-# Backend and database development
+# Smart Bookshelf backend setup and operations
 
 The backend is JavaScript using Node.js ESM, Express, Prisma, and the PostgreSQL driver adapter. PostgreSQL is the shared source of truth for the React application and hardware-facing backend. Hardware must not connect directly to the database.
 
@@ -8,9 +8,615 @@ Phase 6 merged through PR #7. The 52 endpoints cover inventory and copy location
 
 Controllers use authenticated HTTP REST for heartbeats, weight readings, LED command polling and acknowledgements. The frontend can subscribe to four public SSE event types and refresh state through REST. [Post-merge verification](../../docs/PHASE_6_COMPLETION_REPORT.md#final-merged-checkpoint) passed 436 tests across 33 files using disposable PostgreSQL and simulated controllers. Phase 7 has not started. React integration, controlled queue activation and physical Arduino qualification remain pending.
 
-`GET /api/health` reports process liveness. It does not check database readiness. On SIGINT or SIGTERM, the server stops accepting connections, allows up to five seconds for HTTP requests to finish, then closes any remaining HTTP connections and disconnects Prisma. Shutdown has a ten-second overall deadline. Server-side HTTP errors emit a diagnostic with the error code and the same request ID returned to the caller.
+The 52 endpoints comprise 47 frontend operations (including the SSE stream), four controller operations and the unversioned health check. The [Prisma schema](prisma/schema.prisma) defines 15 models and 11 enums. Four migrations create and constrain the PostgreSQL schema.
 
-## Device heartbeat
+## Contents
+
+1. [Prerequisites](#prerequisites) and [fresh-clone setup](#fresh-clone-setup)
+2. [Environment configuration](#environment-configuration)
+3. [Database safety and shutdown](#database-safety-and-shutdown)
+4. [Administrator setup](#administrator-setup) · [Operator commands](#administrator-operator-commands) · [Login](#administrator-login-api) · [Profile and logout](#administrator-profile-and-logout)
+5. [Testing](#testing) · [Disposable setup](#database-integration-tests) · [Full regression](#full-regression) · [HTTP harness](#controlled-http-integration-harness) · [Cleanup](#test-cleanup)
+6. [Integration preparation](#integration-preparation) · [Simulator](#interactive-hardware-simulator) · [SSE](#subscribe-to-simulator-notifications)
+7. [Safe troubleshooting](#safe-troubleshooting)
+8. [Controller reference](#controller-reference) · [Heartbeat](#device-heartbeat) · [Readings](#weight-reading-ingestion) · [Locate](#public-locate) · [Polling](#device-command-polling) · [Acknowledgement](#device-command-acknowledgement)
+9. [Public inventory and borrowing](#public-book-catalog) · [Pending](#pending-borrowings) · [History](#borrowing-history) · [Confirmation](#borrower-name-confirmation)
+10. [Models](#model-responsibilities) · [Database constraints](#postgresql-enforced-constraints) · [Administrative operations](#administrative-operations) · [Registration](#physical-book-registration) · [Reconciliation](#section-reconciliation) · [Audit logging](#administrative-audit-logging)
+11. [Weight processing](#measured-weight-and-verified-baseline) · [Matching](#internal-individual-and-combination-matching) · [Removal](#internal-atomic-removal-resolution) · [Return](#internal-atomic-return-resolution) · [Queue](#internal-ordered-queue-processing)
+
+## Prerequisites
+
+Requirements used to verify this repository: Node.js 24.24.0 with npm 11.21.3; Docker Engine 29.8.1 with Compose 5.5.1; PostgreSQL 17; Prisma CLI, Prisma Client, and `@prisma/adapter-pg` 7.10.1; `pg` 8.23.1. Node dependencies are locked in `package-lock.json`; no global Prisma installation is needed.
+
+These are the [verified development versions](../../README.md#verified-development-toolchain), not a minimum-version policy. Use the verified toolchain to reproduce the project. Run commands from the [repository root](../../README.md) unless a section specifies another directory. The disposable database guard specifically checks for PostgreSQL 17. Start Docker with Linux containers available. Use PowerShell 7 on Windows for the examples, including the modern .NET cryptography APIs. Commands use Windows `.cmd` launchers.
+
+## Fresh-clone setup
+
+Start each numbered step in a fresh PowerShell window at the repository root (the directory containing `software` and `docs`) unless stated otherwise. Stop at the first failed command. Use separate shells for development, tests and the simulator so a temporary database URL cannot redirect a later command.
+
+### 1. Prepare local configuration
+
+For a new checkout only, copy the templates without overwriting existing files.
+
+```powershell
+if (-not (Test-Path software\database\.env)) {
+    Copy-Item software\database\.env.example software\database\.env
+}
+if (-not (Test-Path software\backend\.env)) {
+    Copy-Item software\backend\.env.example software\backend\.env
+}
+notepad software\database\.env
+notepad software\backend\.env
+```
+
+Replace both password placeholders with the same locally generated secret. Use the raw password in the Compose configuration and percent-encode the password component in the backend URL. Match the database and user in both files. Keep both files private. See [environment configuration](#environment-configuration) and the [database guide](../database/README.md).
+
+### 2. Start PostgreSQL and check readiness
+
+```powershell
+Set-Location software\database
+docker compose up -d
+docker compose ps
+docker compose exec postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+Wait for `healthy` and an accepting-connections response. This checks PostgreSQL availability. The next step checks the configured application connection and schema.
+
+### 3. Install dependencies, deploy migrations and generate Prisma Client
+
+Check the target privately before running Prisma. For an existing database with the initial schema and a pending registration correction, first follow the [registration migration preflight](#registration-migration-preflight). Skip that SQL on a new empty database.
+
+```powershell
+Set-Location software\backend
+npm.cmd ci
+npx.cmd prisma validate
+npx.cmd prisma migrate deploy
+npx.cmd prisma generate
+```
+
+`migrate deploy` applies pending checked-in migrations. On an existing development database, review the registration correction before deploying it. The generated client is written to `src/generated/prisma/` and is ignored by Git. Run `prisma generate` after changing the schema.
+
+From the same backend directory, run `npx.cmd prisma migrate status` to confirm all four migrations are applied. The backend uses [prisma.config.js](prisma.config.js) and the generated client. Continue to step 5 if you do not need sample records.
+
+### Development demonstration seed
+
+**Step 4 is optional.** Skip it for an empty inventory.
+
+Run this block from the repository root in a fresh PowerShell session with the local backend environment configured.
+
+The seed creates a deterministic set of 15 illustrative records. It refuses production and non-local targets, creates missing fixtures transactionally, and stops if existing fixture IDs contain different data. It does not create admins, readings, weight events or event-copy links, borrowings, registration sessions, commands, or audit records; it does not verify baselines.
+
+```powershell
+Set-Location software\backend
+$env:SMART_BOOKSHELF_ALLOW_DEV_SEED = '1'
+npm.cmd run db:seed
+Remove-Item Env:SMART_BOOKSHELF_ALLOW_DEV_SEED
+```
+
+Repeat execution reuses matching fixtures without overwriting their states. To clear the opt-in after an error, run `Remove-Item Env:SMART_BOOKSHELF_ALLOW_DEV_SEED` in the same PowerShell session.
+
+### Start the backend and check health
+
+**Step 5.** Start the server after Prisma Client generation.
+
+Open PowerShell at the repository root.
+
+```powershell
+Set-Location software\backend
+npm.cmd start
+```
+
+In another PowerShell window:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:3000/api/health
+```
+
+`GET /api/health` reports process liveness. It does not check database readiness.
+
+Expect HTTP 200 and this JSON at the default port (PowerShell displays the parsed object).
+
+```json
+{"status":"ok","message":"Backend is running"}
+```
+
+The local API base URL is `http://127.0.0.1:3000/api/v1`. The health route is outside that prefix. To check a database-backed read, run `Invoke-RestMethod http://127.0.0.1:3000/api/v1/books` in the second window. An empty inventory is valid. Substitute your configured port in both URLs. For development with file watching, use `npm.cmd run dev` from `software/backend` instead of starting a second server.
+
+On SIGINT or SIGTERM, the server stops accepting connections, allows up to five seconds for HTTP requests to finish, then closes any remaining HTTP connections and disconnects Prisma. Shutdown has a ten-second overall deadline. Server-side HTTP errors emit a diagnostic with the error code and the same request ID returned to the caller.
+
+## Environment configuration
+
+Compose reads [its template values](../database/.env.example) from `software/database/.env`. The server and Prisma load `software/backend/.env` when run from the backend directory. See the [backend template](.env.example). Existing process variables can override file values. Never put secrets in commits, screenshots, issue reports or shared terminal transcripts.
+
+### Development and PostgreSQL
+
+| Variable | Required or default | Format and behavior |
+|---|---|---|
+| `POSTGRES_DB` | Required by development Compose | Database name. The template uses `smart_bookshelf`, required by the optional seed. Compose rejects a missing or empty value. |
+| `POSTGRES_USER` | Required by development Compose | Bootstrap role name, `smart_bookshelf_user` in the template. Missing or empty stops Compose. This local role is privileged. |
+| `POSTGRES_PASSWORD` | Required by development Compose | Private raw password. Compose rejects missing or empty values. Changing the file does not rotate an initialized role. |
+| `DATABASE_URL` | Required for Prisma and database access | Private PostgreSQL URL with matching user, encoded password, host, port and database. The example uses `127.0.0.1:5432` and `?schema=public`. Missing configuration prevents client initialization. A wrong target can fail connection or select another database. |
+| `PORT` | Optional, `3000` | Use a free TCP port from 1 to 65535. The server uses `Number(process.env.PORT) \|\| 3000`, so zero and nonnumeric input fall back. Invalid numeric ports or conflicts can prevent startup. |
+| `NODE_ENV` | Optional, no project default | The development seed, guarded integration tests and simulator reject `production`. Keep them isolated from production credentials. |
+| `SMART_BOOKSHELF_ALLOW_DEV_SEED` | Seed only, disabled by default | Exactly `1` for the local seed. Other values refuse the write. Clear it immediately afterward. |
+
+### Operator and controller settings
+
+| Variable | Required or default | Format and behavior |
+|---|---|---|
+| `SMART_BOOKSHELF_ADMIN_DATABASE_URL` | Required only by the operator CLI | Private `postgresql://` URL supplied to the process. Missing or invalid targets are rejected. Omit the template’s `?schema=public` here. See [allowed URL options](#administrator-operator-commands). |
+| `SMART_BOOKSHELF_DEVICE_CONTROLLERS` | Required for controller access | Private nonempty JSON array of objects containing only a unique 64-hex `tokenDigest` and nonempty `deviceIds` UUID array. Missing or invalid configuration disables controller authentication (503). [Provision and restart](#device-heartbeat). |
+| `SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS` | Optional, legacy LED profile by default | JSON array of distinct provisioned LED UUIDs. Missing, malformed, empty, duplicate or unprovisioned entries leave the legacy profile active. Enable only after [firmware qualification](#automatic-locate-led-lifecycle). |
+
+### Weight settings
+
+Use plain decimal strings in grams with up to nine whole digits and three fractional digits. Do not use exponents, signs or leading zeroes on multi-digit integers. Defaults apply when unset. These settings are provisional lab values, not physical ratings.
+
+| Optional variable | Default | Scope and invalid input |
+|---|---|---|
+| `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` | `20000` | Positive fallback for sections without an explicit capacity. An invalid fallback leaves those sections without usable capacity and prevents new ingestion there. |
+| `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` | `5` | Nonnegative threshold for meaningful change. Invalid input blocks classification and verification that depend on this policy. |
+| `SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS` | `5` | Nonnegative copy matching tolerance. Invalid input blocks matching. |
+
+### Disposable tests and simulator
+
+Set these only in temporary test shells. The examples below generate credentials and derive the port from Compose. Never reuse development credentials.
+
+| Variable | Required or default | Format and behavior |
+|---|---|---|
+| `SMART_BOOKSHELF_TEST_PASSWORD` | Required by test Compose | Fresh nonempty random password. Missing or empty values prevent startup. Keep it private for the lifetime of that Compose project. |
+| `SMART_BOOKSHELF_DB_TEST` | Required for guarded suites | Exactly `1`. Missing or different values disable database tests. Test Compose supplies it to the seed container. |
+| `SMART_BOOKSHELF_TEST_DATABASE_URL` | Required for host database tests | Private disposable URL as specified below. The guard rejects missing or unsafe targets. |
+| `SMART_BOOKSHELF_SIMULATOR` | Required for simulator | Exactly `1` or startup is refused. |
+| `SMART_BOOKSHELF_SIM_DATABASE_URL` | Required for simulator | Private disposable URL for the dedicated simulator database. Missing or unsafe targets are refused without falling back to development. |
+| `SMART_BOOKSHELF_SIM_PORT` | Optional, `3000` | Integer from 0 to 65535. Zero selects an ephemeral port. Invalid values stop startup. Use the printed loopback address. |
+
+Both disposable host URLs use `postgresql://`, role `bookshelf_test`, host `127.0.0.1`, an explicit port other than 5432, and database `smart_bookshelf_test` or that name followed by an underscore and an alphanumeric or underscore suffix. No query options are allowed. The seed container uses a separate database inside the disposable network.
+
+## Database safety and shutdown
+
+Development Compose publishes PostgreSQL on loopback port 5432 and keeps data in the named `postgres_data` volume. The [test Compose project](../database/docker-compose.test.yml) uses temporary storage and a dynamic loopback port. Never point a test, simulator or fixture cleanup at development. The optional demonstration seed accepts only the local `127.0.0.1:5432/smart_bookshelf` target.
+
+Stop the server with Ctrl+C and allow shutdown to finish. To stop development PostgreSQL from the repository root in a fresh PowerShell window, run:
+
+```powershell
+Set-Location software\database
+docker compose down
+```
+
+This preserves the named volume. Never add `--volumes` or delete the development volume. Keep applied migrations intact. If a migration fails, retain the error without credentials and review [safe troubleshooting](#safe-troubleshooting) before proceeding.
+
+## Administrator setup
+
+Administrator login uses individual email/password credentials, opaque bearer tokens, and a 60-minute absolute lifetime. The operator commands below manage administrator accounts. The profile and logout routes use administrator session validation. Automatic session cleanup remains future work. Reader and device access are unchanged.
+
+Use the operator CLI for the first account. It connects directly to the approved database and needs no running HTTP server. Administrator login issues a session token for protected HTTP operations. A physical controller uses its own separately provisioned credential. Neither token substitutes for the other. See [administrative audit logging](#administrative-audit-logging) for attribution.
+
+### Administrator operator commands
+
+Apply all four checked-in migrations to the selected database and generate Prisma Client. From `software/backend` in Windows PowerShell, obtain the approved PostgreSQL connection URL from your private configuration or secret manager. The following prompt keeps its value out of PowerShell history and masks it on input. Run the command appropriate to the operation, and clear the process environment value when finished.
+
+```powershell
+$adminTarget = Read-Host 'Approved PostgreSQL connection URL' -AsSecureString
+$env:SMART_BOOKSHELF_ADMIN_DATABASE_URL = [System.Net.NetworkCredential]::new('', $adminTarget).Password
+try {
+    node scripts/admin.js create
+    # Other operations
+    # node scripts/admin.js reset-password
+    # node scripts/admin.js deactivate
+} finally {
+    Remove-Item Env:SMART_BOOKSHELF_ADMIN_DATABASE_URL
+    $adminTarget.Dispose()
+}
+```
+
+The target must explicitly supply the network host, database name, user and password. A missing port means PostgreSQL port 5432. The CLI accepts `sslmode=require` or `sslmode=verify-full` as its sole URL option. The CLI uses only `SMART_BOOKSHELF_ADMIN_DATABASE_URL` to select the target. It displays the host, port, and database and requires typing the operation name to confirm the write. It checks the connected database name before making a change. Create and reset use two hidden interactive password prompts. Noninteractive input and extra command-line arguments are rejected. Ctrl+C cancels during prompts. Exit codes are `0` for success, `1` for an operational error, `2` for invalid invocation or password mismatch, and `130` for cancellation before mutation. Keep the connection URL in the trusted operator environment only.
+
+Use long, unique passphrases or passwords stored in a password manager. Creation allows 15–128 Unicode code points and up to 512 UTF-8 bytes, with no composition rules, trimming, or normalization. Malformed Unicode, control characters, bidi controls, and line/paragraph separators are rejected. Verification uses the original representation and the same safe bounds. Breached-password screening is pending. Administrator emails are trimmed and lowercased, with ASCII dot-atom local parts and dotted DNS-style domains, up to 254 characters overall and 64 for the local part. Provider-specific transformations are avoided. An existing noncanonical variant that matches the requested email needs operator review. The CLI does not rewrite it.
+
+The only accepted stored format is `scrypt$1$131072$8$1$<32 lowercase hex salt characters>$<128 lowercase hex key characters>`. Native asynchronous scrypt uses `N=131072`, `r=8`, `p=1`, a fresh random 16-byte salt, a 64-byte key, and `maxmem=256 MiB`. The two-derivation process limit rejects excess work immediately. Future profiles can be added as explicit versions with their own validated parameters and resource limits. Automatic rehashing is pending. [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#scrypt), [Node.js scrypt](https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoscryptpassword-salt-keylen-options-callback)
+
+Create adds an active administrator without replacing an existing account. Reset hashes before locking the target `Admin` row, then replaces its hash and revokes all its unrevoked sessions, including expired ones, in one transaction. Deactivation first takes the transaction advisory lock `(170024, 6)`, then the target row lock, checks the active-administrator count, marks the account inactive, and revokes its sessions. Existing revocation timestamps and historical references are preserved. Future-issued sessions cause a rollback so operators can review the database clock and session data. Reset preserves inactive status. If no active administrators exist, an authorized database operator can use `create` with a new, unused canonical email. Reactivation is pending.
+
+Operator commands leave the existing `AuditLog` untouched because it requires a verified administrator actor. See the [audit logging attribution policy](#administrative-audit-logging) for operator actions and authentication outcomes.
+
+### Administrator login API
+
+An authorized operator must first provision the account with `node scripts/admin.js create`. Then send this placeholder request through an authorized HTTPS client in a deployed environment.
+
+```http
+POST /api/v1/admin/auth/login
+Content-Type: application/json
+
+{"email":"admin@example.test","password":"<administrator-password>"}
+```
+
+Login accepts at most 4,096 bytes of uncompressed UTF-8 JSON, only those two string fields, and no query parameters. It uses normalized email and exact password input under the verification bounds. Responses, including parser errors, have `Cache-Control: no-store`. Invalid credentials return a generic `401 INVALID_CREDENTIALS`. Dummy scrypt covers missing, inactive, malformed, or ambiguous credentials without a second derivation. A saturated two-operation scrypt limit returns `503 AUTHENTICATION_BUSY` with `Retry-After: 1`. Use the shared API envelope for other errors. Avoid logging credentials, tokens, or request bodies.
+
+The provisional rolling limit is five admitted attempts per normalized email and 30 per socket IP in 15 minutes. Each map holds at most 4,096 keys and rejects new keys at capacity until expired entries can be reclaimed. Successful attempts count. Blocked requests receive `429 LOGIN_RATE_LIMITED` and a positive `Retry-After` without doing password work. The limiter ignores forwarding headers, resets at restart, and shares the IP allowance across users behind NAT or a proxy. Account throttling can be intentionally triggered by someone who knows the email. Before deploying behind a reverse proxy or running multiple processes, approve trusted-source and shared-rate-limit controls.
+
+A successful `200` returns the opaque token once, its persisted UTC expiry, `expiresIn: 3600`, and the active administrator profile. The 43-character base64url token encodes 32 random bytes. The session table stores the SHA-256 digest only. The PostgreSQL clock sets issuance and the 60-minute absolute expiry. Login leaves independent sessions alone. It verifies the password outside the transaction, acquires the same `Admin` row lock used by reset and deactivation, then rechecks the verified hash, canonical identity, and activity before committing the new session. A later reset or deactivation may revoke the session before the token can be used.
+
+### Administrator profile and logout
+
+Send the token in exactly one `Authorization` header. The Bearer scheme is case-insensitive. The token is the original unpadded canonical base64url string from login. Administrator tokens and device credentials are separate.
+
+```http
+GET /api/v1/admin/me
+Authorization: Bearer <accessToken>
+```
+
+```http
+POST /api/v1/admin/auth/logout
+Authorization: Bearer <accessToken>
+```
+
+Both require an empty body and no query parameters. Profile returns `200` with `adminId`, `email`, and `isActive`. Implicit `HEAD` uses the same read-only authentication and sends no payload. Logout returns `204` after revoking the current session and preserves independent sessions, issuance, and expiry. All responses use `Cache-Control: no-store`. Missing or invalid authentication returns the generic `401 ADMIN_AUTH_REQUIRED` with `WWW-Authenticate: Bearer`. Temporary contention returns `503 SERVICE_UNAVAILABLE`.
+
+The middleware checks an active canonical administrator, null revocation, and PostgreSQL time in `[issuedAt, expiresAt)` on each request. It does not cache, slide, or clean up sessions. Logout reauthorizes inside the write transaction after acquiring the administrator row lock. A concurrent logout, password reset, deactivation, or expiry can make that recheck fail with `401`. This preserves an earlier revocation timestamp. Future writes must reuse that transactional authorization before taking any weight-resolution or inventory locks and keep it through commit.
+
+Discard the local token on logout or rejected authentication and return to login. A failed or uncertain network logout does not establish server-side revocation. Use HTTPS for deployed administrator access. The simulator's existing borrowing preflight policy remains unchanged and does not grant browser access to the administrator routes. It does not provision administrator accounts. Browser authentication is unverified, and authentication-event auditing is pending. [Profile and logout contract](../../docs/API_CONTRACT.md#administrator-profile-and-logout)
+
+## Testing
+
+The [recorded post-merge run](../../docs/PHASE_6_COMPLETION_REPORT.md#final-merged-checkpoint) passed 436 tests across 33 files (431 host tests and five seed tests). The 15 focused cases are included. Before the merge, four recovery previews intermittently returned `UNSAFE_READING_EVIDENCE`. The cause remains unresolved and the failures did not recur post-merge. Keep the original output if a rerun is needed. The PostgreSQL driver concurrent-query deprecation warning remains and dependency advisories are unverified.
+
+### Database integration tests
+
+Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify all four migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
+
+Use a fresh shell with no development `DATABASE_URL` override. The block below prepares both disposable databases, runs the API and database smoke suites and runs the container seed suite. Keep this shell open for further checks. The host tests select their target through the guarded test URL. The temporary database URL override is restored in `finally`.
+
+From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
+
+```powershell
+$env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')
+$composeTest = @('compose', '-p', 'smart-bookshelf-db-tests', '-f', 'software/database/docker-compose.test.yml')
+
+docker @composeTest up -d --wait postgres
+if ($LASTEXITCODE -ne 0) { throw 'Disposable PostgreSQL did not start.' }
+
+$binding = docker @composeTest port postgres 5432
+if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:([0-9]+)$') {
+    throw 'Could not verify the disposable PostgreSQL port.'
+}
+$testPort = $Matches[1]
+if ($testPort -eq '5432') { throw 'Expected a separate PostgreSQL port.' }
+
+docker @composeTest exec -T postgres createdb -U bookshelf_test smart_bookshelf_test
+if ($LASTEXITCODE -ne 0) { throw 'Could not create the isolated test database.' }
+
+$encodedPassword = [Uri]::EscapeDataString($env:SMART_BOOKSHELF_TEST_PASSWORD)
+$testBaseUrl = "postgresql://bookshelf_test:${encodedPassword}@127.0.0.1:${testPort}"
+$env:SMART_BOOKSHELF_TEST_DATABASE_URL = "$testBaseUrl/smart_bookshelf_test"
+$env:SMART_BOOKSHELF_DB_TEST = '1'
+$previousDatabaseUrl = $env:DATABASE_URL
+Push-Location software\backend
+try {
+    foreach ($testDatabaseName in 'smart_bookshelf_test', 'smart_bookshelf') {
+        $env:DATABASE_URL = "$testBaseUrl/$testDatabaseName"
+        npx.cmd prisma migrate deploy
+        if ($LASTEXITCODE -ne 0) { throw 'Disposable database migration failed.' }
+    }
+    $env:DATABASE_URL = $env:SMART_BOOKSHELF_TEST_DATABASE_URL
+    npm.cmd run test:api
+    if ($LASTEXITCODE -ne 0) { throw 'API integration tests failed.' }
+    npm.cmd run test:db
+    if ($LASTEXITCODE -ne 0) { throw 'Database integration tests failed.' }
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+    Pop-Location
+}
+
+docker @composeTest run --rm seed-tests
+if ($LASTEXITCODE -ne 0) { throw 'Seed integration tests failed.' }
+```
+
+To repeat the suites while this disposable server is running, run `npm.cmd run test:api` and `npm.cmd run test:db` sequentially from `software/backend`, followed by `docker @composeTest run --rm seed-tests` from the repository root in the same session. Run only one suite at a time per database. The seed tests verify refusal, 15 correctly linked fixtures, idempotency, preservation of a modified fixture, and rollback on a late conflict.
+
+### Full regression
+
+From the repository root in that same shell, run the 32 host files serially. The seed file must run separately using the Compose command in the setup block. Count the five seed tests once. The API and database smoke suites also overlap the full run.
+
+```powershell
+if ($env:SMART_BOOKSHELF_DB_TEST -ne '1' -or -not $env:SMART_BOOKSHELF_TEST_DATABASE_URL) {
+    throw 'Complete disposable database setup first.'
+}
+$previousDatabaseUrl = $env:DATABASE_URL
+Push-Location software\backend
+try {
+    $env:DATABASE_URL = $env:SMART_BOOKSHELF_TEST_DATABASE_URL
+    $files = (Get-ChildItem tests -Recurse -Filter *.test.js -Exclude seed.test.js).FullName
+    node --test --test-concurrency=1 @files
+    if ($LASTEXITCODE -ne 0) { throw 'Host regression failed.' }
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+    Pop-Location
+}
+```
+
+### Individual suites
+
+For the final focused cases, run `node --test --test-concurrency=1 --test-name-pattern='Final audit' tests/integration/admin-device.test.js` from `software/backend` in the configured test shell. Use this same directory for the commands below.
+
+Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
+
+Run the administrative audit transaction regressions with `node --test --test-concurrency=1 tests/integration/admin-audit.test.js` after configuring the verified disposable PostgreSQL instance above. They exercise a test-only write, audit validation, rollback, and session revocation.
+
+Run the heartbeat integration suite in the same disposable setup with `node --test tests/integration/device.test.js`, serially with the inventory and database suites. It creates its own logical devices and credentials and protects the target with the same database guard.
+
+Run `node --test tests/integration/locate.test.js` in the same disposable setup, serially with the other write suites. It verifies the persisted command, concurrent deduplication, redacted errors, and unchanged inventory and device records.
+
+Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies polling and the simulated heartbeat → Locate → polling → acknowledgement workflow, including retries, concurrency and exact deadline boundaries. The simulator tests HTTP and PostgreSQL behavior without physical hardware.
+
+Run `node --test tests/integration/section-status.test.js` in the same disposable setup to verify the effective-status boundary, reconnection, public response shape, and read-only behavior.
+
+Run `node --test tests/integration/weight-reading.test.js` serially in the same disposable setup to verify ingestion, retries, sequence continuity, review handling, rollback, and baseline protection.
+
+Run `node --test tests/integration/weight-detection.test.js` serially in the same setup to verify baseline and ordering gates, exact noise boundaries, registration compatibility, and unchanged application rows after classification.
+
+Run `node --test tests/unit/weight-matching.test.js` for direct search tests and exhaustive reference comparisons. Run `node --test tests/integration/weight-matching.test.js` serially in the disposable PostgreSQL setup for actual copy and loan eligibility, cross-section candidates, and unchanged records.
+
+Run `node --test tests/integration/weight-resolution.test.js` in the same disposable setup for atomic removal, consistent inventory reads, concurrent retries, and forced late-stage rollback.
+
+Run `node --test tests/integration/weight-return.test.js` serially in the same setup for confirmed, unconfirmed, mixed returns, wrong-section protection, historical retries, cross-section contention, and rollback.
+
+Run `node --test tests/integration/unresolved-weight-event.test.js` serially in the same setup for unresolved status mapping, evidence preservation, queue blocking, retries, and rollback.
+
+Run `node --test tests/integration/weight-queue.test.js` serially in the same disposable setup for ordered lifecycle, drift, replay, foreign evidence, ingestion contention, and rollback.
+
+### Controlled HTTP integration harness
+
+After starting the disposable PostgreSQL instance and applying its migrations using the [test setup](#database-integration-tests), run this from `software/backend` in the same PowerShell session:
+
+```powershell
+node --test --test-reporter=tap --test-concurrency=1 tests/integration/weight-http-harness.test.js
+```
+
+The harness creates one shelf with two sections. Only one section has a sensor and physical copies. The other remains empty and uninstrumented. The harness creates the verified baseline through fixture data and runs the actual Express app as a child process on an ephemeral loopback port. It explicitly invokes the existing queue and checks PostgreSQL records and inventory HTTP responses. The fixture starts at 1,400 g and submits sequences 41–43 at 1,050 g, 600 g and 950 g. The expected result is three resolved events, an open borrowing for the 450 g copy, a returned-unconfirmed borrowing for the 350 g copy, the 600 g copy still available and a verified 950 g baseline.
+
+Send an authorized sensor request to `POST /api/v1/devices/{deviceId}/readings` with `Authorization: Bearer <controller-token>` and JSON fields `readingId`, `deviceId`, `sectionId`, `sensorId`, `weightGrams`, `stable`, `sequence` and `measuredAt`. Keep the original payload until a `201` or replay `200` arrives. After a timeout, resend the same message ID, sequence, UTC timestamp and measurement. Recover missing sequences in order. A successful `queued` receipt acknowledges database persistence. The harness discards an acknowledgement body, replays the original serialized payload after a backend restart, and checks that an injected processing failure still leaves the accepted reading recoverable. TAP diagnostics show request and receipt examples without the bearer token.
+
+For the physical bench test, isolate one section, calibrate the load cell, provision the logical sensor, and verify stable readings against known masses before attempting the same lifecycle. Test lost acknowledgements, network interruption, and power loss with the real Arduino journal and sequence counter. Confirm stability and sampling, clock and delivery limits, and stream recovery rules with the hardware team. The harness leaves live triggering disabled. A multi-sensor progress protocol remains provisional and requires team approval.
+
+### Test cleanup
+
+When finished, return to the repository root in the test shell. This cleanup stops the disposable project and its temporary storage. Keep the development Compose project and its volume separate. Check the project name in `$composeTest` before cleanup, especially after an interrupted run.
+
+```powershell
+docker @composeTest down
+if ($LASTEXITCODE -ne 0) { throw 'Check the disposable project before closing the shell.' }
+Remove-Item Env:SMART_BOOKSHELF_TEST_DATABASE_URL, Env:SMART_BOOKSHELF_DB_TEST, Env:SMART_BOOKSHELF_TEST_PASSWORD -ErrorAction SilentlyContinue
+```
+
+Close the test shell to discard any remaining local variables containing credentials. The simulator has its own setup and cleanup below.
+
+## Integration preparation
+
+- **Frontend.** Use the [API contract](../../docs/API_CONTRACT.md) for request fields and errors. Start with the [public catalog](#public-book-catalog). Subscribe to `GET /api/v1/events` for `borrowing.pending`, `borrowing.confirmed`, `copy.returned` and `weight-event.resolution-required`. Refresh through REST on initial connection, reconnect and successful writes. The stream has no replay. The simulator’s Vite origin policy does not configure the ordinary backend.
+- **Controllers.** Configure section capacity before assigning a sensor. Register logical sensor and LED UUIDs separately and authorize them under the physical controller’s token digest. Send [heartbeats](#device-heartbeat) per device, submit [weight readings](#weight-reading-ingestion) in order, and [poll](#device-command-polling) and [acknowledge](#device-command-acknowledgement) LED commands. A queued reading confirms persistence. Business resolution uses the [controlled queue](#internal-ordered-queue-processing).
+- **Network.** The ordinary server listens without an explicit host. Keep it on a trusted network. A physical controller needs a reachable backend host and port. Never expose PostgreSQL to the controller. Physical connectivity, calibration, overload protection, reboot persistence and LED timing still require qualification.
+- **Simulation.** Stop the ordinary backend or choose a separate simulator port. Use a fresh shell and a separate disposable project. The simulator exercises HTTP and database behavior without an Arduino.
+
+### Interactive hardware simulator
+
+Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies all four migrations only to its simulator database.
+
+```powershell
+$env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')
+$simCompose = @('compose', '-p', 'smart-bookshelf-simulator', '-f', 'software/database/docker-compose.test.yml')
+docker @simCompose up -d --wait postgres
+if ($LASTEXITCODE -ne 0) { throw 'Disposable simulator database did not start.' }
+$binding = docker @simCompose port postgres 5432
+if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:([0-9]+)$' -or $Matches[1] -eq '5432') {
+    throw 'Expected a separate PostgreSQL loopback port.'
+}
+$simDbPort = $Matches[1]
+docker @simCompose exec -T postgres createdb -U bookshelf_test smart_bookshelf_test_simulator
+if ($LASTEXITCODE -ne 0) { throw 'Could not create the simulator database.' }
+$env:SMART_BOOKSHELF_SIM_DATABASE_URL = "postgresql://bookshelf_test:$($env:SMART_BOOKSHELF_TEST_PASSWORD)@127.0.0.1:$simDbPort/smart_bookshelf_test_simulator"
+$env:SMART_BOOKSHELF_SIMULATOR = '1'
+$env:SMART_BOOKSHELF_SIM_PORT = '3000'
+$previousDatabaseUrl = $env:DATABASE_URL
+Push-Location software/backend
+try {
+    $env:DATABASE_URL = $env:SMART_BOOKSHELF_SIM_DATABASE_URL
+    & .\node_modules\.bin\prisma.cmd migrate deploy
+    if ($LASTEXITCODE -ne 0) { throw 'Simulator migration failed.' }
+    node scripts/hardware-simulator.js
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+    Pop-Location
+}
+```
+
+In the simulator terminal, enter `status`, `remove A`, `remove B`, `return A`, and `status` to reproduce the 950 g baseline with one open borrowing. Use `remove A B` or `return A B` when both copies can make the requested movement. `weight 950` sets the sensor total independently of which books are virtually present. It establishes an offset that carries forward when books move. Set `weight` to the sum of virtually present copies to clear that offset. Terminal output separates physical simulation, accepted sensor observations, and database-inferred copy status. Only the documented sensor payload reaches the backend.
+
+`retry` resends exactly the pending payload after an uncertain delivery. Until a valid receipt arrives, the simulator holds the sequence and the proposed physical change. A validation rejection leaves the prior state unchanged. `process` attempts queued processing again without another reading. Unresolved events still block subsequent processing. The simulated controller holds its pending request in memory for the session. The hardware team still needs to validate persistent counters and journal recovery on Arduino.
+
+For frontend development, use the base URL printed at startup, ordinarily `http://127.0.0.1:3000/api/v1`. The current React shell has no API client or base URL setting. Browser requests from `http://localhost:5173` and `http://127.0.0.1:5173` can read inventory and borrowing resources. The simulator handles browser `OPTIONS` preflights for the confirmation and selection JSON `POST` routes with `Content-Type`. Other origins, preflight methods, and headers are denied. Preflight handling leaves the database untouched. The ordinary backend and device authentication are unchanged.
+
+Use two terminals for a complete confirmed borrowing. In the simulator terminal, start from the default fixture and enter:
+
+```text
+status
+remove A
+```
+
+In the second PowerShell terminal, use the reported API base and the pending loan ID:
+
+```powershell
+$api = 'http://127.0.0.1:3000/api/v1'
+$pending = Invoke-RestMethod "$api/borrowings/pending"
+$loan = $pending.items | Where-Object type -eq 'borrowing' | Select-Object -First 1
+$nameBody = @{ borrowerName = 'Alex Fixture' } | ConvertTo-Json
+Invoke-RestMethod "$api/borrowings/$($loan.borrowingId)/confirm" -Method Post -ContentType 'application/json' -Body $nameBody
+Invoke-RestMethod "$api/borrowings/$($loan.borrowingId)"
+Invoke-RestMethod "$api/copies/$($loan.copyId)"
+```
+
+The detail and copy now show `borrowed`. In the simulator terminal enter `return A` and `status`. The copy is available and the verified baseline returns to 1,400 g. In the PowerShell terminal:
+
+```powershell
+Invoke-RestMethod "$api/borrowings/history?copyId=$($loan.copyId)"
+Invoke-RestMethod "$api/borrowings/pending"
+Invoke-RestMethod "$api/copies/$($loan.copyId)"
+```
+
+To exercise an ambiguous removal, start a separate disposable simulator session with `$env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS = '100'` and enter `remove B`. The controlled tolerance makes A and B offered alternatives. Fetch `/borrowings/pending`, display the stored choices, and submit one full set of IDs matching the simulated movement:
+
+```powershell
+$event = (Invoke-RestMethod "$api/borrowings/pending").items | Where-Object type -eq 'weight_event' | Select-Object -First 1
+$event.candidateCombinations | ConvertTo-Json -Depth 4
+# From the displayed choices, copy the UUID for Book B.
+$chosenCopyId = Read-Host 'Book B copy UUID'
+$selectionBody = @{ copyIds = @($chosenCopyId) } | ConvertTo-Json
+Invoke-RestMethod "$api/weight-events/$($event.weightEventId)/select-copies" -Method Post -ContentType 'application/json' -Body $selectionBody
+Invoke-RestMethod "$api/borrowings/pending"
+```
+
+Confirm the new loan before entering `return B` for a confirmed return. To exercise a return received before selection, enter `return B` while the event is unresolved, select B, then enter `process` in the simulator. The queued return can close the loan as `returned_unconfirmed`. Clear the controlled tolerance override after exiting with `Remove-Item Env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS`.
+
+Refresh pending, detail or history, and affected inventory after a mutation or reconnect. Retry a lost response with the same name or selected set. For busy locks, retry after a delay. For deferred confirmation, process or review the blocking evidence, then refresh. For a conflict, refetch the current state before offering another action. These reads recover durable state independently of the SSE connection. The simulator has no LED fixture, and real-hardware automatic processing remains disabled. Use fictional names during development. Public borrower-name exposure requires privacy approval before deployment.
+
+#### Subscribe to simulator notifications
+
+Open `GET /api/v1/events` and enter `remove A` in the simulator. The stream returns `200` with `text/event-stream; charset=utf-8` and `Cache-Control: no-store, no-transform`. It starts with a connection comment and `retry: 3000`, then sends a keep-alive comment every 15 seconds. A new unique removal emits one `borrowing.pending` frame per new loan, after commit, with only `borrowingId`, `copyId`, and `weightEventId`. These settings are initial tuning values. Streams share one heartbeat timer and are capped at 32 per process. Busy streams return `429`; backpressured clients are disconnected. `HEAD /api/v1/events` returns `405` with `Allow: GET` without opening a stream. The backend and simulator close subscriptions on shutdown before draining HTTP and disconnecting Prisma.
+
+For browser integration, use one application-scoped subscription. The [event-to-resource matrix](../../docs/API_CONTRACT.md#phase-5-frontend-refresh-matrix) identifies which REST views to refresh. The example below groups active views into one refresh. For targeted refreshes, keep the same dirty and in-flight state per resource key, combine keys from multi-copy bursts, and run a trailing fetch for keys invalidated during an active request. Restart affected paginated collections at page one. Refresh on initial connection, reconnect, and successful REST mutations. Keep stale data marked when disconnected or when a read fails. The current React shell has no verified EventSource integration.
+
+```js
+const stream = new EventSource('http://127.0.0.1:3000/api/v1/events');
+let dirty = false;
+let fetching = false;
+let disposed = false;
+
+async function refresh() {
+  dirty = true;
+  if (fetching || disposed) return;
+  fetching = true;
+  try {
+    while (dirty && !disposed) {
+      dirty = false;
+      await refreshFromRest();
+    }
+  } catch {
+    markDataStale();
+  } finally {
+    fetching = false;
+  }
+}
+
+stream.addEventListener('open', refresh);
+stream.addEventListener('borrowing.pending', refresh);
+stream.addEventListener('borrowing.confirmed', refresh);
+stream.addEventListener('copy.returned', refresh);
+stream.addEventListener('weight-event.resolution-required', refresh);
+stream.addEventListener('error', () => markDataStale());
+
+function dispose() {
+  disposed = true;
+  stream.close();
+}
+```
+
+Each connection and reconnection triggers a fresh REST read. Fresh public candidate selections also emit one `borrowing.pending` frame per new loan after commit with the same payload as automatically resolved unique removals. Refresh pending borrowings and affected inventory for either source.
+
+A fresh borrower confirmation emits one `borrowing.confirmed` frame after the loan and copy commit as borrowed. The public frame contains only the borrowing and copy IDs.
+
+```text
+event: borrowing.confirmed
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
+
+```
+
+An automatic return emits one `copy.returned` frame per closed loan after commit, in copy ID order. Confirmed and unconfirmed returns use the same event, including when a single return contains both. The payload identifies the original borrowing, copy, and validated return section.
+
+```text
+event: copy.returned
+data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-uuid"}
+
+```
+
+Use the confirmation and return events as invalidation hints to refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Read the loan's current lifecycle from REST.
+
+A newly recorded unresolved event emits one `weight-event.resolution-required` frame after the event and processed source reading commit. The payload contains the persisted event ID, section ID, direction, and resolution status. Both `removal` and `return` support `unmatched` and `awaiting_admin_resolution`. Public `awaiting_candidate_selection` applies to removals.
+
+```text
+event: weight-event.resolution-required
+data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction":"removal","resolutionStatus":"awaiting_candidate_selection"}
+
+```
+
+For unresolved removals, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Use only the candidate combinations offered by the pending response. For unresolved returns, a connected client can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrators can retrieve and resolve outstanding events through the Phase 6 review endpoints.
+
+Phase 5 retains the four documented SSE events. Inventory-wide and raw removal notifications are outside this workflow. A healthy stream can coexist with stale telemetry. Stable readings can update currentWeightGrams and weightMeasuredAt without a notification. Heartbeats update device status and lastSeenAt, while effectiveStatus can change on a REST read as contact ages. These changes have no Phase 5 SSE trigger.
+
+PostgreSQL and REST remain authoritative. Retries, duplicate readings, rolled-back transactions, and operations that stop before recording an event stay silent. A successful candidate selection emits `borrowing.pending` for newly created loans. Notifications are best effort and offer no replay. Inventory, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Same-origin deployment is planned. Proxy configuration and streaming tests remain pending. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
+
+Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
+
+```powershell
+docker @simCompose down
+Remove-Item Env:SMART_BOOKSHELF_SIMULATOR, Env:SMART_BOOKSHELF_SIM_PORT, Env:SMART_BOOKSHELF_SIM_DATABASE_URL, Env:SMART_BOOKSHELF_TEST_PASSWORD
+```
+
+Use the [integration-test database setup](#database-integration-tests) to run `node --test --test-concurrency=1 tests/integration/hardware-simulator.test.js` from `software/backend`. Run the test serially with the other database write suites.
+
+## Safe troubleshooting
+
+### Docker and PostgreSQL
+
+- For Docker readiness or port 5432 issues, use `docker compose ps` and `docker compose logs postgres` from `software/database`. Do not remove the `postgres_data` volume.
+
+Changing `POSTGRES_PASSWORD` in a file does not update an initialized role. Use the existing credential or arrange an authorized role update. See [database recovery guidance](../database/README.md#stop-and-troubleshoot).
+
+### Environment file and shell conflicts
+
+Check both local files and the current shell for overrides without printing secrets. Use a fresh shell when changing targets. Confirm that the password is encoded in the URL and raw in Compose.
+
+- If the seed refuses to run, verify the local `smart_bookshelf` URL and explicit seed opt-in. If it reports a fixture conflict, stop and inspect the row; do not delete or overwrite it.
+
+### Prisma
+
+- If Prisma cannot connect, check that the backend `.env` matches the local Compose database/user/password and that PostgreSQL is healthy. Do not print or paste `DATABASE_URL`.
+- If migration status is not up to date, inspect the reported migration state. Do not run `prisma migrate reset` or `prisma db push`.
+
+If the generated client is missing, verify the locked installation and repeat `npx.cmd prisma generate` from `software/backend`. Check [migration preflight](#registration-migration-preflight) before applying the registration correction to existing data.
+
+### Backend startup
+
+Run from `software/backend`. Check the configured port and stop any simulator using it or select another port. Verify health, then a database-backed read. A successful health response alone does not establish database readiness.
+
+### Administrator authentication
+
+Check that the operator CLI has an interactive terminal and its own approved URL without `schema=public`. For a rejected session, check expiry, revocation and account status. Log in again with an active account. Respect `Retry-After` on 429. Use the [operator procedures](#administrator-operator-commands) for authorized resets.
+
+### Controller authentication
+
+Check the controller configuration and restart after changes. For 401 verify the token text and digest, for 403 check the authorized UUID set, and for 404 check the logical device and retirement state. Missing or invalid provisioning can cause 503. Keep secrets out of logs.
+
+### Network connectivity
+
+Verify the host, HTTP port and network access from the client. A controller’s loopback address belongs to the controller. For browser failures, check the origin and the [simulator’s supported requests](#interactive-hardware-simulator). After SSE reconnect, refresh REST state.
+
+### Weight readings and reconciliation
+
+Retry an uncertain submission unchanged and recover missing sequences in order. Never invent measurements or reset sequences to bypass a rejection. After overload or a sensor fault restore safe physical conditions, cancel any interrupted registration and obtain fresh evidence for [reconciliation](#section-reconciliation). A healthy heartbeat alone does not clear a hold.
+
+### LED commands
+
+Check the LED assignment, effective heartbeat status, authorization and [capability allowlist](#automatic-locate-led-lifecycle). Verify command identity and expiry before acting. Retry an uncertain acknowledgement with its original payload. Never reactivate an expired lease.
+
+### Test execution
+
+- If tests reject the target, verify the loopback port, PostgreSQL version, test role, disposable server marker, migrations, and explicit test opt-in. The API and database suites accept a `smart_bookshelf_test` database name or suffixed variant. The seed suite uses the separate container's `smart_bookshelf` database.
+
+Check for an active suite holding the advisory lock. Wait for it to finish. If interrupted, retain failure output and recreate only the dedicated disposable project after verifying its name. Never disable the guards.
+
+## Controller reference
+
+### Device heartbeat
 
 Phase 3 introduced `POST /api/v1/devices/{deviceId}/heartbeat`. HTTP REST, bearer credentials, a 10-second heartbeat interval, and a 30-second offline threshold are provisional pending hardware-team confirmation. Use HTTPS with certificate validation on deployed networks. A physical Arduino must use the backend's reachable LAN or deployment hostname. Its localhost points to the Arduino itself.
 
@@ -43,7 +649,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/devices/$devic
 
 A successful `200` returns the logical `deviceId` and UTC `receivedAt`. Synchronize the controller's clock, send a fresh report for each logical device, and use `error` for a detected device fault. Keep one heartbeat in flight per device and send a fresh report on reconnect. Reports more than 30 seconds old or more than 5 seconds in the future return `409 HEARTBEAT_STALE`; correct the clock or generate a fresh report. Check provisioning on `401`, `403`, or `404`. Back off on `503`. Firmware version is validated without persistence. See the [API contract](../../docs/API_CONTRACT.md) for all error codes and the difference between recorded health and effective connectivity.
 
-## Weight reading ingestion
+### Weight reading ingestion
 
 Phase 4 implements authenticated `POST /api/v1/devices/{deviceId}/readings`. Provision the controller for the logical weight sensor UUID, then use its exact configured section UUID and source `sensorId`. The Arduino must use a network-reachable address. Keep its clock synchronized and use HTTPS for deployment. On the local backend host, with the provisioned values in the PowerShell variables:
 
@@ -68,7 +674,7 @@ If retries cannot restore continuity, stop the affected stream and notify an adm
 
 Use nonnegative grams as a plain JSON decimal with up to three fractional digits. Administrators configure capacity per section. For legacy sections without an explicit limit, `SMART_BOOKSHELF_WEIGHT_CAPACITY_GRAMS` supplies the fallback and defaults to 20,000 g for local testing. Confirm real limits and precision against calibration. The provisional time window is 120 seconds past and 5 seconds future, inclusive. Valid stable observations queue and ordinarily update measured section weight. During audited registration they queue for authenticated review without updating the section measurement. Unstable observations consume their sequence and are ignored for ordinary processing. Unsafe timing is retained for review and requires reconciliation. Ingestion leaves verified baselines and inventory untouched. See the [API contract](../../docs/API_CONTRACT.md#phase-4-weight-reading-ingestion) for the full error list and timing rules.
 
-## Public Locate
+### Public Locate
 
 Send a bodyless `POST /api/v1/copies/{copyId}/locate` with an available physical copy UUID. The assigned section must have an active LED with a recent online heartbeat. To exercise the route against a disposable lab database, report a fresh online heartbeat for the assigned LED first, then use an available copy in that section:
 
@@ -78,7 +684,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/v1/copies/$copyId
 
 `202 Accepted` returns `{"commandId":"33333333-3333-4333-8333-333333333333","status":"queued"}`. Legacy LEDs receive the original 10-second pulse with a 30-second delivery window. An equivalent queued legacy command can be reused without extending its deadline. Upgraded LEDs use the copy-specific lifecycle below.
 
-### Automatic Locate LED lifecycle
+#### Automatic Locate LED lifecycle
 
 List only verified, provisioned logical LED UUIDs in `SMART_BOOKSHELF_LOCATE_LEASE_DEVICE_IDS`, a JSON array with distinct IDs. Unset, empty, malformed, duplicate or unprovisioned IDs leave the legacy profile in use. Install and bench-test compatible firmware, let existing LED activity drain, then restart the backend with the approved allowlist. Drain leases before removing an upgraded ID from the list. Firmware version and heartbeat status do not enable the profile.
 
@@ -90,7 +696,7 @@ The public Locate policy assumes a controlled lab network. Legacy pulses can reu
 
 Malformed input yields `400 VALIDATION_ERROR`, missing or archived copies yield `404 COPY_NOT_FOUND`, and unavailable copies or LEDs yield the documented `409` errors. A queued command provides no evidence of physical illumination. See the [Locate contract](../../docs/API_CONTRACT.md#phase-3-locate-implementation) for the full error list and provisional policies.
 
-## Device command polling
+### Device command polling
 
 After reporting a fresh online heartbeat for the authorized LED and queuing Locate for a copy in its section, poll the LED using its provisioned controller credential:
 
@@ -105,7 +711,7 @@ Keep heartbeat reporting separate from polling. An offline or faulted LED receiv
 
 Keep the backend and PostgreSQL host clocks synchronized. Polling compares deadlines against PostgreSQL time. Locate and acknowledgement use the Node.js process clock. Clock skew can cause disagreement around expiry or heartbeat freshness. Verify synchronization and exercise the boundary before deploying the backend and database on separate hosts.
 
-## Device command acknowledgement
+### Device command acknowledgement
 
 After an authenticated online heartbeat, queue Locate for a copy assigned to that LED and retrieve its command by authenticated polling. Set `$commandId` to the returned UUID, then acknowledge acceptance using the same controller credential:
 
@@ -235,72 +841,24 @@ The additive [admin session migration](prisma/migrations/20261211172301_admin_se
 
 The unique `token_hash` index serves token-digest lookup. The composite `(admin_id, revoked_at)` index covers per-admin lookup and revoking sessions where `revoked_at` is null, without a separate `admin_id` index. The `expires_at` index supports future maintenance. The table stores no raw bearer token or session status enum.
 
-Administrator login uses individual email/password credentials, opaque bearer tokens, and a 60-minute absolute lifetime. The operator commands below manage administrator accounts. The profile and logout routes use administrator session validation. Automatic session cleanup remains future work. Reader and device access are unchanged.
+The fourth [section capacity migration](prisma/migrations/20261213090000_section_weight_capacity/migration.sql) adds nullable capacity and a persistent evidence cutoff. Existing sections receive no assumed physical rating.
 
-#### Administrator operator commands
+### Registration migration preflight
 
-Apply all four checked-in migrations to the selected database and generate Prisma Client. From `software/backend` in Windows PowerShell, obtain the approved PostgreSQL connection URL from your private configuration or secret manager. The following prompt keeps its value out of PowerShell history and masks it on input. Run the command appropriate to the operation, and clear the process environment value when finished.
+Prisma schema validation covers the Prisma definitions. PostgreSQL enforces these SQL checks and partial-index predicates after deployment. Keep applied migrations intact. Before deploying the correction to an existing database, use this read-only check and investigate any returned IDs through the normal data review process.
 
-```powershell
-$adminTarget = Read-Host 'Approved PostgreSQL connection URL' -AsSecureString
-$env:SMART_BOOKSHELF_ADMIN_DATABASE_URL = [System.Net.NetworkCredential]::new('', $adminTarget).Password
-try {
-    node scripts/admin.js create
-    # Other operations
-    # node scripts/admin.js reset-password
-    # node scripts/admin.js deactivate
-} finally {
-    Remove-Item Env:SMART_BOOKSHELF_ADMIN_DATABASE_URL
-    $adminTarget.Dispose()
-}
+```sql
+SELECT registration_id
+FROM registration_sessions
+WHERE (completion_requested_at IS NOT NULL AND before_reading_id IS NULL)
+   OR (after_reading_id IS NOT NULL AND completion_requested_at IS NULL);
 ```
 
-The target must explicitly supply the network host, database name, user and password. A missing port means PostgreSQL port 5432. The CLI accepts `sslmode=require` or `sslmode=verify-full` as its sole URL option. The CLI uses only `SMART_BOOKSHELF_ADMIN_DATABASE_URL` to select the target. It displays the host, port, and database and requires typing the operation name to confirm the write. It checks the connected database name before making a change. Create and reset use two hidden interactive password prompts. Noninteractive input and extra command-line arguments are rejected. Ctrl+C cancels during prompts. Exit codes are `0` for success, `1` for an operational error, `2` for invalid invocation or password mismatch, and `130` for cancellation before mutation. Keep the connection URL in the trusted operator environment only.
+### Prisma-represented structure
 
-Use long, unique passphrases or passwords stored in a password manager. Creation allows 15–128 Unicode code points and up to 512 UTF-8 bytes, with no composition rules, trimming, or normalization. Malformed Unicode, control characters, bidi controls, and line/paragraph separators are rejected. Verification uses the original representation and the same safe bounds. Breached-password screening is pending. Administrator emails are trimmed and lowercased, with ASCII dot-atom local parts and dotted DNS-style domains, up to 254 characters overall and 64 for the local part. Provider-specific transformations are avoided. An existing noncanonical variant that matches the requested email needs operator review. The CLI does not rewrite it.
+`schema.prisma` describes the models, fields, nullability, scalar types, enums, defaults, relations, primary keys, ordinary unique constraints, and indexes. `prisma validate` validates this schema. The deployed PostgreSQL migration is what enforces the resulting database structure. Changes to Prisma models require a reviewed migration; do not use `prisma db push` for this project workflow.
 
-The only accepted stored format is `scrypt$1$131072$8$1$<32 lowercase hex salt characters>$<128 lowercase hex key characters>`. Native asynchronous scrypt uses `N=131072`, `r=8`, `p=1`, a fresh random 16-byte salt, a 64-byte key, and `maxmem=256 MiB`. The two-derivation process limit rejects excess work immediately. Future profiles can be added as explicit versions with their own validated parameters and resource limits. Automatic rehashing is pending. [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#scrypt), [Node.js scrypt](https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoscryptpassword-salt-keylen-options-callback)
-
-Create adds an active administrator without replacing an existing account. Reset hashes before locking the target `Admin` row, then replaces its hash and revokes all its unrevoked sessions, including expired ones, in one transaction. Deactivation first takes the transaction advisory lock `(170024, 6)`, then the target row lock, checks the active-administrator count, marks the account inactive, and revokes its sessions. Existing revocation timestamps and historical references are preserved. Future-issued sessions cause a rollback so operators can review the database clock and session data. Reset preserves inactive status. If no active administrators exist, an authorized database operator can use `create` with a new, unused canonical email. Reactivation is pending.
-
-Operator commands leave the existing `AuditLog` untouched because it requires a verified administrator actor. See the [audit logging attribution policy](#administrative-audit-logging) for operator actions and authentication outcomes.
-
-#### Administrator login API
-
-An authorized operator must first provision the account with `node scripts/admin.js create`. Then send this placeholder request through an authorized HTTPS client in a deployed environment.
-
-```http
-POST /api/v1/admin/auth/login
-Content-Type: application/json
-
-{"email":"admin@example.test","password":"<administrator-password>"}
-```
-
-Login accepts at most 4,096 bytes of uncompressed UTF-8 JSON, only those two string fields, and no query parameters. It uses normalized email and exact password input under the verification bounds. Responses, including parser errors, have `Cache-Control: no-store`. Invalid credentials return a generic `401 INVALID_CREDENTIALS`. Dummy scrypt covers missing, inactive, malformed, or ambiguous credentials without a second derivation. A saturated two-operation scrypt limit returns `503 AUTHENTICATION_BUSY` with `Retry-After: 1`. Use the shared API envelope for other errors. Avoid logging credentials, tokens, or request bodies.
-
-The provisional rolling limit is five admitted attempts per normalized email and 30 per socket IP in 15 minutes. Each map holds at most 4,096 keys and rejects new keys at capacity until expired entries can be reclaimed. Successful attempts count. Blocked requests receive `429 LOGIN_RATE_LIMITED` and a positive `Retry-After` without doing password work. The limiter ignores forwarding headers, resets at restart, and shares the IP allowance across users behind NAT or a proxy. Account throttling can be intentionally triggered by someone who knows the email. Before deploying behind a reverse proxy or running multiple processes, approve trusted-source and shared-rate-limit controls.
-
-A successful `200` returns the opaque token once, its persisted UTC expiry, `expiresIn: 3600`, and the active administrator profile. The 43-character base64url token encodes 32 random bytes. The session table stores the SHA-256 digest only. The PostgreSQL clock sets issuance and the 60-minute absolute expiry. Login leaves independent sessions alone. It verifies the password outside the transaction, acquires the same `Admin` row lock used by reset and deactivation, then rechecks the verified hash, canonical identity, and activity before committing the new session. A later reset or deactivation may revoke the session before the token can be used.
-
-#### Administrator profile and logout
-
-Send the token in exactly one `Authorization` header. The Bearer scheme is case-insensitive. The token is the original unpadded canonical base64url string from login. Administrator tokens and device credentials are separate.
-
-```http
-GET /api/v1/admin/me
-Authorization: Bearer <accessToken>
-```
-
-```http
-POST /api/v1/admin/auth/logout
-Authorization: Bearer <accessToken>
-```
-
-Both require an empty body and no query parameters. Profile returns `200` with `adminId`, `email`, and `isActive`. Implicit `HEAD` uses the same read-only authentication and sends no payload. Logout returns `204` after revoking the current session and preserves independent sessions, issuance, and expiry. All responses use `Cache-Control: no-store`. Missing or invalid authentication returns the generic `401 ADMIN_AUTH_REQUIRED` with `WWW-Authenticate: Bearer`. Temporary contention returns `503 SERVICE_UNAVAILABLE`.
-
-The middleware checks an active canonical administrator, null revocation, and PostgreSQL time in `[issuedAt, expiresAt)` on each request. It does not cache, slide, or clean up sessions. Logout reauthorizes inside the write transaction after acquiring the administrator row lock. A concurrent logout, password reset, deactivation, or expiry can make that recheck fail with `401`. This preserves an earlier revocation timestamp. Future writes must reuse that transactional authorization before taking any weight-resolution or inventory locks and keep it through commit.
-
-Discard the local token on logout or rejected authentication and return to login. A failed or uncertain network logout does not establish server-side revocation. Use HTTPS for deployed administrator access. The simulator's existing borrowing preflight policy remains unchanged and does not grant browser access to the administrator routes. It does not provision administrator accounts. Browser authentication is unverified, and authentication-event auditing is pending. [Profile and logout contract](../../docs/API_CONTRACT.md#administrator-profile-and-logout)
+## Administrative operations
 
 ### Administrator book metadata
 
@@ -405,20 +963,7 @@ Deletion appends before-state audit records with SQL NULL new snapshots. Resourc
 
 No audit API or SSE event is provided. Future administrative endpoint contracts must specify the exact request, response, validation, authorization, errors, and audit effects before implementation.
 
-### Registration migration preflight
-
-Prisma schema validation covers the Prisma definitions. PostgreSQL enforces these SQL checks and partial-index predicates after deployment. Keep applied migrations intact. Before deploying the correction to an existing database, use this read-only check and investigate any returned IDs through the normal data review process.
-
-```sql
-SELECT registration_id
-FROM registration_sessions
-WHERE (completion_requested_at IS NOT NULL AND before_reading_id IS NULL)
-   OR (after_reading_id IS NOT NULL AND completion_requested_at IS NULL);
-```
-
-### Prisma-represented structure
-
-`schema.prisma` describes the models, fields, nullability, scalar types, enums, defaults, relations, primary keys, ordinary unique constraints, and indexes. `prisma validate` validates this schema. The deployed PostgreSQL migration is what enforces the resulting database structure. Changes to Prisma models require a reviewed migration; do not use `prisma db push` for this project workflow.
+## Weight processing
 
 ### Measured weight and verified baseline
 
@@ -426,7 +971,7 @@ WHERE (completion_requested_at IS NOT NULL AND before_reading_id IS NULL)
 
 The internal `classifyQueuedWeightReading` service takes a Prisma transaction, section ID, and persisted reading ID. It locks the section and then its current active sensor, checks baseline provenance and weight, and returns a signed decimal delta or an explicit blocked reason. Gates cover reconciliation, registration, unresolved events, reading eligibility and assignment, earlier queued or unsafe readings, and sequence and timestamp consistency. A previously accepted reading stays eligible by order rather than by a fresh wall-clock age check. Registration-linked inputs remain out of ordinary detection, and a verified completed registration can supply the baseline through its matching after-reading.
 
-Set `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` to a nonnegative plain decimal with up to three fractional digits and nine whole-number digits. The default 5 g is provisional for controlled testing. A delta magnitude at or below that tolerance is `no_change`; larger negative or positive deltas are `possible_removal` or `possible_return`. This tolerance is separate from future copy matching. Classification never moves the baseline or consumes the queue. It is not wired to live ingestion. Future event processing must revalidate in the same transaction that writes event and inventory state.
+Set `SMART_BOOKSHELF_WEIGHT_NOISE_GRAMS` to a nonnegative plain decimal with up to three fractional digits and nine whole-number digits. The default 5 g is provisional for controlled testing. A delta magnitude at or below that tolerance is `no_change`; larger negative or positive deltas are `possible_removal` or `possible_return`. Copy matching uses a separate tolerance. Classification never moves the baseline or consumes the queue. It is not wired to live ingestion. Event processing must revalidate in the same transaction that writes event and inventory state.
 
 ### Internal individual and combination matching
 
@@ -492,318 +1037,3 @@ Remaining integration and deployment tasks include the following.
 - Before deployment, provision a least-privilege application role separately from database bootstrap and migration authority. The local Compose bootstrap role is a superuser.
 
 The backend uses SSE for frontend notifications and authenticated HTTP REST for controllers. MQTT was a design proposal. Verify device identity and sequence persistence on physical hardware during integration. The API contract distinguishes implemented notification behavior from later proposals.
-
-## Fresh-clone setup
-
-Requirements used to verify this repository: Node.js 24.24.0 with npm 11.21.3; Docker Engine 29.8.1 with Compose 5.5.1; PostgreSQL 17; Prisma CLI, Prisma Client, and `@prisma/adapter-pg` 7.10.1; `pg` 8.23.1. Node dependencies are locked in `package-lock.json`; no global Prisma installation is needed.
-
-1. Create and edit the local environment files as described in [software/database/README.md](../database/README.md). The backend `.env` must use the same local database/user/password as Compose. Do not commit either `.env`.
-2. Start PostgreSQL and wait for its health check using the database README.
-3. From PowerShell at the repository root, install exact locked dependencies and prepare the database/client:
-
-   ```powershell
-   Set-Location software\backend
-   npm.cmd ci
-   npx.cmd prisma validate
-   npx.cmd prisma migrate deploy
-   npx.cmd prisma generate
-   ```
-
-   `migrate deploy` applies pending checked-in migrations. On an existing development database, review the registration correction before deploying it. The generated client is written to `src/generated/prisma/` and is ignored by Git. Run `prisma generate` after changing the schema.
-
-### Development demonstration seed
-
-Run this block from the repository root in a fresh PowerShell session with the local backend environment configured.
-
-The seed creates a deterministic set of 15 illustrative records. It refuses production and non-local targets, creates missing fixtures transactionally, and stops if existing fixture IDs contain different data. It does not create admins, readings, weight events or event-copy links, borrowings, registration sessions, commands, or audit records; it does not verify baselines.
-
-```powershell
-Set-Location software\backend
-$env:SMART_BOOKSHELF_ALLOW_DEV_SEED = '1'
-npm.cmd run db:seed
-Remove-Item Env:SMART_BOOKSHELF_ALLOW_DEV_SEED
-```
-
-Repeat execution reuses matching fixtures without overwriting their states. To clear the opt-in after an error, run `Remove-Item Env:SMART_BOOKSHELF_ALLOW_DEV_SEED` in the same PowerShell session.
-
-### Database integration tests
-
-Run the API, database, and seed suites against the disposable PostgreSQL 17 project below. All three require the `bookshelf_test` account and the server-side disposable marker set by test Compose. Each holds a database-scoped advisory lock until cleanup finishes. The API and database suites also require an explicit loopback port other than 5432, verify all four migrations, and require empty application tables. The API suite starts Express on a temporary port and compares application rows before and after the test requests. The database suite rolls back ordinary test writes and removes explicitly owned concurrency fixtures. Its disconnect smoke test verifies that Prisma's disconnect call resolves. The seed suite runs in a Node container sharing the disposable server's network namespace, where its loopback address and database name satisfy the seed script's guard.
-
-Run the standalone audit regressions from `software/backend` with `node --test tests/integration/audit.test.js`. They cover the JSON error responses, health liveness, and rejected test database configurations.
-
-Run the administrative audit transaction regressions with `node --test --test-concurrency=1 tests/integration/admin-audit.test.js` after configuring the verified disposable PostgreSQL instance below. They exercise a test-only write, audit validation, rollback, and session revocation.
-
-Run the heartbeat integration suite in the same disposable setup with `node --test tests/integration/device.test.js`, serially with the inventory and database suites. It creates its own logical devices and credentials and protects the target with the same database guard.
-
-Run `node --test tests/integration/locate.test.js` in the same disposable setup, serially with the other write suites. It verifies the persisted command, concurrent deduplication, redacted errors, and unchanged inventory and device records.
-
-Run `node --test tests/integration/polling.test.js` serially in the same disposable setup. It verifies polling and the simulated heartbeat → Locate → polling → acknowledgement workflow, including retries, concurrency and exact deadline boundaries. The simulator tests HTTP and PostgreSQL behavior without physical hardware.
-
-Run `node --test tests/integration/section-status.test.js` in the same disposable setup to verify the effective-status boundary, reconnection, public response shape, and read-only behavior.
-
-Run `node --test tests/integration/weight-reading.test.js` serially in the same disposable setup to verify ingestion, retries, sequence continuity, review handling, rollback, and baseline protection.
-
-Run `node --test tests/integration/weight-detection.test.js` serially in the same setup to verify baseline and ordering gates, exact noise boundaries, registration compatibility, and unchanged application rows after classification.
-
-Run `node --test tests/unit/weight-matching.test.js` for direct search tests and exhaustive reference comparisons. Run `node --test tests/integration/weight-matching.test.js` serially in the disposable PostgreSQL setup for actual copy and loan eligibility, cross-section candidates, and unchanged records.
-
-Run `node --test tests/integration/weight-resolution.test.js` in the same disposable setup for atomic removal, consistent inventory reads, concurrent retries, and forced late-stage rollback.
-
-Run `node --test tests/integration/weight-return.test.js` serially in the same setup for confirmed, unconfirmed, mixed returns, wrong-section protection, historical retries, cross-section contention, and rollback.
-
-Run `node --test tests/integration/unresolved-weight-event.test.js` serially in the same setup for unresolved status mapping, evidence preservation, queue blocking, retries, and rollback.
-
-Run `node --test tests/integration/weight-queue.test.js` serially in the same disposable setup for ordered lifecycle, drift, replay, foreign evidence, ingestion contention, and rollback.
-
-#### Controlled HTTP integration harness
-
-After starting the disposable PostgreSQL instance and applying its migrations using the setup below, run this from `software/backend` in the same PowerShell session:
-
-```powershell
-node --test --test-reporter=tap --test-concurrency=1 tests/integration/weight-http-harness.test.js
-```
-
-The harness creates one shelf with two sections. Only one section has a sensor and physical copies. The other remains empty and uninstrumented. The harness creates the verified baseline through fixture data and runs the actual Express app as a child process on an ephemeral loopback port. It explicitly invokes the existing queue and checks PostgreSQL records and inventory HTTP responses. The fixture starts at 1,400 g and submits sequences 41–43 at 1,050 g, 600 g and 950 g. The expected result is three resolved events, an open borrowing for the 450 g copy, a returned-unconfirmed borrowing for the 350 g copy, the 600 g copy still available and a verified 950 g baseline.
-
-Send an authorized sensor request to `POST /api/v1/devices/{deviceId}/readings` with `Authorization: Bearer <controller-token>` and JSON fields `readingId`, `deviceId`, `sectionId`, `sensorId`, `weightGrams`, `stable`, `sequence` and `measuredAt`. Keep the original payload until a `201` or replay `200` arrives. After a timeout, resend the same message ID, sequence, UTC timestamp and measurement. Recover missing sequences in order. A successful `queued` receipt acknowledges database persistence. The harness discards an acknowledgement body, replays the original serialized payload after a backend restart, and checks that an injected processing failure still leaves the accepted reading recoverable. TAP diagnostics show request and receipt examples without the bearer token.
-
-For the physical bench test, isolate one section, calibrate the load cell, provision the logical sensor, and verify stable readings against known masses before attempting the same lifecycle. Test lost acknowledgements, network interruption, and power loss with the real Arduino journal and sequence counter. Confirm stability and sampling, clock and delivery limits, and stream recovery rules with the hardware team. The harness leaves live triggering disabled. A multi-sensor progress protocol remains provisional and requires team approval.
-
-#### Interactive hardware simulator
-
-Run this in PowerShell from the repository root with the backend dependencies already available. It starts a dedicated temporary PostgreSQL 17 project and applies all four migrations only to its simulator database.
-
-```powershell
-$env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')
-$simCompose = @('compose', '-p', 'smart-bookshelf-simulator', '-f', 'software/database/docker-compose.test.yml')
-docker @simCompose up -d --wait postgres
-if ($LASTEXITCODE -ne 0) { throw 'Disposable simulator database did not start.' }
-$binding = docker @simCompose port postgres 5432
-if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:([0-9]+)$' -or $Matches[1] -eq '5432') {
-    throw 'Expected a separate PostgreSQL loopback port.'
-}
-$simDbPort = $Matches[1]
-docker @simCompose exec -T postgres createdb -U bookshelf_test smart_bookshelf_test_simulator
-if ($LASTEXITCODE -ne 0) { throw 'Could not create the simulator database.' }
-$env:SMART_BOOKSHELF_SIM_DATABASE_URL = "postgresql://bookshelf_test:$($env:SMART_BOOKSHELF_TEST_PASSWORD)@127.0.0.1:$simDbPort/smart_bookshelf_test_simulator"
-$env:SMART_BOOKSHELF_SIMULATOR = '1'
-$env:SMART_BOOKSHELF_SIM_PORT = '3000'
-$previousDatabaseUrl = $env:DATABASE_URL
-Push-Location software/backend
-try {
-    $env:DATABASE_URL = $env:SMART_BOOKSHELF_SIM_DATABASE_URL
-    & .\node_modules\.bin\prisma.cmd migrate deploy
-    if ($LASTEXITCODE -ne 0) { throw 'Simulator migration failed.' }
-    node scripts/hardware-simulator.js
-} finally {
-    $env:DATABASE_URL = $previousDatabaseUrl
-    Pop-Location
-}
-```
-
-In the simulator terminal, enter `status`, `remove A`, `remove B`, `return A`, and `status` to reproduce the 950 g baseline with one open borrowing. Use `remove A B` or `return A B` when both copies can make the requested movement. `weight 950` sets the sensor total independently of which books are virtually present. It establishes an offset that carries forward when books move. Set `weight` to the sum of virtually present copies to clear that offset. Terminal output separates physical simulation, accepted sensor observations, and database-inferred copy status. Only the documented sensor payload reaches the backend.
-
-`retry` resends exactly the pending payload after an uncertain delivery. Until a valid receipt arrives, the simulator holds the sequence and the proposed physical change. A validation rejection leaves the prior state unchanged. `process` attempts queued processing again without another reading. Unresolved events still block subsequent processing. The simulated controller holds its pending request in memory for the session. The hardware team still needs to validate persistent counters and journal recovery on Arduino.
-
-For frontend development, use the base URL printed at startup, ordinarily `http://127.0.0.1:3000/api/v1`. The current React shell has no API client or base URL setting. Browser requests from `http://localhost:5173` and `http://127.0.0.1:5173` can read inventory and borrowing resources. The simulator handles browser `OPTIONS` preflights for the confirmation and selection JSON `POST` routes with `Content-Type`. Other origins, preflight methods, and headers are denied. Preflight handling leaves the database untouched. The ordinary backend and device authentication are unchanged.
-
-Use two terminals for a complete confirmed borrowing. In the simulator terminal, start from the default fixture and enter:
-
-```text
-status
-remove A
-```
-
-In the second PowerShell terminal, use the reported API base and the pending loan ID:
-
-```powershell
-$api = 'http://127.0.0.1:3000/api/v1'
-$pending = Invoke-RestMethod "$api/borrowings/pending"
-$loan = $pending.items | Where-Object type -eq 'borrowing' | Select-Object -First 1
-$nameBody = @{ borrowerName = 'Alex Fixture' } | ConvertTo-Json
-Invoke-RestMethod "$api/borrowings/$($loan.borrowingId)/confirm" -Method Post -ContentType 'application/json' -Body $nameBody
-Invoke-RestMethod "$api/borrowings/$($loan.borrowingId)"
-Invoke-RestMethod "$api/copies/$($loan.copyId)"
-```
-
-The detail and copy now show `borrowed`. In the simulator terminal enter `return A` and `status`. The copy is available and the verified baseline returns to 1,400 g. In the PowerShell terminal:
-
-```powershell
-Invoke-RestMethod "$api/borrowings/history?copyId=$($loan.copyId)"
-Invoke-RestMethod "$api/borrowings/pending"
-Invoke-RestMethod "$api/copies/$($loan.copyId)"
-```
-
-To exercise an ambiguous removal, start a separate disposable simulator session with `$env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS = '100'` and enter `remove B`. The controlled tolerance makes A and B offered alternatives. Fetch `/borrowings/pending`, display the stored choices, and submit one full set of IDs matching the simulated movement:
-
-```powershell
-$event = (Invoke-RestMethod "$api/borrowings/pending").items | Where-Object type -eq 'weight_event' | Select-Object -First 1
-$event.candidateCombinations | ConvertTo-Json -Depth 4
-# From the displayed choices, copy the UUID for Book B.
-$chosenCopyId = Read-Host 'Book B copy UUID'
-$selectionBody = @{ copyIds = @($chosenCopyId) } | ConvertTo-Json
-Invoke-RestMethod "$api/weight-events/$($event.weightEventId)/select-copies" -Method Post -ContentType 'application/json' -Body $selectionBody
-Invoke-RestMethod "$api/borrowings/pending"
-```
-
-Confirm the new loan before entering `return B` for a confirmed return. To exercise a return received before selection, enter `return B` while the event is unresolved, select B, then enter `process` in the simulator. The queued return can close the loan as `returned_unconfirmed`. Clear the controlled tolerance override after exiting with `Remove-Item Env:SMART_BOOKSHELF_WEIGHT_MATCH_GRAMS`.
-
-Refresh pending, detail or history, and affected inventory after a mutation or reconnect. Retry a lost response with the same name or selected set. For busy locks, retry after a delay. For deferred confirmation, process or review the blocking evidence, then refresh. For a conflict, refetch the current state before offering another action. These reads recover durable state independently of the SSE connection. The simulator has no LED fixture, and real-hardware automatic processing remains disabled. Use fictional names during development. Public borrower-name exposure requires privacy approval before deployment.
-
-##### Subscribe to simulator notifications
-
-Open `GET /api/v1/events` and enter `remove A` in the simulator. The stream returns `200` with `text/event-stream; charset=utf-8` and `Cache-Control: no-store, no-transform`. It starts with a connection comment and `retry: 3000`, then sends a keep-alive comment every 15 seconds. A new unique removal emits one `borrowing.pending` frame per new loan, after commit, with only `borrowingId`, `copyId`, and `weightEventId`. These settings are initial tuning values. Streams share one heartbeat timer and are capped at 32 per process. Busy streams return `429`; backpressured clients are disconnected. `HEAD /api/v1/events` returns `405` with `Allow: GET` without opening a stream. The backend and simulator close subscriptions on shutdown before draining HTTP and disconnecting Prisma.
-
-For browser integration, use one application-scoped subscription. The [event-to-resource matrix](../../docs/API_CONTRACT.md#phase-5-frontend-refresh-matrix) identifies which REST views to refresh. The example below groups active views into one refresh. For targeted refreshes, keep the same dirty and in-flight state per resource key, combine keys from multi-copy bursts, and run a trailing fetch for keys invalidated during an active request. Restart affected paginated collections at page one. Refresh on initial connection, reconnect, and successful REST mutations. Keep stale data marked when disconnected or when a read fails. The current React shell has no verified EventSource integration.
-
-```js
-const stream = new EventSource('http://127.0.0.1:3000/api/v1/events');
-let dirty = false;
-let fetching = false;
-let disposed = false;
-
-async function refresh() {
-  dirty = true;
-  if (fetching || disposed) return;
-  fetching = true;
-  try {
-    while (dirty && !disposed) {
-      dirty = false;
-      await refreshFromRest();
-    }
-  } catch {
-    markDataStale();
-  } finally {
-    fetching = false;
-  }
-}
-
-stream.addEventListener('open', refresh);
-stream.addEventListener('borrowing.pending', refresh);
-stream.addEventListener('borrowing.confirmed', refresh);
-stream.addEventListener('copy.returned', refresh);
-stream.addEventListener('weight-event.resolution-required', refresh);
-stream.addEventListener('error', () => markDataStale());
-
-function dispose() {
-  disposed = true;
-  stream.close();
-}
-```
-
-Each connection and reconnection triggers a fresh REST read. Fresh public candidate selections also emit one `borrowing.pending` frame per new loan after commit with the same payload as automatically resolved unique removals. Refresh pending borrowings and affected inventory for either source.
-
-A fresh borrower confirmation emits one `borrowing.confirmed` frame after the loan and copy commit as borrowed. The public frame contains only the borrowing and copy IDs.
-
-```text
-event: borrowing.confirmed
-data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid"}
-
-```
-
-An automatic return emits one `copy.returned` frame per closed loan after commit, in copy ID order. Confirmed and unconfirmed returns use the same event, including when a single return contains both. The payload identifies the original borrowing, copy, and validated return section.
-
-```text
-event: copy.returned
-data: {"borrowingId":"borrowing-uuid","copyId":"copy-uuid","sectionId":"section-uuid"}
-
-```
-
-Use the confirmation and return events as invalidation hints to refresh pending borrowings, affected borrowing details or history, and relevant book and section inventory. Read the loan's current lifecycle from REST.
-
-A newly recorded unresolved event emits one `weight-event.resolution-required` frame after the event and processed source reading commit. The payload contains the persisted event ID, section ID, direction, and resolution status. Both `removal` and `return` support `unmatched` and `awaiting_admin_resolution`. Public `awaiting_candidate_selection` applies to removals.
-
-```text
-event: weight-event.resolution-required
-data: {"weightEventId":"weight-event-uuid","sectionId":"section-uuid","direction":"removal","resolutionStatus":"awaiting_candidate_selection"}
-
-```
-
-For unresolved removals, refresh `GET /api/v1/borrowings/pending` and relevant section and inventory resources. Use only the candidate combinations offered by the pending response. For unresolved returns, a connected client can show a generic review-required message. The public pending feed only recovers unresolved removals on reconnect. Administrators can retrieve and resolve outstanding events through the Phase 6 review endpoints.
-
-Phase 5 retains the four documented SSE events. Inventory-wide and raw removal notifications are outside this workflow. A healthy stream can coexist with stale telemetry. Stable readings can update currentWeightGrams and weightMeasuredAt without a notification. Heartbeats update device status and lastSeenAt, while effectiveStatus can change on a REST read as contact ages. These changes have no Phase 5 SSE trigger.
-
-PostgreSQL and REST remain authoritative. Retries, duplicate readings, rolled-back transactions, and operations that stop before recording an event stay silent. A successful candidate selection emits `borrowing.pending` for newly created loans. Notifications are best effort and offer no replay. Inventory, registration, device, and command notifications are later work. Use the existing two Vite origins in the simulator. Production is same-origin pending deployment configuration and proxy streaming tests. See the [event contract](../../docs/API_CONTRACT.md#8-real-time-events).
-
-Enter `quit` or press Ctrl+C to stop the HTTP server and remove the session’s fixtures. The simulator uses the integration suites’ PostgreSQL identity checks, server-side marker, and advisory lock, and requires empty migrated application tables. It refuses to start on an occupied test database and never falls back to the development `DATABASE_URL`. After a forced termination, dispose of the dedicated temporary database before restarting. Once the simulator exits, run `docker @simCompose down` from the repository root and clear the temporary shell configuration:
-
-```powershell
-docker @simCompose down
-Remove-Item Env:SMART_BOOKSHELF_SIMULATOR, Env:SMART_BOOKSHELF_SIM_PORT, Env:SMART_BOOKSHELF_SIM_DATABASE_URL, Env:SMART_BOOKSHELF_TEST_PASSWORD
-```
-
-Use the integration-test database setup below to run `node --test --test-concurrency=1 tests/integration/hardware-simulator.test.js` from `software/backend`. Run the test serially with the other database write suites.
-
-From the repository root in a fresh PowerShell session, with backend dependencies installed and Prisma Client generated, run the following. Choose a different Compose project name if several disposable clusters are needed.
-
-```powershell
-$env:SMART_BOOKSHELF_TEST_PASSWORD = [guid]::NewGuid().ToString('N')
-$composeTest = @('compose', '-p', 'smart-bookshelf-db-tests', '-f', 'software/database/docker-compose.test.yml')
-
-docker @composeTest up -d --wait postgres
-if ($LASTEXITCODE -ne 0) { throw 'Disposable PostgreSQL did not start.' }
-
-$binding = docker @composeTest port postgres 5432
-if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:([0-9]+)$') {
-    throw 'Could not verify the disposable PostgreSQL port.'
-}
-$testPort = $Matches[1]
-if ($testPort -eq '5432') { throw 'Expected a separate PostgreSQL port.' }
-
-docker @composeTest exec -T postgres createdb -U bookshelf_test smart_bookshelf_test
-if ($LASTEXITCODE -ne 0) { throw 'Could not create the isolated test database.' }
-
-$encodedPassword = [Uri]::EscapeDataString($env:SMART_BOOKSHELF_TEST_PASSWORD)
-$testBaseUrl = "postgresql://bookshelf_test:${encodedPassword}@127.0.0.1:${testPort}"
-$env:SMART_BOOKSHELF_TEST_DATABASE_URL = "$testBaseUrl/smart_bookshelf_test"
-$env:SMART_BOOKSHELF_DB_TEST = '1'
-$previousDatabaseUrl = $env:DATABASE_URL
-Push-Location software\backend
-try {
-    foreach ($testDatabaseName in 'smart_bookshelf_test', 'smart_bookshelf') {
-        $env:DATABASE_URL = "$testBaseUrl/$testDatabaseName"
-        npx.cmd prisma migrate deploy
-        if ($LASTEXITCODE -ne 0) { throw 'Disposable database migration failed.' }
-    }
-    npm.cmd run test:api
-    if ($LASTEXITCODE -ne 0) { throw 'API integration tests failed.' }
-    npm.cmd run test:db
-    if ($LASTEXITCODE -ne 0) { throw 'Database integration tests failed.' }
-} finally {
-    $env:DATABASE_URL = $previousDatabaseUrl
-    Pop-Location
-}
-
-docker @composeTest run --rm seed-tests
-if ($LASTEXITCODE -ne 0) { throw 'Seed integration tests failed.' }
-```
-
-To repeat the suites while this disposable server is running, run `npm.cmd run test:api` and `npm.cmd run test:db` sequentially from `software/backend`, followed by `docker @composeTest run --rm seed-tests` from the repository root in the same session. Run only one suite at a time per database. The seed tests verify refusal, 15 correctly linked fixtures, idempotency, preservation of a modified fixture, and rollback on a late conflict.
-
-When finished, run `docker @composeTest down` from the repository root. This stops the disposable project and its temporary storage. Keep the development Compose project and its volume separate.
-
-### Start the backend and check health
-
-Open PowerShell at the repository root.
-
-```powershell
-Set-Location software\backend
-npm.cmd start
-```
-
-In another PowerShell window:
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:3000/api/health
-```
-
-The health endpoint confirms the Express process responds; it is not a database connectivity check.
-
-## Safe troubleshooting
-
-- For Docker readiness or port 5432 issues, use `docker compose ps` and `docker compose logs postgres` from `software/database`. Do not remove the `postgres_data` volume.
-- If Prisma cannot connect, check that the backend `.env` matches the local Compose database/user/password and that PostgreSQL is healthy. Do not print or paste `DATABASE_URL`.
-- If migration status is not up to date, inspect the reported migration state. Do not run `prisma migrate reset` or `prisma db push`.
-- If the seed refuses to run, verify the local `smart_bookshelf` URL and explicit seed opt-in. If it reports a fixture conflict, stop and inspect the row; do not delete or overwrite it.
-- If tests reject the target, verify the loopback port, PostgreSQL version, test role, disposable server marker, migrations, and explicit test opt-in. The API and database suites accept a `smart_bookshelf_test` database name or suffixed variant. The seed suite uses the separate container's `smart_bookshelf` database.
