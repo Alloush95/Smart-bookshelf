@@ -29,7 +29,7 @@ export default function App() {
   useEffect(() => {
     if (!state.admin) {
       setRegistration(null);
-      setDialog((current) => current?.kind === 'registration' ? null : current);
+      setDialog((current) => (current?.kind === 'registration' ? null : current));
       setPage('library');
     }
   }, [state.admin]);
@@ -37,7 +37,7 @@ export default function App() {
   const detailRef = useRef(null);
   const activeSection =
     state.sections.find((section) => section.id === selection.sectionId) ?? state.sections[0];
-  const canRegister = registrationSections(state).length > 0;
+  const canRegister = !demoMode || registrationSections(state).length > 0;
   const adminPage = page === 'admin' && state.admin;
 
   useEffect(() => {
@@ -99,7 +99,12 @@ export default function App() {
 
   const stats = [
     ['Available', state.books.filter((book) => book.status === AVAILABLE).length],
-    ['Named loans', state.borrowings.filter((loan) => !loan.returned_at && loan.borrower_name && loan.lifecycle !== 'cancelled').length],
+    [
+      'Named loans',
+      state.borrowings.filter(
+        (loan) => !loan.returned_at && loan.borrower_name && loan.lifecycle !== 'cancelled',
+      ).length,
+    ],
     ['Awaiting borrower name', state.pending.length],
     [
       'Weight events to review',
@@ -120,7 +125,9 @@ export default function App() {
           </div>
         </div>
         <div className="header-right">
-          <span className="simulation">● {demoMode ? 'Simulation mode' : state.connected ? 'Live updates' : 'Periodic updates'}</span>
+          <span className="simulation">
+            ● {demoMode ? 'Simulation mode' : state.connected ? 'Live updates' : 'Periodic updates'}
+          </span>
           <span className="accountpill">{state.admin ? 'Administrator' : 'Public access'}</span>
           {state.admin ? (
             <>

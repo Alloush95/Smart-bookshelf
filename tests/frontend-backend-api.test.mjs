@@ -44,8 +44,14 @@ function fixture() {
   const calls = [];
   const routes = new Map([
     ['GET /books', () => items([])],
-    ['GET /copies/copy-uuid/location', () => Response.json({ sectionId: copy.sectionId, status: 'available' })],
-    ['GET /sections/section-a-uuid', () => Response.json({ devices: { led: { effectiveStatus: 'online' } } })],
+    [
+      'GET /copies/copy-uuid/location',
+      () => Response.json({ sectionId: copy.sectionId, status: 'available' }),
+    ],
+    [
+      'GET /sections/section-a-uuid',
+      () => Response.json({ devices: { led: { effectiveStatus: 'online' } } }),
+    ],
     ['GET /copies', () => items([copy], 'page/2')],
     ['GET /copies?cursor=page%2F2', () => items([{ ...copy, copyId: 'archive-uuid', status: 'archived' }])],
     [
@@ -145,7 +151,10 @@ test('uses the protected measured registration lifecycle without sending a weigh
   const { api, calls, routes } = fixture();
   const id = 'registration-uuid';
   routes.set('POST /admin/sections/section-a-uuid/registrations', () =>
-    Response.json({ registrationId: id, state: 'awaiting_book', beforeWeightGrams: 846.2 }, { status: 201 }),
+    Response.json(
+      { registrationId: id, state: 'awaiting_baseline', beforeWeightGrams: null },
+      { status: 201 },
+    ),
   );
   routes.set('POST /admin/registrations/registration-uuid/complete', () =>
     Response.json({ state: 'awaiting_stable_reading' }, { status: 202 }),
@@ -154,7 +163,7 @@ test('uses the protected measured registration lifecycle without sending a weigh
     Response.json({
       registrationId: id,
       state: 'completed',
-      copy: { copyId: 'new-copy', registeredWeight: 312.4 },
+      copyId: 'new-copy',
     }),
   );
   routes.set('POST /copies/copy-uuid/archive', () =>
@@ -163,15 +172,22 @@ test('uses the protected measured registration lifecycle without sending a weigh
   routes.set('PATCH /books/book-uuid', noContent);
   routes.set('PATCH /copies/copy-uuid', noContent);
 
-  await assert.rejects(api.archiveCopy(copy.copyId), /Sign in/);
+  await assert.rejects(api.archiveCopy(copy.copyId, 'Damaged'), /Sign in/);
   await api.login({ email: 'admin@example.test', access_code: 'fixture-code' });
   assert.equal(api.getSnapshot().devices[0].status, 'online');
-  const registration = await api.startRegistration(copy.sectionId, { bookId: copy.bookId });
-  assert.equal(registration.beforeWeightGrams, 846.2);
-  await api.completeRegistration(id);
-  assert.equal((await api.getRegistration(id)).copy.registeredWeight, 312.4);
+  const registration = await api.startRegistration(copy.sectionId, {
+    bookId: copy.bookId,
+    physicalInventoryConfirmed: true,
+  });
+  assert.equal(registration.state, 'awaiting_baseline');
+  for (const action of ['capture_before', 'placed', 'finalize']) await api.completeRegistration(id, action);
+  assert.deepEqual(
+    calls.filter(({ key }) => key.endsWith('/complete')).map(({ body }) => body),
+    [{ action: 'capture_before' }, { action: 'placed' }, { action: 'finalize' }],
+  );
+  assert.equal((await api.getRegistration(id)).copyId, 'new-copy');
   const start = calls.find(({ key }) => key === 'POST /admin/sections/section-a-uuid/registrations');
-  assert.deepEqual(start.body, { bookId: 'book-uuid' });
+  assert.deepEqual(start.body, { bookId: 'book-uuid', physicalInventoryConfirmed: true });
   assert.equal(start.headers.Authorization, 'Bearer fixture-token');
   assert.equal(calls.find(({ key }) => key === 'GET /copies').headers.Authorization, undefined);
   assert.deepEqual(calls.find(({ key }) => key === 'POST /admin/auth/login').body, {
@@ -190,7 +206,7 @@ test('uses the protected measured registration lifecycle without sending a weigh
   assert.deepEqual(calls.find(({ key }) => key === 'PATCH /copies/copy-uuid').body, {
     sectionId: 'section-b-uuid',
   });
-  await assert.rejects(api.archiveCopy(copy.copyId), /Session expired/);
+  await assert.rejects(api.archiveCopy(copy.copyId, 'Damaged'), /Session expired/);
   assert.equal(api.getSnapshot().admin, false);
   assert.deepEqual(api.getSnapshot().devices, []);
 });
@@ -203,8 +219,12 @@ test('reconnect and a burst during an active read trigger one trailing refresh',
       assert.equal(url, '/api/v1/events');
       stream = this;
     }
-    addEventListener(name, listener) { this[name] = listener; }
-    close() { this.closed = true; }
+    addEventListener(name, listener) {
+      this[name] = listener;
+    }
+    close() {
+      this.closed = true;
+    }
   }
   const close = api.connect(Stream);
   stream.onopen();
@@ -220,10 +240,35 @@ test('reconnect and a burst during an active read trigger one trailing refresh',
 
 test('offline LED gives directions without a POST and invalid borrower names stay local', async () => {
   const { api, calls, routes } = fixture();
-  routes.set('GET /sections/section-a-uuid', () => Response.json({
-    devices: { led: null }, bookcase: { name: 'East' }, shelf: { shelfNumber: 4 }, side: 'left',
-  }));
+  routes.set('GET /sections/section-a-uuid', () =>
+    Response.json({
+      devices: { led: null },
+      bookcase: { name: 'East' },
+      shelf: { shelfNumber: 4 },
+      side: 'left',
+    }),
+  );
   assert.match(await api.locate(copy.copyId), /East · Shelf 4/);
   await assert.rejects(api.confirmBorrowing('loan', { borrower_name: 'a'.repeat(121) }));
   assert.ok(calls.every(({ key }) => key.startsWith('GET')));
+});
+
+test('shelf creation, archive and registration cancellation send the required fields', async () => {
+  const { api, calls, routes } = fixture();
+  await api.login({ email: 'admin@example.test', access_code: 'fixture' });
+  assert.equal(api.getSnapshot().dashboard.devices.offline, 2);
+  routes.set('POST /bookcases/case/shelves', () => Response.json({ shelfNumber: 3 }));
+  routes.set('POST /copies/item/archive', () => Response.json({ status: 'archived' }));
+  routes.set('POST /admin/registrations/reg/cancel', () => Response.json({ state: 'failed' }));
+  assert.throws(() => api.startRegistration('section', { bookId: 'title' }), /Verify/);
+  await api.createShelf('case', 3);
+  await api.archiveCopy('item', ' Damaged ');
+  await api.cancelRegistration('reg', 'sensor_failure');
+  assert.deepEqual(
+    calls
+      .filter(({ key }) => key.startsWith('POST'))
+      .slice(1)
+      .map(({ body }) => body),
+    [{ shelfNumber: 3 }, { reason: 'Damaged' }, { reason: 'sensor_failure' }],
+  );
 });

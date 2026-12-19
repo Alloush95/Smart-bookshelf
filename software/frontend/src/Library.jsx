@@ -56,9 +56,11 @@ export function BookCollection({
   notice,
 }) {
   const term = query.trim().toLowerCase();
-  const withoutCopies = catalogue.filter((book) =>
-    filter === 'all' && book.availability.activeCopies === 0 &&
-    [book.title, book.author, book.isbn].some((value) => value?.toLowerCase().includes(term)),
+  const withoutCopies = catalogue.filter(
+    (book) =>
+      filter === 'all' &&
+      book.availability.activeCopies === 0 &&
+      [book.title, book.author, book.isbn].some((value) => value?.toLowerCase().includes(term)),
   );
   const matches = books.filter(
     (book) =>
@@ -134,7 +136,9 @@ export function BookCollection({
           </div>
         ))}
         {withoutCopies.map((book) => (
-          <p key={book.bookId}>{book.title} · {book.author} · No active copies</p>
+          <p key={book.bookId}>
+            {book.title} · {book.author} · No active copies
+          </p>
         ))}
         {!matches.length && !withoutCopies.length && <div className="nothing">No matching books.</div>}
       </div>
@@ -176,7 +180,9 @@ export function LoanTable({ loans }) {
               <td>{formatDate(loan.removed_at)}</td>
               <td>{loan.returned_at ? formatDate(loan.returned_at) : '—'}</td>
               <td>
-                {loan.lifecycle === 'cancelled' ? 'Cancelled' : loan.returned_at ? (
+                {loan.lifecycle === 'cancelled' ? (
+                  'Cancelled'
+                ) : loan.returned_at ? (
                   <Status status={AVAILABLE}>
                     {loan.borrower_name ? 'Returned' : 'Returned · unconfirmed'}
                   </Status>
@@ -184,11 +190,7 @@ export function LoanTable({ loans }) {
                   <Status status={loan.borrower_name ? BORROWED : PENDING} />
                 )}
                 <br />
-                <span className="tiny">
-                  {loan.returned_at
-                      ? loan.return_method
-                      : loan.removal_method}
-                </span>
+                <span className="tiny">{loan.returned_at ? loan.return_method : loan.removal_method}</span>
               </td>
             </tr>
           ))}
@@ -472,7 +474,13 @@ function BorrowForm({ loans, selectedCopy, run, busy }) {
         </label>
         <label className="field">
           Borrower name (required)
-          <input name="name" required maxLength={demoMode ? 80 : 240} placeholder="e.g. Alex" autoComplete="off" />
+          <input
+            name="name"
+            required
+            maxLength={demoMode ? 80 : 240}
+            placeholder="e.g. Alex"
+            autoComplete="off"
+          />
         </label>
         <button className="primary" disabled={busy}>
           Confirm borrowing
@@ -527,7 +535,9 @@ export function SectionDetail({ state, section, selectedCopy, detailRef }) {
       </div>
       <div className="readings">
         {[
-          demoMode ? ['Previous total', weight(section.previous_g)] : ['Measured', section.measured_at ? formatDate(section.measured_at) : 'Unknown'],
+          demoMode
+            ? ['Previous total', weight(section.previous_g)]
+            : ['Measured', section.measured_at ? formatDate(section.measured_at) : 'Unknown'],
           ['Current total', weight(section.weight_g)],
           ['Last change', section.delta_g == null ? '—' : grams(section.delta_g)],
         ].map(([label, value]) => (
@@ -569,7 +579,7 @@ export function SectionDetail({ state, section, selectedCopy, detailRef }) {
       {!demoMode && section.review && <p className="warnbox">Weight event needs review.</p>}
       {state.pending.length > 0 && (
         <BorrowForm
-          key={state.pending.map((loan) => loan.id).join('-')}
+          key={selectedCopy + ':' + state.pending.map((loan) => loan.id).join('-')}
           loans={state.pending}
           selectedCopy={selectedCopy}
           run={run}
@@ -603,7 +613,10 @@ export function PendingWeightEvents({ events }) {
     <section className="card">
       <h2>Detected weight changes</h2>
       {events.map((event) => (
-        <PendingWeightEvent key={event.weightEventId + JSON.stringify(event.candidateCombinations)} event={event} />
+        <PendingWeightEvent
+          key={event.weightEventId + JSON.stringify(event.candidateCombinations)}
+          event={event}
+        />
       ))}
     </section>
   );
@@ -613,7 +626,9 @@ function PendingWeightEvent({ event }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const canSelect =
-    event.candidateCombinations?.length > 0 && event.direction === 'removal' && event.resolutionStatus === 'awaiting_candidate_selection';
+    event.candidateCombinations?.length > 0 &&
+    event.direction === 'removal' &&
+    event.resolutionStatus === 'awaiting_candidate_selection';
   return (
     <div className="warnbox">
       <b>{canSelect ? 'Choose the removed books' : 'Weight change needs administrator review'}</b>

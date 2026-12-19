@@ -58,15 +58,22 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     if (!response.ok) {
       const { code, requestId, details } = data?.error ?? {};
       const retry = Number(response.headers.get('Retry-After'));
-      const message = {
-        ADMIN_AUTH_REQUIRED: 'Session expired. Sign in again.',
-        INVALID_CREDENTIALS: 'Check your email and password.',
-        REGISTRATION_EVIDENCE_PENDING: 'Wait for a fresh stable reading before trying again.',
-        CONFIRMATION_DEFERRED: 'Wait for section evidence to be reviewed.',
-      }[code] ?? code?.replaceAll('_', ' ') ?? `Request failed (HTTP ${response.status})`;
+      const message =
+        {
+          ADMIN_AUTH_REQUIRED: 'Session expired. Sign in again.',
+          INVALID_CREDENTIALS: 'Check your email and password.',
+          REGISTRATION_EVIDENCE_PENDING: 'Wait for a fresh stable reading before trying again.',
+          CONFIRMATION_DEFERRED: 'Wait for section evidence to be reviewed.',
+        }[code] ??
+        code?.replaceAll('_', ' ') ??
+        `Request failed (HTTP ${response.status})`;
       const wait = Number.isSafeInteger(retry) && retry > 0 ? ` Retry in ${retry} seconds.` : '';
       throw Object.assign(new Error(message + wait + (requestId ? ` Reference: ${requestId}` : '')), {
-        status: response.status, code, requestId, details, retryAfterSeconds: retry || null,
+        status: response.status,
+        code,
+        requestId,
+        details,
+        retryAfterSeconds: retry || null,
       });
     }
     if (data === null && response.status !== 204) {
@@ -185,7 +192,12 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
         invalidate();
       };
       stream.onerror = () => publish({ connected: false });
-      for (const name of ['borrowing.pending', 'borrowing.confirmed', 'copy.returned', 'weight-event.resolution-required']) {
+      for (const name of [
+        'borrowing.pending',
+        'borrowing.confirmed',
+        'copy.returned',
+        'weight-event.resolution-required',
+      ]) {
         stream.addEventListener(name, invalidate);
       }
       return () => stream.close();
@@ -205,9 +217,13 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     },
     async confirmBorrowing(id, { borrower_name }) {
       const borrowerName = borrower_name.trim();
-      if (!borrowerName || [...borrowerName].length > 120 ||
-          /[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(borrowerName) ||
-          !/[^\s\p{Cf}]/u.test(borrowerName)) throw new Error('Enter a borrower name.');
+      if (
+        !borrowerName ||
+        [...borrowerName].length > 120 ||
+        /[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(borrowerName) ||
+        !/[^\s\p{Cf}]/u.test(borrowerName)
+      )
+        throw new Error('Enter a borrower name.');
       await mutate(`/borrowings/${pathId(id)}/confirm`, 'POST', { borrowerName });
       return 'Borrowing confirmed.';
     },
@@ -247,39 +263,36 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     renameBookcase(id, name) {
       return mutate(`/bookcases/${pathId(id)}`, 'PATCH', { name: name.trim() }, true);
     },
-    createShelf(id) {
-      return mutate(`/bookcases/${pathId(id)}/shelves`, 'POST', undefined, true);
+    createShelf(id, shelfNumber) {
+      return mutate(`/bookcases/${pathId(id)}/shelves`, 'POST', { shelfNumber }, true);
     },
     async saveCopy(id, values) {
       const { book_id, section_id, title, author, isbn } = values;
-      const details = { title: title.trim(), author: author.trim(), isbn: isbn.trim() };
+      const details = { title: title.trim(), author: author.trim(), isbn: isbn.trim() || null };
       if (!details.title || !details.author) throw new Error('Enter a title and an author.');
       if (values.updateMetadata) await mutate(`/books/${pathId(book_id)}`, 'PATCH', details, true);
       if (values.moveCopy) await mutate(`/copies/${pathId(id)}`, 'PATCH', { sectionId: section_id }, true);
       return id;
     },
-    archiveCopy(id) {
-      return mutate(`/copies/${pathId(id)}/archive`, 'POST', {}, true);
+    archiveCopy(id, reason) {
+      return mutate(`/copies/${pathId(id)}/archive`, 'POST', { reason: reason.trim() }, true);
     },
     startRegistration(sectionId, book) {
-      if (!token) throw new Error('Sign in as an administrator.');
-      return request(`/admin/sections/${pathId(sectionId)}/registrations`, {
-        method: 'POST',
-        body: book,
-        session: token,
-      });
+      if (book.physicalInventoryConfirmed !== true) throw new Error('Verify the physical inventory first.');
+      return mutate(`/admin/sections/${pathId(sectionId)}/registrations`, 'POST', book, true);
     },
-    completeRegistration(id) {
-      if (!token) throw new Error('Sign in as an administrator.');
-      return request(`/admin/registrations/${pathId(id)}/complete`, {
-        method: 'POST',
-        body: {},
-        session: token,
-      });
+    completeRegistration(id, action) {
+      return mutate(`/admin/registrations/${pathId(id)}/complete`, 'POST', { action }, true);
     },
-    getRegistration(id) {
-      if (!token) throw new Error('Sign in as an administrator.');
-      return request(`/admin/registrations/${pathId(id)}`, { session: token });
+    cancelRegistration(id, reason) {
+      return mutate(`/admin/registrations/${pathId(id)}/cancel`, 'POST', { reason }, true);
+    },
+    async getRegistration(id) {
+      const session = token;
+      if (!session) throw new Error('Sign in as an administrator.');
+      const result = await request(`/admin/registrations/${pathId(id)}`, { session });
+      if (token !== session) throw new Error('Session changed.');
+      return result;
     },
   };
 }
