@@ -1,3 +1,4 @@
+import { SectionAdmin } from './SectionAdmin.jsx';
 import { api, demoMode } from './api.js';
 import { useEffect, useRef, useState } from 'react';
 import { LoanTable, Status, grams } from './Library.jsx';
@@ -81,6 +82,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
           )}
         </section>
       )}
+      {!demoMode && <SectionAdmin state={state} />}
       <div className="admin-grid">
         <section className="card">
           <div className="sectionhead">

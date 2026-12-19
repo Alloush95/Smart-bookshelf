@@ -117,6 +117,8 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     if (devices.status === 'fulfilled') {
       updates.devices = devices.value.map((device) => ({
         device_id: device.deviceId,
+        address: device.hardwareAddress,
+        sensorId: device.sensorId,
         section_id: device.sectionId,
         type: device.type,
         status: device.effectiveStatus ?? device.status,
@@ -256,6 +258,49 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
           return 'Signed out locally. Server revocation could not be confirmed.';
         }
       }
+    },
+    configureSection(id, values) {
+      return mutate(`/sections/${pathId(id)}`, 'PATCH', values, true);
+    },
+    saveDevice(id, fields) {
+      return id
+        ? mutate(`/admin/devices/${pathId(id)}`, 'PATCH', fields, true)
+        : mutate('/admin/devices', 'POST', fields, true);
+    },
+    retireDevice(id) {
+      return mutate(`/admin/devices/${pathId(id)}`, 'DELETE', undefined, true);
+    },
+    pulse(id) {
+      return mutate(`/admin/sections/${pathId(id)}/led`, 'POST', { state: 'on', durationMs: 10000 }, true);
+    },
+    async preview(id) {
+      const session = token;
+      if (!session) throw new Error('Sign in as an administrator.');
+      const path = `/admin/sections/${pathId(id)}/reconciliation`;
+      const first = await request(path, { session });
+      const inventory = [...first.inventoryPage.items];
+      let cursor = first.inventoryPage.nextCursor;
+      const seen = new Set();
+      while (cursor && token === session) {
+        if (seen.has(cursor)) throw new Error('Repeated inventory cursor. Refresh the preview.');
+        seen.add(cursor);
+        const page = await request(path + '?inventoryCursor=' + encodeURIComponent(cursor), { session });
+        if (page.inventorySnapshotToken !== first.inventorySnapshotToken) {
+          throw new Error('Inventory changed. Refresh the preview.');
+        }
+        inventory.push(...page.inventoryPage.items);
+        cursor = page.inventoryPage.nextCursor;
+      }
+      if (
+        token !== session ||
+        new Set(inventory.map((item) => item.copyId)).size !== first.assignedCopyCount ||
+        inventory.length !== first.assignedCopyCount
+      )
+        throw new Error('Incomplete inventory. Refresh the preview.');
+      return { ...first, inventory };
+    },
+    reconcile(id, proof) {
+      return mutate(`/admin/sections/${pathId(id)}/reconciliation`, 'POST', proof, true);
     },
     createBookcase(name) {
       return mutate('/bookcases', 'POST', { name: name.trim() }, true);

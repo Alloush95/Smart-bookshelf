@@ -272,3 +272,61 @@ test('shelf creation, archive and registration cancellation send the required fi
     [{ shelfNumber: 3 }, { reason: 'Damaged' }, { reason: 'sensor_failure' }],
   );
 });
+
+import { capacityValue, reconciliationProof } from '../software/frontend/src/sectionProof.js';
+
+test('capacity uses plain positive decimal grams with at most three decimals', () => {
+  assert.equal(capacityValue('3000.125'), 3000.125);
+  for (const invalid of ['0', '-1', '+3', '2e3', '1.2345', '1000000000'])
+    assert.throws(() => capacityValue(invalid));
+});
+
+test('reconciliation requires the complete verified set and uses the correct token', async () => {
+  const preview = {
+    eligible: true,
+    snapshotToken: 'final',
+    inventorySnapshotToken: 'inventory',
+    inventoryConfirmationMode: 'ids',
+    reading: { readingId: 'r' },
+    readingsToReview: [{ readingId: 'previous' }],
+    inventory: [
+      { copyId: 'a', status: 'available' },
+      { copyId: 'b', status: 'borrowed' },
+    ],
+  };
+  await assert.rejects(reconciliationProof(preview, []));
+  await assert.rejects(reconciliationProof(preview, ['a', 'b']));
+  await assert.rejects(reconciliationProof({ ...preview, eligible: false }, ['a']));
+  assert.deepEqual(await reconciliationProof(preview, ['a']), {
+    snapshotToken: 'final',
+    readingId: 'r',
+    reviewedReadingIds: ['previous'],
+    physicalInventoryConfirmed: true,
+    presentCopyIds: ['a'],
+  });
+  const result = await reconciliationProof({ ...preview, inventoryConfirmationMode: 'digest' }, ['a']);
+  assert.equal(result.inventorySnapshotToken, 'inventory');
+  assert.equal(result.presentCopyDigest, 'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb');
+  assert.equal(result.presentCopyIds, undefined);
+});
+
+test('preview rejects a changed inventory snapshot and retirement has no body', async () => {
+  const { api, routes, calls } = fixture();
+  await api.login({ email: 'admin@example.test', access_code: 'test' });
+  const page = (token, cursor) =>
+    Response.json({
+      inventorySnapshotToken: token,
+      assignedCopyCount: 2,
+      inventoryPage: { items: [{ copyId: cursor ? 'a' : 'b' }], nextCursor: cursor },
+    });
+  routes.set('GET /admin/sections/one/reconciliation', () => page('first', 'next/2'));
+  routes.set('GET /admin/sections/one/reconciliation?inventoryCursor=next%2F2', () => page('changed', null));
+  await assert.rejects(api.preview('one'), /Inventory changed/);
+  routes.set('GET /admin/sections/one/reconciliation?inventoryCursor=next%2F2', () => page('first', null));
+  assert.equal((await api.preview('one')).inventory.length, 2);
+  routes.set('DELETE /admin/devices/led', noContent);
+  await api.retireDevice('led');
+  const removal = calls.find(({ key }) => key.startsWith('DELETE'));
+  assert.equal(removal.body, undefined);
+  assert.equal(removal.headers.Authorization, 'Bearer fixture-token');
+});
