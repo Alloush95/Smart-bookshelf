@@ -25,11 +25,12 @@ function toBorrowing(item, copies) {
   };
 }
 
-export function toInventory(copies, bookcases, pending, history) {
+export function toInventory(copies, bookcases, pending, history, catalogue) {
   const copyById = new Map(copies.map((copy) => [copy.copyId, copy]));
   const weightEvents = pending.filter((item) => item.type === 'weight_event');
   const reviewSections = new Set(weightEvents.map((event) => event.sectionId));
   return {
+    catalogue,
     books: copies
       .filter((copy) => copy.status !== 'archived')
       .map((copy) => ({

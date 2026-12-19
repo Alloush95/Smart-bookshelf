@@ -43,6 +43,9 @@ const noContent = () => new Response(null, { status: 204 });
 function fixture() {
   const calls = [];
   const routes = new Map([
+    ['GET /books', () => items([])],
+    ['GET /copies/copy-uuid/location', () => Response.json({ sectionId: copy.sectionId, status: 'available' })],
+    ['GET /sections/section-a-uuid', () => Response.json({ devices: { led: { effectiveStatus: 'online' } } })],
     ['GET /copies', () => items([copy], 'page/2')],
     ['GET /copies?cursor=page%2F2', () => items([{ ...copy, copyId: 'archive-uuid', status: 'archived' }])],
     [
@@ -190,4 +193,37 @@ test('uses the protected measured registration lifecycle without sending a weigh
   await assert.rejects(api.archiveCopy(copy.copyId), /Session expired/);
   assert.equal(api.getSnapshot().admin, false);
   assert.deepEqual(api.getSnapshot().devices, []);
+});
+
+test('reconnect and a burst during an active read trigger one trailing refresh', async () => {
+  const { api, calls } = fixture();
+  let stream;
+  class Stream {
+    constructor(url) {
+      assert.equal(url, '/api/v1/events');
+      stream = this;
+    }
+    addEventListener(name, listener) { this[name] = listener; }
+    close() { this.closed = true; }
+  }
+  const close = api.connect(Stream);
+  stream.onopen();
+  stream['copy.returned']();
+  stream['borrowing.pending']();
+  await api.refresh();
+  assert.equal(calls.filter(({ key }) => key === 'GET /copies').length, 2);
+  stream.onerror();
+  assert.equal(api.getSnapshot().connected, false);
+  close();
+  assert.equal(stream.closed, true);
+});
+
+test('offline LED gives directions without a POST and invalid borrower names stay local', async () => {
+  const { api, calls, routes } = fixture();
+  routes.set('GET /sections/section-a-uuid', () => Response.json({
+    devices: { led: null }, bookcase: { name: 'East' }, shelf: { shelfNumber: 4 }, side: 'left',
+  }));
+  assert.match(await api.locate(copy.copyId), /East · Shelf 4/);
+  await assert.rejects(api.confirmBorrowing('loan', { borrower_name: 'a'.repeat(121) }));
+  assert.ok(calls.every(({ key }) => key.startsWith('GET')));
 });

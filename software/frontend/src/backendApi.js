@@ -1,6 +1,7 @@
 import { toInventory } from './backendInventory.js';
 
 const publicData = {
+  catalogue: [],
   books: [],
   bookcases: [],
   sections: [],
@@ -9,7 +10,7 @@ const publicData = {
   weightEvents: [],
 };
 const adminData = { dashboard: null, profile: null, devices: [], events: [], adminError: '' };
-const publicPaths = ['/copies', '/bookcases', '/borrowings/pending', '/borrowings/history'];
+const publicPaths = ['/copies', '/bookcases', '/borrowings/pending', '/borrowings/history', '/books'];
 const pathId = (id) => encodeURIComponent(id);
 
 export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
@@ -17,6 +18,7 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
   let snapshot = { ...publicData, ...adminData, admin: false, ready: false, error: '' };
   let token = null;
   let activeRefresh = null;
+  let dirty = false;
 
   function publish(values) {
     snapshot = { ...snapshot, ...values };
@@ -137,21 +139,35 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
 
   function refresh() {
     if (!activeRefresh) {
-      activeRefresh = load().finally(() => {
+      activeRefresh = (async () => {
+        do {
+          dirty = false;
+          await load();
+        } while (dirty);
+      })().finally(() => {
         activeRefresh = null;
       });
     }
     return activeRefresh;
   }
 
+  function invalidate() {
+    dirty = true;
+    return refresh();
+  }
+
   async function mutate(path, method, body, admin = false) {
     const session = admin ? token : undefined;
     if (admin && !session) throw new Error('Sign in as an administrator.');
-    const result = await request(path, { method, body, session });
-    // Finish any read that may have started before this mutation committed.
-    await activeRefresh;
-    await refresh();
-    return result;
+    try {
+      const result = await request(path, { method, body, session });
+      await invalidate();
+      if (admin && token !== session) throw new Error('Session changed. Check the latest inventory.');
+      return result;
+    } catch (error) {
+      if (!error.status || [404, 409].includes(error.status)) await invalidate();
+      throw error;
+    }
   }
 
   return {
@@ -161,13 +177,37 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     },
     getSnapshot: () => snapshot,
     refresh,
+    connect(Stream = globalThis.EventSource) {
+      if (!Stream) return () => {};
+      const stream = new Stream('/api/v1/events');
+      stream.onopen = () => {
+        publish({ connected: true });
+        invalidate();
+      };
+      stream.onerror = () => publish({ connected: false });
+      for (const name of ['borrowing.pending', 'borrowing.confirmed', 'copy.returned', 'weight-event.resolution-required']) {
+        stream.addEventListener(name, invalidate);
+      }
+      return () => stream.close();
+    },
     async locate(copyId) {
+      const location = await request(`/copies/${pathId(copyId)}/location`);
+      if (location.status !== 'available') {
+        await invalidate();
+        throw new Error('This copy is no longer available.');
+      }
+      const section = await request(`/sections/${pathId(location.sectionId)}`);
+      if (section.devices?.led?.effectiveStatus !== 'online') {
+        return `LED unavailable. ${section.bookcase.name} · Shelf ${section.shelf.shelfNumber} · ${section.side}`;
+      }
       await mutate(`/copies/${pathId(copyId)}/locate`, 'POST');
-      return 'Locate command queued.';
+      return 'Locate request accepted. Command queued.';
     },
     async confirmBorrowing(id, { borrower_name }) {
       const borrowerName = borrower_name.trim();
-      if (!borrowerName) throw new Error('Enter a borrower name.');
+      if (!borrowerName || [...borrowerName].length > 120 ||
+          /[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(borrowerName) ||
+          !/[^\s\p{Cf}]/u.test(borrowerName)) throw new Error('Enter a borrower name.');
       await mutate(`/borrowings/${pathId(id)}/confirm`, 'POST', { borrowerName });
       return 'Borrowing confirmed.';
     },

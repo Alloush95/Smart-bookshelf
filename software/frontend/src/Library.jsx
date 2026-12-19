@@ -44,6 +44,7 @@ export function Status({ status, children }) {
 
 export function BookCollection({
   books,
+  catalogue = [],
   sections,
   selection,
   selectBook,
@@ -55,6 +56,10 @@ export function BookCollection({
   notice,
 }) {
   const term = query.trim().toLowerCase();
+  const withoutCopies = catalogue.filter((book) =>
+    filter === 'all' && book.availability.activeCopies === 0 &&
+    [book.title, book.author, book.isbn].some((value) => value?.toLowerCase().includes(term)),
+  );
   const matches = books.filter(
     (book) =>
       (filter === 'all' || book.status === filter) &&
@@ -128,7 +133,10 @@ export function BookCollection({
             </button>
           </div>
         ))}
-        {!matches.length && <div className="nothing">No matching books.</div>}
+        {withoutCopies.map((book) => (
+          <p key={book.bookId}>{book.title} · {book.author} · No active copies</p>
+        ))}
+        {!matches.length && !withoutCopies.length && <div className="nothing">No matching books.</div>}
       </div>
     </section>
   );
@@ -168,7 +176,7 @@ export function LoanTable({ loans }) {
               <td>{formatDate(loan.removed_at)}</td>
               <td>{loan.returned_at ? formatDate(loan.returned_at) : '—'}</td>
               <td>
-                {loan.returned_at ? (
+                {loan.lifecycle === 'cancelled' ? 'Cancelled' : loan.returned_at ? (
                   <Status status={AVAILABLE}>
                     {loan.borrower_name ? 'Returned' : 'Returned · unconfirmed'}
                   </Status>
@@ -177,9 +185,7 @@ export function LoanTable({ loans }) {
                 )}
                 <br />
                 <span className="tiny">
-                  {loan.lifecycle === 'cancelled'
-                    ? 'Cancelled'
-                    : loan.returned_at
+                  {loan.returned_at
                       ? loan.return_method
                       : loan.removal_method}
                 </span>
@@ -466,7 +472,7 @@ function BorrowForm({ loans, selectedCopy, run, busy }) {
         </label>
         <label className="field">
           Borrower name (required)
-          <input name="name" required maxLength={80} placeholder="e.g. Alex" autoComplete="off" />
+          <input name="name" required maxLength={demoMode ? 80 : 240} placeholder="e.g. Alex" autoComplete="off" />
         </label>
         <button className="primary" disabled={busy}>
           Confirm borrowing
@@ -521,7 +527,7 @@ export function SectionDetail({ state, section, selectedCopy, detailRef }) {
       </div>
       <div className="readings">
         {[
-          ['Previous total', weight(section.previous_g)],
+          demoMode ? ['Previous total', weight(section.previous_g)] : ['Measured', section.measured_at ? formatDate(section.measured_at) : 'Unknown'],
           ['Current total', weight(section.weight_g)],
           ['Last change', section.delta_g == null ? '—' : grams(section.delta_g)],
         ].map(([label, value]) => (
@@ -597,7 +603,7 @@ export function PendingWeightEvents({ events }) {
     <section className="card">
       <h2>Detected weight changes</h2>
       {events.map((event) => (
-        <PendingWeightEvent key={event.weightEventId} event={event} />
+        <PendingWeightEvent key={event.weightEventId + JSON.stringify(event.candidateCombinations)} event={event} />
       ))}
     </section>
   );
@@ -607,7 +613,7 @@ function PendingWeightEvent({ event }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const canSelect =
-    event.direction === 'removal' && event.resolutionStatus === 'awaiting_candidate_selection';
+    event.candidateCombinations?.length > 0 && event.direction === 'removal' && event.resolutionStatus === 'awaiting_candidate_selection';
   return (
     <div className="warnbox">
       <b>{canSelect ? 'Choose the removed books' : 'Weight change needs administrator review'}</b>
@@ -616,7 +622,8 @@ function PendingWeightEvent({ event }) {
           onSubmit={async (submitEvent) => {
             submitEvent.preventDefault();
             if (busy) return;
-            const index = new FormData(submitEvent.currentTarget).get('combination');
+            const form = submitEvent.currentTarget;
+            const index = new FormData(form).get('combination');
             const combination = index == null ? null : event.candidateCombinations[Number(index)];
             if (!combination) return;
             setBusy(true);
@@ -627,6 +634,7 @@ function PendingWeightEvent({ event }) {
               );
               setNotice('Selection saved.');
             } catch (error) {
+              form.reset();
               setNotice(error.message);
             } finally {
               setBusy(false);
