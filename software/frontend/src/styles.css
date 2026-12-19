@@ -1067,3 +1067,48 @@ dialog input[type='checkbox'] {
 .section-admin details {
   overflow-wrap: anywhere;
 }
+
+.browse-filters,
+.page-controls {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0;
+}
+.browse-filters label,
+.browse-filters select {
+  flex: 1 1 155px;
+  font-size: 13px;
+  min-width: 0;
+  max-width: 100%;
+}
+.browse-filters input {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+}
+.page-controls {
+  align-items: center;
+  font-size: 13px;
+}
+.page-controls span {
+  margin-right: auto;
+}
+.record-detail {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  margin: 6px 0;
+}
+.record-detail summary {
+  cursor: pointer;
+  color: var(--green);
+  font-weight: 600;
+}
+.record-detail ul {
+  padding-left: 16px;
+}
+.record-detail li {
+  margin: 6px 0;
+}

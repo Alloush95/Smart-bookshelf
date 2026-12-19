@@ -6,6 +6,7 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createBackendApi } from '../software/frontend/src/backendApi.js';
+import { registrationContext } from '../software/frontend/src/contract.js';
 import {
   selectionDecision,
   correctionProof,
@@ -97,6 +98,7 @@ test('frontend admin client against Express, simulated readings and PostgreSQL',
     await read(200);
     const p = await api.preview(sectionId);
     assert.ok(p.eligible, p.blockingReasons.join(','));
+    await api.verifyPreview(p);
     await api.reconcile(
       sectionId,
       await reconciliationProof(
@@ -106,6 +108,19 @@ test('frontend admin client against Express, simulated readings and PostgreSQL',
     );
   }
   await reconcile();
+  assert.equal((await api.sectionStatus(sectionId)).requiresReconciliation, false);
+  const filters = { bookId, sectionId, status: 'available', limit: 1 };
+  const first = await api.copyPage(filters);
+  assert.ok(first.nextCursor);
+  const secondPage = await api.copyPage({ ...filters, cursor: first.nextCursor });
+  assert.notEqual(first.items[0].copyId, secondPage.items[0].copyId);
+  assert.equal((await api.cataloguePage({ q: 'identical', limit: 1 })).items[0].bookId, bookId);
+  assert.equal((await api.copyDetail(first.items[0].copyId)).bookId, bookId);
+  assert.equal((await api.bookDetail(bookId)).title, 'Two identical copies');
+  assert.equal((await api.bookCopies(bookId)).length, 2);
+  assert.equal((await api.sectionCopies(sectionId)).length, 2);
+  assert.equal((await api.sectionDetail(sectionId)).bookcase.bookcaseId, bookcase.bookcaseId);
+  assert.equal((await api.caseDetail(bookcase.bookcaseId)).shelves.length, 1);
   const removal = await event(100);
   assert.equal(removal.candidateCombinations.length, 2);
   await api.resolveEvent(removal.weightEventId, selectionDecision(removal, 0, false));
@@ -115,6 +130,13 @@ test('frontend admin client against Express, simulated readings and PostgreSQL',
   await api.resolveEvent(returned.weightEventId, selectionDecision(returned, 0, true));
   assert.equal(api.getSnapshot().pending.length, 1);
   const loan = api.getSnapshot().pending[0];
+  assert.equal((await api.loanDetail(loan.id)).book.title, 'Two identical copies');
+  const history = await api.historyPage({
+    copyId: loan.copy_id,
+    from: new Date(Date.now() - 60000).toISOString(),
+    to: new Date(Date.now() + 60000).toISOString(),
+  });
+  assert.ok(history.items.some((item) => item.borrowingId === loan.id));
   const source = await api.eventDetail(loan.eventId);
   assert.ok(source.confirmedCopyIds.includes(loan.copy_id));
   await api.configureSection(sectionId, { requiresReconciliation: true });
@@ -167,6 +189,19 @@ test('frontend admin client against Express, simulated readings and PostgreSQL',
     api.getSnapshot().borrowings.find((item) => item.id === named.id).borrower_name,
     'Test reader',
   );
+  const context = registrationContext(api.getSnapshot(), sectionId);
+  const reg = await api.registerVerified(
+    sectionId,
+    { bookId, physicalInventoryConfirmed: true },
+    context.key,
+  );
+  await read(1750);
+  await api.completeRegistration(reg.registrationId, 'capture_before');
+  await api.completeRegistration(reg.registrationId, 'placed');
+  await read(1875);
+  const completed = await api.completeRegistration(reg.registrationId, 'finalize');
+  assert.equal(completed.state, 'completed');
+  assert.ok(completed.copyId);
   await api.signOut();
   await assert.rejects(api.eventDetail(invalid.weightEventId), /Sign in/);
 });

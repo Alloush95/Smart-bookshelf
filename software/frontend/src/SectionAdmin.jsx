@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { evidenceKey } from './contract.js';
+import { useEffect, useState } from 'react';
 import { api } from './api.js';
 import { locationLabel, sectionLocation } from './bookshelf.js';
 import { Corrections } from './Corrections.jsx';
@@ -43,6 +44,54 @@ function Maintenance({ id, state, busy, setBusy }) {
 
   const [retry, setRetry] = useState(null);
   const [notice, setNotice] = useState('');
+  const [status, setStatus] = useState(null);
+  const [statusError, setStatusError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    api
+      .sectionStatus(id, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted && result) {
+          setStatus(result);
+          setStatusError('');
+        }
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) {
+          setStatus(null);
+          setStatusError(error.message);
+        }
+      });
+    return () => controller.abort();
+  }, [id, state.revision, state.invalidation]);
+  useEffect(() => {
+    if (!preview || busy) return;
+    let active = true;
+    let timer;
+    async function check() {
+      try {
+        const next = await api.preview(id);
+        if (!active) return;
+        if (evidenceKey(next) !== evidenceKey(preview)) {
+          setPreview(next);
+          setNotice('Section data changed. Review the new evidence and confirm each copy again.');
+          return;
+        }
+        timer = setTimeout(check, 5000);
+      } catch (error) {
+        if (active) {
+          setPreview(null);
+          setNotice(error.message + ' Refresh evidence before continuing.');
+        }
+      }
+    }
+    check();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [id, preview, busy, state.revision, state.invalidation]);
+
   async function run(action, message, resetReview = false) {
     if (busy) return;
     setBusy(true);
@@ -86,6 +135,13 @@ function Maintenance({ id, state, busy, setBusy }) {
           </button>
         ))}
       </div>
+      {statusError && <p role="alert">{statusError}</p>}
+      {status && !preview && (
+        <div className="section-summary">
+          <strong>{status.requiresReconciliation ? 'On hold' : 'No hold'}</strong>
+          <Capacity capacity={status.capacity} />
+        </div>
+      )}
       <p role="status">{notice}</p>
       {retry && (
         <div role="alert" className="warnbox">
@@ -163,17 +219,26 @@ function Maintenance({ id, state, busy, setBusy }) {
                               return;
                             payload.sectionId = fields.get('destination');
                           }
+                          if (device) {
+                            if (device.address === payload.hardwareAddress) delete payload.hardwareAddress;
+                            if (device.sensorId === payload.sensorId) delete payload.sensorId;
+                            if (!Object.keys(payload).length) return;
+                          }
                           run(() => api.saveDevice(device?.device_id, payload), 'Device saved.');
                         }}
                       >
                         <label className="field">
                           Hardware address (non-secret)
-                          <input required maxLength={128} name="address" defaultValue={device?.address} />
+                          <input required name="address" defaultValue={device?.address} />
                         </label>
                         {device && (
                           <label>
                             Assigned section
-                            <select name="destination" defaultValue={id}>
+                            <select
+                              key={JSON.stringify(state.sections.map((section) => section.id))}
+                              name="destination"
+                              defaultValue={id}
+                            >
                               {state.sections.map((section) => (
                                 <option key={section.id} value={section.id}>
                                   {locationLabel(sectionLocation(state, section))}
@@ -262,7 +327,9 @@ function Maintenance({ id, state, busy, setBusy }) {
           </fieldset>
         </>
       )}
-      {preview && <Review preview={preview} target={target} state={state} run={run} />}
+      {preview && (
+        <Review key={evidenceKey(preview)} preview={preview} target={target} state={state} run={run} />
+      )}
       {preview && target && (
         <div className="actions">
           <button className="secondary" onClick={() => inspect(target)}>
@@ -316,6 +383,7 @@ function Review({ preview: p, state, run, target }) {
           run(
             async () => {
               const proof = await correctionProof(p, ids, target);
+              await api.verifyPreview(p);
               return loan
                 ? api.cancelBorrowing(target.id, proof)
                 : api.resolveEvent(target.weightEventId, proof);
@@ -326,22 +394,20 @@ function Review({ preview: p, state, run, target }) {
           );
           return;
         }
-        run(
-          async () => api.reconcile(p.sectionId, await reconciliationProof(p, ids)),
-          'Inventory verified. Refresh to see the new baseline.',
-        );
+        run(async () => {
+          const proof = await reconciliationProof(p, ids);
+          await api.verifyPreview(p);
+          await api.reconcile(p.sectionId, proof);
+        }, 'Inventory verified. Refresh to see the new baseline.');
       }}
     >
       <h3>
         {p.requiresReconciliation ? 'On hold' : 'No hold'} · {p.sensor?.status ?? 'No sensor'}
       </h3>
+      <Capacity capacity={p.capacity} />
       <p>
-        Configured {p.capacity?.maxWeightGrams ?? '—'} g · Reserved {p.capacity?.reservedWeightGrams ?? '—'} g
-        · Remaining {p.capacity?.remainingWeightGrams ?? '—'} g
-      </p>
-      <p>
-        Measured {p.reading?.weightGrams ?? '—'} g · Expected {p.expectedWeightGrams ?? '—'} g · Difference{' '}
-        {p.differenceGrams ?? '—'} g
+        Candidate reading {p.reading?.weightGrams ?? '—'} g · Expected {p.expectedWeightGrams ?? '—'} g ·
+        Difference {p.differenceGrams ?? '—'} g
       </p>
       {target && (
         <p>
@@ -364,15 +430,14 @@ function Review({ preview: p, state, run, target }) {
             type="button"
             onClick={() => {
               if (window.confirm('I reviewed every historical reading above. Mark this batch as ignored?'))
-                run(
-                  () =>
-                    api.reconcile(p.sectionId, {
-                      operation: 'review_history',
-                      snapshotToken: history.snapshotToken,
-                      reviewedReadingIds: history.readings.map((item) => item.readingId),
-                    }),
-                  'Batch reviewed. Refresh the preview.',
-                );
+                run(async () => {
+                  await api.verifyPreview(p);
+                  await api.reconcile(p.sectionId, {
+                    operation: 'review_history',
+                    snapshotToken: history.snapshotToken,
+                    reviewedReadingIds: history.readings.map((item) => item.readingId),
+                  });
+                }, 'Batch reviewed. Refresh the preview.');
             }}
           >
             Review historical batch
@@ -405,5 +470,24 @@ function Review({ preview: p, state, run, target }) {
         {target ? (loan ? 'Cancel erroneous loan' : 'Confirm restored inventory') : 'Confirm reconciliation'}
       </button>
     </form>
+  );
+}
+
+function Capacity({ capacity: c }) {
+  if (!c) return <p>Capacity unavailable</p>;
+  return (
+    <>
+      <p>
+        Configured {c.maxWeightGrams ?? '—'} g · Effective {c.effectiveMaxWeightGrams ?? '—'} g ·{' '}
+        {c.source.replaceAll('_', ' ')}
+      </p>
+      <p>
+        Reserved {c.reservedWeightGrams ?? '—'} g · Remaining {c.remainingWeightGrams ?? '—'} g
+      </p>
+      <p>
+        Measured {c.currentMeasuredWeightGrams ?? '—'} g ·{' '}
+        {c.weightMeasuredAt ? new Date(c.weightMeasuredAt).toLocaleString() : 'No measurement'}
+      </p>
+    </>
   );
 }

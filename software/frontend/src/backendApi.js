@@ -1,3 +1,4 @@
+import { issueText, validateMetadata, evidenceKey, registrationContext } from './contract.js';
 import { toInventory } from './backendInventory.js';
 
 const publicData = {
@@ -17,12 +18,27 @@ const adminData = {
   events: [],
   adminError: '',
 };
+const resources = ['copies', 'bookcases', 'pending', 'history', 'catalogue'];
 const publicPaths = ['/copies', '/bookcases', '/borrowings/pending', '/borrowings/history', '/books'];
 const pathId = (id) => encodeURIComponent(id);
 
 export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
   const listeners = new Set();
-  let snapshot = { ...publicData, ...adminData, admin: false, ready: false, error: '' };
+  let snapshot = {
+    ...publicData,
+    ...adminData,
+    admin: false,
+    ready: false,
+    error: '',
+    failures: {},
+    revision: 0,
+    invalidation: 0,
+    loginAfter: 0,
+  };
+  const cache = publicPaths.map(() => []);
+  let generation = 0,
+    expiryTimer;
+  let privateReads = new AbortController();
   let token = null;
   let activeRefresh = null;
   let dirty = false;
@@ -32,16 +48,23 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     listeners.forEach((listener) => listener());
   }
 
-  function clearSession() {
+  function clearSession(reason = '') {
+    generation++;
+    clearTimeout(expiryTimer);
+    privateReads.abort();
+    privateReads = new AbortController();
     token = null;
-    publish({ ...adminData, admin: false });
+    publish({ ...adminData, admin: false, expiresAt: null, sessionMessage: reason, holds: {} });
   }
 
-  async function request(path, { method = 'GET', body, session } = {}) {
+  async function request(path, { method = 'GET', body, session, signal } = {}) {
     const headers = { Accept: 'application/json' };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (session) headers.Authorization = `Bearer ${session}`;
 
+    const timeout = AbortSignal.timeout(8000);
+    const signals = [timeout, signal];
+    if (session && session === token && method === 'GET') signals.push(privateReads.signal);
     let response;
     try {
       response = await fetcher(`/api/v1${path}`, {
@@ -50,7 +73,7 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
         body: JSON.stringify(body),
         credentials: 'omit',
         cache: 'no-store',
-        signal: AbortSignal.timeout(8_000),
+        signal: AbortSignal.any(signals.filter(Boolean)),
       });
     } catch (error) {
       if (error.name === 'TimeoutError' || error.name === 'AbortError') {
@@ -59,12 +82,15 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
       throw new Error(`Could not reach the API at ${path}.`);
     }
 
-    if (response.status === 401 && session && session === token) clearSession();
+    if (response.status === 401 && session && session === token)
+      clearSession('Session expired. Sign in again.');
     const isJson = response.headers.get('content-type')?.includes('json');
     const data = isJson && response.status !== 204 ? await response.json().catch(() => null) : null;
     if (!response.ok) {
       const { code, requestId, details } = data?.error ?? {};
-      const retry = Number(response.headers.get('Retry-After'));
+      const rawRetry = response.headers.get('Retry-After');
+      const seconds = /^[0-9]+$/.test(rawRetry ?? '') ? Number(rawRetry) : 0;
+      const retry = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null;
       const message =
         {
           ADMIN_AUTH_REQUIRED: 'Session expired. Sign in again.',
@@ -77,18 +103,27 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
           SHELF_NOT_PRISTINE: 'This shelf has history and cannot be deleted.',
           SHELF_NOT_EMPTY: 'Remove assignments before deleting this shelf.',
           BOOKCASE_NOT_EMPTY: 'Remove all shelves before deleting this bookcase.',
+          SECTION_CAPACITY_BELOW_RESERVED_WEIGHT: 'Capacity must cover all assigned copies, including loans.',
+          SECTION_CAPACITY_BELOW_MEASURED_WEIGHT: 'Capacity must cover the measured load.',
+          SECTION_CAPACITY_MEASUREMENT_UNVERIFIED:
+            'Obtain a fresh stable measurement before lowering the capacity.',
+          SECTION_WEIGHT_CAPACITY_EXCEEDED: 'This load exceeds section capacity.',
+          VALIDATION_ERROR: 'Check the submitted fields.',
           CONFIRMATION_DEFERRED: 'Wait for section evidence to be reviewed.',
         }[code] ??
         code?.replaceAll('_', ' ') ??
         `Request failed (HTTP ${response.status})`;
       const wait = Number.isSafeInteger(retry) && retry > 0 ? ` Retry in ${retry} seconds.` : '';
-      throw Object.assign(new Error(message + wait + (requestId ? ` Reference: ${requestId}` : '')), {
-        status: response.status,
-        code,
-        requestId,
-        details,
-        retryAfterSeconds: retry || null,
-      });
+      throw Object.assign(
+        new Error(message + issueText(details) + wait + (requestId ? ` Reference: ${requestId}` : '')),
+        {
+          status: response.status,
+          code,
+          requestId,
+          details,
+          retryAfterSeconds: retry || null,
+        },
+      );
     }
     if (data === null && response.status !== 204) {
       throw new Error(`Expected JSON from ${path}. Check the API connection.`);
@@ -96,15 +131,17 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     return data;
   }
 
-  async function pages(path, session) {
+  async function pages(path, session, signal) {
     const items = [];
     const seen = new Set();
     let cursor = null;
     do {
+      if (signal?.aborted) throw signal.reason;
+      if (session && session !== token) throw new Error('Session changed.');
       const url = cursor
         ? `${path}${path.includes('?') ? '&' : '?'}cursor=${encodeURIComponent(cursor)}`
         : path;
-      const page = await request(url, { session });
+      const page = await request(url, { session, signal });
       if (!Array.isArray(page?.items))
         throw new Error(`Invalid API response from ${path}: expected an items array.`);
       items.push(...page.items);
@@ -157,13 +194,42 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
 
   async function load() {
     const session = token;
-    try {
-      const resources = await Promise.all(publicPaths.map((path) => pages(path)));
-      publish({ ...toInventory(...resources), ready: true, error: '' });
-    } catch (error) {
-      publish({ error: error.message });
-    }
+    const failures = { ...snapshot.failures };
+    const loading = Object.fromEntries(resources.map((key) => [key, true]));
+    publish({ loading: { ...loading } });
+    await Promise.all(
+      publicPaths.map(async (path, i) => {
+        const key = resources[i];
+        try {
+          // Full inventory feeds the shelf diagram. Only administrators need all titles and loans.
+          const items = !session && i >= 3 ? (await request(path)).items : await pages(path);
+          if (!Array.isArray(items)) throw new Error('Expected a list.');
+          cache[i] = items;
+          delete failures[key];
+        } catch (error) {
+          failures[key] = error.message;
+        }
+        loading[key] = false;
+        publish({
+          ...toInventory(...cache),
+          ready: true,
+          loading: { ...loading },
+          failures: { ...failures },
+          error: Object.entries(failures)
+            .map(([name, msg]) => name + ': ' + msg)
+            .join(' '),
+        });
+      }),
+    );
     if (session && session === token) await loadAdmin(session);
+    publish({ revision: snapshot.revision + 1, holds: {} });
+  }
+
+  function page(path, params = {}, signal) {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params))
+      if (value != null && value !== '') query.set(key, value);
+    return request(path + (query.size ? '?' + query : ''), { signal });
   }
 
   function refresh() {
@@ -181,6 +247,7 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
   }
 
   function invalidate() {
+    publish({ invalidation: snapshot.invalidation + 1, holds: {} });
     dirty = true;
     return refresh();
   }
@@ -188,13 +255,16 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
   async function mutate(path, method, body, admin = false) {
     const session = admin ? token : undefined;
     if (admin && !session) throw new Error('Sign in as an administrator.');
+    if (admin && body) validateMetadata(body);
     try {
       const result = await request(path, { method, body, session });
       await invalidate();
       if (admin && token !== session) throw new Error('Session changed. Check the latest inventory.');
       return result;
     } catch (error) {
-      if (!error.status || [404, 409, 503].includes(error.status)) await invalidate();
+      if (!error.status || error.status >= 500 || [404, 409].includes(error.status)) await invalidate();
+      if (!error.status || error.status >= 500)
+        error.message += ' Verify the current state before retrying. The write may have succeeded.';
       // Preserve the exact proof for an explicit replay after an uncertain result.
       if (
         admin &&
@@ -218,6 +288,16 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     },
     getSnapshot: () => snapshot,
     refresh,
+    cataloguePage: (params, signal) => page('/books', params, signal),
+    copyPage: (params, signal) => page('/copies', params, signal),
+    historyPage: (params, signal) => page('/borrowings/history', params, signal),
+    bookDetail: (id, signal) => request(`/books/${pathId(id)}`, { signal }),
+    bookCopies: (id, signal) => pages(`/books/${pathId(id)}/copies`, undefined, signal),
+    copyDetail: (id, signal) => request(`/copies/${pathId(id)}`, { signal }),
+    caseDetail: (id, signal) => request(`/bookcases/${pathId(id)}`, { signal }),
+    sectionDetail: (id, signal) => request(`/sections/${pathId(id)}`, { signal }),
+    sectionCopies: (id, signal) => pages(`/sections/${pathId(id)}/copies`, undefined, signal),
+    loanDetail: (id, signal) => request(`/borrowings/${pathId(id)}`, { signal }),
     connect(Stream = globalThis.EventSource) {
       if (!Stream) return () => {};
       const stream = new Stream('/api/v1/events');
@@ -265,20 +345,49 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
       return mutate(`/weight-events/${pathId(eventId)}/select-copies`, 'POST', { copyIds });
     },
     async login({ email, access_code }) {
-      const response = await request('/admin/auth/login', {
-        method: 'POST',
-        body: { email: email.trim(), password: access_code },
-      });
-      if (typeof response?.accessToken !== 'string' || !response.accessToken) {
-        throw new Error('The API did not return an administrator access token.');
+      if (snapshot.loginAfter > Date.now()) throw new Error('Wait before signing in again.');
+      const attempt = ++generation;
+      let session;
+      try {
+        const response = await request('/admin/auth/login', {
+          method: 'POST',
+          body: { email: email.trim(), password: access_code },
+        });
+        session = response?.accessToken;
+        if (typeof session !== 'string' || !session) throw new Error('Missing administrator access token.');
+        if (attempt !== generation) throw new Error('Sign-in superseded.');
+        const profile = await request('/admin/me', { session });
+        const expiry = response.expiresAt
+          ? Date.parse(response.expiresAt)
+          : Date.now() + (response.expiresIn ?? 3600) * 1000;
+        if (attempt !== generation || !profile.isActive || !Number.isFinite(expiry) || expiry <= Date.now())
+          throw new Error('Session no longer valid. Sign in again.');
+        clearTimeout(expiryTimer);
+        privateReads.abort();
+        privateReads = new AbortController();
+        token = session;
+        expiryTimer = setTimeout(() => {
+          if (token === session) clearSession('Session expired. Sign in again.');
+        }, expiry - Date.now());
+        expiryTimer.unref?.();
+        publish({
+          ...adminData,
+          admin: true,
+          profile,
+          expiresAt: expiry,
+          loginAfter: 0,
+          sessionMessage: '',
+          holds: {},
+        });
+      } catch (error) {
+        if (attempt === generation && [429, 503].includes(error.status) && error.retryAfterSeconds)
+          publish({ loginAfter: Date.now() + error.retryAfterSeconds * 1000 });
+        if (session && session !== token)
+          await request('/admin/auth/logout', { method: 'POST', session }).catch(() => {});
+        throw error;
       }
-      const session = response.accessToken;
-      const profile = await request('/admin/me', { session });
-      if (!profile.isActive) throw new Error('Administrator account inactive.');
-      token = session;
-      publish({ ...adminData, admin: true, profile });
-      await activeRefresh;
-      await refresh();
+      await invalidate();
+      if (token !== session) throw new Error('Session expired. Sign in again.');
     },
     async signOut() {
       const session = token;
@@ -332,10 +441,23 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     pulse(id) {
       return mutate(`/admin/sections/${pathId(id)}/led`, 'POST', { state: 'on', durationMs: 10000 }, true);
     },
+    async sectionStatus(id, signal) {
+      const session = token;
+      if (!session) throw new Error('Sign in as an administrator.');
+      const version = snapshot.invalidation;
+      const result = await request(`/admin/sections/${pathId(id)}/reconciliation?inventoryLimit=1`, {
+        session,
+        signal,
+      });
+      if (session !== token || signal?.aborted || version !== snapshot.invalidation) return;
+      publish({ holds: { ...snapshot.holds, [id]: result.requiresReconciliation } });
+      return result;
+    },
     async preview(id) {
       const session = token;
       if (!session) throw new Error('Sign in as an administrator.');
       const path = `/admin/sections/${pathId(id)}/reconciliation`;
+      const version = snapshot.invalidation;
       const first = await request(path, { session });
       const inventory = [...first.inventoryPage.items];
       let cursor = first.inventoryPage.nextCursor;
@@ -356,7 +478,14 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
         inventory.length !== first.assignedCopyCount
       )
         throw new Error('Incomplete inventory. Refresh the preview.');
+      if (version !== snapshot.invalidation) throw new Error('Section changed. Refresh the preview.');
+      publish({ holds: { ...snapshot.holds, [id]: first.requiresReconciliation } });
       return { ...first, inventory };
+    },
+    async verifyPreview(previous) {
+      const current = await this.preview(previous.sectionId);
+      if (evidenceKey(previous) !== evidenceKey(current))
+        throw new Error('Evidence changed. Review the latest snapshot again.');
     },
     reconcile(id, proof) {
       return mutate(`/admin/sections/${pathId(id)}/reconciliation`, 'POST', proof, true);
@@ -374,12 +503,44 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
       const { book_id, section_id, title, author, isbn } = values;
       const details = { title: title.trim(), author: author.trim(), isbn: isbn.trim() || null };
       if (!details.title || !details.author) throw new Error('Enter a title and an author.');
-      if (values.updateMetadata) await mutate(`/books/${pathId(book_id)}`, 'PATCH', details, true);
-      if (values.moveCopy) await mutate(`/copies/${pathId(id)}`, 'PATCH', { sectionId: section_id }, true);
+      const patch = Object.fromEntries(
+        Object.entries(details).filter(
+          ([field, value]) => value !== (values.originalMetadata?.[field] || null),
+        ),
+      );
+      const updateMetadata = Object.keys(patch).length > 0;
+      if (updateMetadata) await mutate(`/books/${pathId(book_id)}`, 'PATCH', patch, true);
+      if (values.moveCopy) {
+        try {
+          await mutate(`/copies/${pathId(id)}`, 'PATCH', { sectionId: section_id }, true);
+        } catch (error) {
+          if (updateMetadata) {
+            error.metadataSaved = true;
+            error.message = 'Title details saved. The move was not confirmed. ' + error.message;
+          }
+          throw error;
+        }
+      }
       return id;
     },
     archiveCopy(id, reason) {
       return mutate(`/copies/${pathId(id)}/archive`, 'POST', { reason: reason.trim() }, true);
+    },
+    async registerVerified(sectionId, book, key) {
+      const session = token;
+      await activeRefresh;
+      if (!session || session !== token) throw new Error('Session changed.');
+      await refresh();
+      const context = registrationContext(snapshot, sectionId);
+      if (
+        !session ||
+        session !== token ||
+        !context.valid ||
+        context.key !== key ||
+        (book.bookId && !snapshot.catalogue.some((item) => item.bookId === book.bookId))
+      )
+        throw new Error('Section, title or inventory changed. Verify the current selection again.');
+      return this.startRegistration(sectionId, book);
     },
     startRegistration(sectionId, book) {
       if (book.physicalInventoryConfirmed !== true) throw new Error('Verify the physical inventory first.');

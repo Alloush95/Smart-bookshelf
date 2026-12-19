@@ -1,4 +1,6 @@
 import { api, demoMode } from './api.js';
+import { usePage, CopyFilters, Detail } from './Browse.jsx';
+import { toInventory } from './backendInventory.js';
 import { Fragment, useState } from 'react';
 import {
   AVAILABLE,
@@ -44,7 +46,7 @@ export function Status({ status, children }) {
 
 export function BookCollection({
   books,
-  catalogue = [],
+  state,
   sections,
   selection,
   selectBook,
@@ -56,20 +58,41 @@ export function BookCollection({
   notice,
 }) {
   const term = query.trim().toLowerCase();
-  const withoutCopies = catalogue.filter(
-    (book) =>
-      filter === 'all' &&
-      book.availability.activeCopies === 0 &&
-      [book.title, book.author, book.isbn].some((value) => value?.toLowerCase().includes(term)),
+  const [sectionId, setSection] = useState('');
+  const [bookId, setBook] = useState('');
+  const status = filter === 'all' ? '' : filter;
+  const byTitle = Boolean(term || !(status || sectionId || bookId));
+  const page = usePage(
+    byTitle ? api.cataloguePage : api.copyPage,
+    byTitle ? { q: query.trim() } : { sectionId, bookId, status },
+    state.revision,
+    state.invalidation,
+    !demoMode,
+    [sectionId, bookId, status].join(':'),
   );
-  const matches = books.filter(
-    (book) =>
-      (filter === 'all' || book.status === filter) &&
-      [book.title, book.author, book.isbn, locationLabel(book.location)].some((value) =>
-        value.toLowerCase().includes(term),
-      ),
-  );
-
+  const titles = byTitle ? page.items : [];
+  const titleIds = new Set(titles.map((book) => book.bookId));
+  const withoutCopies =
+    !demoMode && !sectionId && !status && !bookId
+      ? titles.filter((book) => book.availability.activeCopies === 0)
+      : [];
+  const matches = demoMode
+    ? books.filter(
+        (book) =>
+          (!status || book.status === status) &&
+          [book.title, book.author, book.isbn, locationLabel(book.location)].some((value) =>
+            value.toLowerCase().includes(term),
+          ),
+      )
+    : byTitle
+      ? (state.failures?.copies ? [] : books).filter(
+          (book) =>
+            titleIds.has(book.book_id) &&
+            (!status || book.status === status) &&
+            (!sectionId || book.location?.section_id === sectionId) &&
+            (!bookId || book.book_id === bookId),
+        )
+      : toInventory(page.items, [], [], [], []).books;
   return (
     <section className="card">
       <div className="sectionhead">
@@ -99,6 +122,7 @@ export function BookCollection({
           ))}
         </select>
       </div>
+      {!demoMode && <CopyFilters {...{ state, sectionId, setSection, bookId, setBook }} />}
       {(locating || notice) && (
         <p className="notice" role="status">
           {locating ? 'Sending locate command…' : notice}
@@ -120,6 +144,9 @@ export function BookCollection({
                 {book.author} · {locationLabel(book.location)} · {book.weight_g} g
               </div>
               <Status status={book.status} />
+              {!demoMode && (
+                <Detail kind="copy" id={book.copy_id} revision={state.revision} label="Book and copies" />
+              )}
               {sections.find((section) => section.id === book.location?.section_id)?.review && (
                 <span className="warning"> · Section unresolved</span>
               )}
@@ -136,17 +163,106 @@ export function BookCollection({
           </div>
         ))}
         {withoutCopies.map((book) => (
-          <p key={book.bookId}>
+          <div key={book.bookId}>
             {book.title} · {book.author} · No active copies
-          </p>
+            <Detail kind="book" id={book.bookId} revision={state.revision} />
+          </div>
         ))}
-        {!matches.length && !withoutCopies.length && <div className="nothing">No matching books.</div>}
+        {byTitle &&
+          !demoMode &&
+          state.failures?.copies &&
+          titles
+            .filter((book) => book.availability.activeCopies > 0)
+            .map((book) => (
+              <div key={book.bookId}>
+                {book.title} · {book.author} · {book.availability.availableCopies} available
+                <Detail kind="book" id={book.bookId} revision={state.revision} />
+              </div>
+            ))}
+        {!matches.length &&
+          !withoutCopies.length &&
+          !state.failures?.copies &&
+          !page.loading &&
+          !page.error && <div className="nothing">No matches on this page.</div>}
+        {demoMode && !matches.length && <div className="nothing">No matching books.</div>}
       </div>
+      {!demoMode && page.controls}
     </section>
   );
 }
 
-export function LoanTable({ loans }) {
+export function History({ state }) {
+  const [params, setParams] = useState({});
+  const [error, setError] = useState('');
+  const page = usePage(api.historyPage, params, state.revision, state.invalidation);
+  const loans = page.items
+    .map((item) => ({
+      id: item.borrowingId,
+      copy_id: item.copyId,
+      title: item.book.title,
+      borrower_name: item.borrowerName,
+      removed_at: item.removedAt,
+      returned_at: item.returnedAt,
+      lifecycle: item.lifecycleStatus,
+      location: state.books.find((copy) => copy.copy_id === item.copyId)?.location,
+    }))
+    .reverse();
+  return (
+    <>
+      <form
+        className="browse-filters"
+        onReset={() => {
+          setParams({});
+          setError('');
+        }}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const fields = new FormData(event.currentTarget);
+          const copyId = fields.get('copyId').trim();
+          const from = fields.get('from') && new Date(fields.get('from')).toISOString();
+          const to = fields.get('to') && new Date(fields.get('to')).toISOString();
+          if (from && to && from >= to) {
+            setError('The end must be later than the start.');
+            return;
+          }
+          setError('');
+          setParams({ copyId, from, to });
+        }}
+      >
+        <label>
+          Copy ID
+          <input name="copyId" list="copy-list" placeholder="All copies" />
+        </label>
+        <datalist id="copy-list">
+          {state.books.map((copy) => (
+            <option key={copy.copy_id} value={copy.copy_id}>
+              {copy.title}
+            </option>
+          ))}
+        </datalist>
+        <label>
+          From (local)
+          <input name="from" type="datetime-local" />
+        </label>
+        <label>
+          Before (local)
+          <input name="to" type="datetime-local" />
+        </label>
+        <button className="secondary">Filter loans</button>
+        <button type="reset" className="secondary">
+          Clear
+        </button>
+      </form>
+      {error && <p role="alert">{error}</p>}
+      {!page.loading &&
+        !page.error &&
+        (loans.length ? <LoanTable loans={loans} revision={state.revision} /> : <p>No matching loans.</p>)}
+      {page.controls}
+    </>
+  );
+}
+
+export function LoanTable({ loans, revision }) {
   if (!loans.length) {
     return (
       <div className="nothing">
@@ -175,6 +291,7 @@ export function LoanTable({ loans }) {
                 <span className="tiny">
                   #{loan.copy_id} · {locationLabel(loan.location)}
                 </span>
+                {!demoMode && <Detail kind="loan" id={loan.id} revision={revision} label="Loan details" />}
               </td>
               <td>{loan.borrower_name || 'Not provided'}</td>
               <td>{formatDate(loan.removed_at)}</td>
@@ -529,8 +646,16 @@ export function SectionDetail({ state, section, selectedCopy, detailRef }) {
             {selected && ` · Selected: ${selected.title}`}
           </p>
         </div>
-        <Status status={section.review ? PENDING : AVAILABLE}>
-          {section.review ? 'Needs review' : 'Monitoring'}
+        <Status status={section.review || state.holds?.[section.id] ? PENDING : AVAILABLE}>
+          {state.holds?.[section.id] === true
+            ? 'On hold'
+            : section.review
+              ? 'Needs review'
+              : demoMode
+                ? 'Monitoring'
+                : state.holds?.[section.id] === false
+                  ? 'No hold'
+                  : 'Assigned inventory'}
         </Status>
       </div>
       <div className="readings">
@@ -547,6 +672,14 @@ export function SectionDetail({ state, section, selectedCopy, detailRef }) {
           </div>
         ))}
       </div>
+      {!demoMode && (
+        <Detail
+          kind="section"
+          id={section.id}
+          revision={state.revision}
+          label="Bookcase, devices and assigned copies"
+        />
+      )}
       <div className="section-summary">
         Expected inventory: {available.reduce((total, book) => total + book.weight_g, 0)} g · LED{' '}
         {ledLabel(section.led_on)} · {books.length} assigned copies

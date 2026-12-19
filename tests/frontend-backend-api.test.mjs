@@ -200,9 +200,10 @@ test('uses the protected measured registration lifecycle without sending a weigh
     title: 'New title',
     author: 'Author',
     isbn: '',
-    updateMetadata: true,
+    originalMetadata: { title: 'Old', author: 'Author', isbn: '' },
     moveCopy: true,
   });
+  assert.deepEqual(calls.find(({ key }) => key === 'PATCH /books/book-uuid').body, { title: 'New title' });
   assert.deepEqual(calls.find(({ key }) => key === 'PATCH /copies/copy-uuid').body, {
     sectionId: 'section-b-uuid',
   });
@@ -417,4 +418,178 @@ test('retired device pages retain filters and never fill active assignments', as
   );
   await api.signOut();
   assert.deepEqual(api.getSnapshot().retiredDevices, []);
+});
+
+import { registrationContext, validateMetadata, issueText } from '../software/frontend/src/contract.js';
+
+const credentials = { email: 'admin@example.invalid', access_code: 'fixture' };
+test('one unavailable resource leaves the live collections usable and recovers independently', async () => {
+  const { api, routes } = fixture();
+  routes.set('GET /borrowings/history', () =>
+    Response.json({ error: { code: 'SERVICE_UNAVAILABLE' } }, { status: 503 }),
+  );
+  await api.refresh();
+  const view = api.getSnapshot();
+  assert.ok(view.ready);
+  assert.equal(view.books.length, 1);
+  assert.equal(view.sections.length, 1);
+  assert.equal(view.pending.length, 1);
+  assert.deepEqual(Object.keys(view.failures), ['history']);
+  routes.set('GET /borrowings/history', () => items([loan]));
+  await api.refresh();
+  assert.equal(api.getSnapshot().borrowings.length, 1);
+  assert.deepEqual(api.getSnapshot().failures, {});
+});
+
+test('logout stops protected pagination even when a transport ignores abort', async () => {
+  const { api, routes, calls } = fixture();
+  await api.login(credentials);
+  let resolvePage, started;
+  const waiting = new Promise((resolve) => (started = resolve));
+  routes.set(
+    'GET /admin/weight-events',
+    () =>
+      new Promise((resolve) => {
+        resolvePage = resolve;
+        started();
+      }),
+  );
+  routes.set('POST /admin/auth/logout', noContent);
+  const reading = api.refresh();
+  await waiting;
+  await api.signOut();
+  resolvePage(items([candidate], 'next'));
+  await reading;
+  assert.ok(!calls.some((call) => call.key.includes('weight-events?cursor=')));
+  assert.deepEqual(api.getSnapshot().events, []);
+});
+
+test('expiry clears private state and a superseded login cannot restore it', async () => {
+  const { api, routes } = fixture();
+  routes.set('POST /admin/auth/login', () =>
+    Response.json({ accessToken: 'fixture', expiresAt: new Date(Date.now() + 60).toISOString() }),
+  );
+  await api.login(credentials);
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.equal(api.getSnapshot().admin, false);
+  assert.equal(api.getSnapshot().profile, null);
+  assert.deepEqual(api.getSnapshot().devices, []);
+  const pending = api.login(credentials);
+  await api.signOut();
+  await assert.rejects(pending, /superseded/);
+  assert.equal(api.getSnapshot().admin, false);
+});
+
+test('login honors a valid Retry-After across repeated attempts', async () => {
+  for (const status of [429, 503]) {
+    const { api, routes, calls } = fixture();
+    routes.set('POST /admin/auth/login', () =>
+      Response.json({ error: { code: 'LOGIN_RATE_LIMITED' } }, { status, headers: { 'Retry-After': '60' } }),
+    );
+    await assert.rejects(api.login(credentials), /60 seconds/);
+    await assert.rejects(api.login(credentials), /Wait/);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('registration confirmation is invalid when a section leaves the offered list', async () => {
+  const { api, routes, calls } = fixture();
+  routes.set('GET /borrowings/pending', () => items([]));
+  routes.set('GET /admin/devices?lifecycle=all', () =>
+    items([
+      { deviceId: 'sensor', type: 'weight_sensor', sectionId: copy.sectionId, effectiveStatus: 'online' },
+    ]),
+  );
+  await api.login(credentials);
+  const context = registrationContext(api.getSnapshot(), copy.sectionId);
+  assert.ok(context.valid);
+  routes.set('GET /borrowings/pending', () => items([candidate]));
+  await assert.rejects(
+    api.registerVerified(
+      copy.sectionId,
+      { bookId: copy.bookId, physicalInventoryConfirmed: true },
+      context.key,
+    ),
+    /changed/,
+  );
+  assert.equal(registrationContext(api.getSnapshot(), copy.sectionId).valid, false);
+  assert.ok(!calls.some((call) => call.key.endsWith('/registrations')));
+});
+
+test('stale preview cannot be reused when the latest reading changes', async () => {
+  const { api, routes } = fixture();
+  await api.login(credentials);
+  let readingId = 'one';
+  routes.set('GET /admin/sections/test/reconciliation', () =>
+    Response.json({
+      sectionId: 'test',
+      assignedCopyCount: 0,
+      requiresReconciliation: true,
+      reading: { readingId },
+      inventoryPage: { items: [], nextCursor: null },
+    }),
+  );
+  const preview = await api.preview('test');
+  assert.equal(api.getSnapshot().holds.test, true);
+  await api.verifyPreview(preview);
+  readingId = 'two';
+  await assert.rejects(api.verifyPreview(preview), /Evidence changed/);
+});
+
+test('Unicode metadata limits and structured error fields match the contract', () => {
+  validateMetadata({
+    title: '📖'.repeat(300),
+    author: 'a'.repeat(200),
+    isbn: 'i'.repeat(32),
+    name: 'n'.repeat(120),
+  });
+  for (const [key, n] of Object.entries({ title: 300, author: 200, isbn: 32, name: 120, location: 240 })) {
+    assert.throws(() => validateMetadata({ [key]: 'a'.repeat(n + 1) }), new RegExp(key));
+  }
+  assert.throws(() => validateMetadata({ title: 'a\u202eb' }));
+  assert.match(issueText([{ field: 'isbn', issue: 'invalid' }]), /isbn: invalid/);
+  assert.match(
+    issueText({ proposedMaxWeightGrams: '300.125', reservedWeightGrams: '500' }),
+    /Proposed: 300.125 g.*Reserved: 500 g/,
+  );
+});
+
+test('a failed move explicitly reports already committed metadata', async () => {
+  const { api, routes } = fixture();
+  await api.login(credentials);
+  routes.set('PATCH /books/b', () => Response.json({ bookId: 'b' }));
+  routes.set('PATCH /copies/c', () =>
+    Response.json({ error: { code: 'COPY_CORRECTION_CONFLICT' } }, { status: 409 }),
+  );
+  await assert.rejects(
+    api.saveCopy('c', {
+      book_id: 'b',
+      section_id: 's',
+      title: 'New',
+      author: 'A',
+      isbn: '',
+      originalMetadata: { title: 'Old', author: 'A', isbn: '' },
+      moveCopy: true,
+    }),
+    (error) => error.metadataSaved && /Title details saved/.test(error.message),
+  );
+});
+
+test('server filters preserve encoded query, cursor and UTC boundaries without admin credentials', async () => {
+  const { api, routes, calls } = fixture();
+  await api.login(credentials);
+  const paths = [
+    'GET /books?q=A%26B&limit=20&cursor=a%2Fb',
+    'GET /copies?sectionId=s&bookId=b&status=available',
+    'GET /borrowings/history?copyId=c&from=2026-01-01T00%3A00%3A00Z&to=2026-02-01T00%3A00%3A00Z',
+  ];
+  paths.forEach((path) => routes.set(path, () => items([])));
+  await api.cataloguePage({ q: 'A&B', limit: 20, cursor: 'a/b' });
+  await api.copyPage({ sectionId: 's', bookId: 'b', status: 'available' });
+  await api.historyPage({ copyId: 'c', from: '2026-01-01T00:00:00Z', to: '2026-02-01T00:00:00Z' });
+  assert.deepEqual(
+    calls.slice(-3).map((c) => c.key),
+    paths,
+  );
+  assert.ok(calls.slice(-3).every((c) => !c.headers.Authorization));
 });

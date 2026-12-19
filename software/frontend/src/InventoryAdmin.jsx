@@ -9,7 +9,12 @@ export function TitleEditor({ catalogue, run, busy }) {
       <summary>Create or edit a catalogue title</summary>
       <label className="field">
         Catalogue title
-        <select value={book?.bookId ?? ''} onChange={(event) => setId(event.target.value)}>
+        <select value={id} onChange={(event) => setId(event.target.value)}>
+          {id && !book && (
+            <option value={id} disabled>
+              Choose a current title
+            </option>
+          )}
           <option value="">New title without a physical copy</option>
           {catalogue.map((item) => (
             <option key={item.bookId} value={item.bookId}>
@@ -22,6 +27,7 @@ export function TitleEditor({ catalogue, run, busy }) {
         key={book?.bookId ?? 'new'}
         onSubmit={async (event) => {
           event.preventDefault();
+          if (id && !book) return;
           const form = event.currentTarget;
           const fields = new FormData(form);
           const metadata = {};
@@ -38,17 +44,17 @@ export function TitleEditor({ catalogue, run, busy }) {
       >
         <label className="field">
           Title
-          <input name="title" defaultValue={book?.title} maxLength={300} required />
+          <input name="title" defaultValue={book?.title} placeholder="Up to 300 characters" required />
         </label>
         <label className="field">
           Author
-          <input name="author" defaultValue={book?.author} maxLength={200} required />
+          <input name="author" defaultValue={book?.author} placeholder="Up to 200 characters" required />
         </label>
         <label className="field">
           ISBN (optional)
-          <input name="isbn" defaultValue={book?.isbn ?? ''} maxLength={32} />
+          <input name="isbn" defaultValue={book?.isbn ?? ''} placeholder="Up to 32 characters" />
         </label>
-        <button className="secondary" disabled={busy}>
+        <button className="secondary" disabled={busy || Boolean(id && !book)}>
           {book ? 'Save for all copies' : 'Create title'}
         </button>
       </form>

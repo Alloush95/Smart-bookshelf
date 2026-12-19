@@ -8,7 +8,14 @@ import {
   MeasuredRegistrationDialog,
   registrationSections,
 } from './Admin.jsx';
-import { BookCollection, LoanTable, PendingWeightEvents, SectionDetail, ShelfPreview } from './Library.jsx';
+import {
+  BookCollection,
+  History,
+  LoanTable,
+  PendingWeightEvents,
+  SectionDetail,
+  ShelfPreview,
+} from './Library.jsx';
 import { AVAILABLE } from './bookshelf.js';
 import './styles.css';
 
@@ -65,6 +72,7 @@ export default function App() {
   }, [adminPage, focusTarget]);
 
   function navigate(nextPage) {
+    if (!demoMode) api.refresh();
     setPage(nextPage);
     window.scrollTo(0, 0);
   }
@@ -99,12 +107,7 @@ export default function App() {
 
   const stats = [
     ['Available', state.books.filter((book) => book.status === AVAILABLE).length],
-    [
-      'Named loans',
-      state.borrowings.filter(
-        (loan) => !loan.returned_at && loan.borrower_name && loan.lifecycle !== 'cancelled',
-      ).length,
-    ],
+    ['Named loans', state.books.filter((book) => book.status === 'borrowed').length],
     ['Awaiting borrower name', state.pending.length],
     [
       'Weight events to review',
@@ -181,10 +184,20 @@ export default function App() {
         )}
       </nav>
       <main>
+        {state.sessionMessage && <p role="alert">{state.sessionMessage}</p>}
         {sessionNotice && <p role="status">{sessionNotice}</p>}
+        {state.loading && Object.values(state.loading).some(Boolean) && state.ready && (
+          <small role="status">
+            Updating{' '}
+            {Object.keys(state.loading)
+              .filter((key) => state.loading[key])
+              .join(', ')}
+            …
+          </small>
+        )}
         {state.error && (
           <div className="warnbox" role="status">
-            {state.ready && 'Showing the last successful update. '}
+            {'Some data may be unavailable or out of date. '}
             {state.error}{' '}
             <button type="button" className="secondary rowbtn" onClick={() => api.refresh()}>
               Retry
@@ -248,7 +261,11 @@ export default function App() {
               {stats.map(([label, total]) => (
                 <div className="stat" key={label}>
                   <span>{label}</span>
-                  <b>{total}</b>
+                  <b>
+                    {state.failures?.[label === 'Available' || label === 'Named loans' ? 'copies' : 'pending']
+                      ? '—'
+                      : total}
+                  </b>
                 </div>
               ))}
             </div>
@@ -273,7 +290,7 @@ export default function App() {
               <div>
                 <BookCollection
                   books={state.books}
-                  catalogue={state.catalogue}
+                  state={state}
                   sections={state.sections}
                   selection={selection.copyId}
                   selectBook={selectBook}
@@ -293,7 +310,7 @@ export default function App() {
                     Confirmed loans and unconfirmed removals are visible to everyone.
                     {demoMode && ' Use fictional names in the demo.'}
                   </p>
-                  <LoanTable loans={state.borrowings} />
+                  {demoMode ? <LoanTable loans={state.borrowings} /> : <History state={state} />}
                 </section>
               </div>
               <div>
@@ -324,6 +341,7 @@ export default function App() {
         <LoginDialog
           onClose={() => setDialog(null)}
           onLogin={() => {
+            setSessionNotice('');
             setDialog(null);
             navigate('admin');
           }}

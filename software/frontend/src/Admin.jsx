@@ -1,3 +1,4 @@
+import { registrationContext } from './contract.js';
 import { TitleEditor, HierarchyActions } from './InventoryAdmin.jsx';
 import { SectionAdmin } from './SectionAdmin.jsx';
 import { api, demoMode } from './api.js';
@@ -99,7 +100,12 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
           >
             <label className="field">
               Bookcase name
-              <input name="name" required maxLength={60} placeholder="e.g. Bookcase B" />
+              <input
+                name="name"
+                required
+                maxLength={demoMode ? 60 : undefined}
+                placeholder="e.g. Bookcase B"
+              />
             </label>
             <button className="secondary" disabled={busy}>
               + Add bookcase
@@ -117,7 +123,13 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
             >
               <label className="field">
                 Bookcase name
-                <input key={bookcase.name} name="name" defaultValue={bookcase.name} required maxLength={60} />
+                <input
+                  key={bookcase.name}
+                  name="name"
+                  defaultValue={bookcase.name}
+                  required
+                  maxLength={demoMode ? 60 : undefined}
+                />
               </label>
               <div className="actions">
                 <button className="secondary" disabled={busy}>
@@ -272,7 +284,17 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
                       <td>{expected} g</td>
                       <td>{section.led_on == null ? '—' : section.led_on ? 'ON' : 'OFF'}</td>
                       <td>{books.length}</td>
-                      <td>{section.review ? 'Review required' : 'Monitoring'}</td>
+                      <td>
+                        {demoMode ? (
+                          section.review ? (
+                            'Review required'
+                          ) : (
+                            'Monitoring'
+                          )
+                        ) : (
+                          <SectionStatus section={section} state={state} />
+                        )}
+                      </td>
                     </tr>
                   );
                 })}
@@ -282,7 +304,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
         </section>
         <section className="card">
           <h2>All borrowing records</h2>
-          <LoanTable loans={state.borrowings} />
+          <LoanTable loans={state.borrowings} revision={state.revision} />
         </section>
         <Activity events={state.events} />
       </div>
@@ -323,6 +345,14 @@ export function LoginDialog({ onClose, onLogin }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const [wait, setWait] = useState(0);
+  useEffect(() => {
+    if (demoMode) return;
+    const update = () => setWait(Math.max(0, Math.ceil((api.getSnapshot().loginAfter - Date.now()) / 1000)));
+    update();
+    const timer = setInterval(update, 500);
+    return () => clearInterval(timer);
+  }, []);
   return (
     <Modal title="Administrator login" onClose={() => !busy && onClose()}>
       <form
@@ -371,7 +401,7 @@ export function LoginDialog({ onClose, onLogin }) {
           <input
             type="email"
             required
-            maxLength={120}
+            maxLength={254}
             value={email}
             onChange={(event) => setEmail(event.target.value)}
             placeholder={demoMode ? 'admin@example.test' : undefined}
@@ -393,8 +423,8 @@ export function LoginDialog({ onClose, onLogin }) {
           {error}
         </div>
         <div className="dialog-actions">
-          <button className="primary" disabled={busy}>
-            Admin sign in
+          <button className="primary" disabled={busy || wait > 0}>
+            {wait ? `Try again in ${wait}s` : 'Admin sign in'}
           </button>
         </div>
       </form>
@@ -419,6 +449,7 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
   const [sectionId, setSectionId] = useState(
     sections.find((section) => section.id === preferred)?.id ?? sections[0]?.id,
   );
+  const [savedMetadata, setSavedMetadata] = useState(null);
   const [total, setTotal] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -451,7 +482,7 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
               author,
               isbn,
               book_id: copy?.book_id,
-              updateMetadata: copy && (title !== copy.title || author !== copy.author || isbn !== copy.isbn),
+              originalMetadata: savedMetadata ?? copy,
               moveCopy: copy && sectionId !== copy.location?.section_id,
               section_id: sectionId,
               weight_g: Number(fields.get('weight')),
@@ -459,6 +490,10 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
             });
             onSave(sectionId, id);
           } catch (failure) {
+            if (failure.metadataSaved)
+              setSavedMetadata(
+                Object.fromEntries(['title', 'author', 'isbn'].map((key) => [key, fields.get(key).trim()])),
+              );
             setError(failure.message);
           } finally {
             setBusy(false);
@@ -476,15 +511,32 @@ export function RegistrationDialog({ state, copy, selectedSection, onClose, onSa
         </p>
         <label className="field">
           Title
-          <input name="title" required maxLength={100} defaultValue={copy?.title} />
+          <input
+            name="title"
+            required
+            maxLength={demoMode ? 100 : undefined}
+            placeholder="Up to 300 characters"
+            defaultValue={copy?.title}
+          />
         </label>
         <label className="field">
           Author
-          <input name="author" required maxLength={100} defaultValue={copy?.author} />
+          <input
+            name="author"
+            required
+            maxLength={demoMode ? 100 : undefined}
+            placeholder="Up to 200 characters"
+            defaultValue={copy?.author}
+          />
         </label>
         <label className="field">
           ISBN (optional)
-          <input name="isbn" maxLength={30} defaultValue={copy?.isbn} />
+          <input
+            name="isbn"
+            maxLength={demoMode ? 30 : undefined}
+            placeholder="Up to 32 characters"
+            defaultValue={copy?.isbn}
+          />
         </label>
         <label className="field">
           Assigned section
@@ -574,9 +626,9 @@ export function MeasuredRegistrationDialog({
   const [destination, setDestination] = useState(
     sections.find((section) => section.id === selectedSection)?.id ?? sections[0]?.id,
   );
-  const sensor = state.devices.find(
-    (device) => device.type === 'weight_sensor' && device.section_id === destination,
-  );
+  const context = registrationContext(state, destination);
+  const { sensor } = context;
+  const bookMissing = bookId && !catalog.some((item) => item.bookId === bookId);
   const step = {
     awaiting_baseline: [
       'capture_before',
@@ -639,6 +691,15 @@ export function MeasuredRegistrationDialog({
           onSubmit={(event) => {
             event.preventDefault();
             const fields = new FormData(event.currentTarget);
+            if (
+              !context.valid ||
+              fields.get('section') !== destination ||
+              bookMissing ||
+              !fields.has('verified')
+            ) {
+              setError('Choose an available section and verify its inventory again.');
+              return;
+            }
             const title = fields.get('title')?.trim();
             const author = fields.get('author')?.trim();
             if (!bookId && (!title || !author)) {
@@ -649,10 +710,14 @@ export function MeasuredRegistrationDialog({
             run(async () => {
               try {
                 setRegistration(
-                  await api.startRegistration(fields.get('section'), {
-                    ...book,
-                    physicalInventoryConfirmed: fields.has('verified'),
-                  }),
+                  await api.registerVerified(
+                    destination,
+                    {
+                      ...book,
+                      physicalInventoryConfirmed: true,
+                    },
+                    context.key,
+                  ),
                 );
               } catch (failure) {
                 if (failure.code !== 'REGISTRATION_ACTIVE' || !failure.details?.registrationId) throw failure;
@@ -679,9 +744,14 @@ export function MeasuredRegistrationDialog({
             <select
               name="section"
               required
-              value={destination ?? ''}
+              value={context.section ? destination : ''}
               onChange={(event) => setDestination(event.target.value)}
             >
+              {!context.section && (
+                <option value="" disabled>
+                  Choose an available section
+                </option>
+              )}
               {sections.map((section) => (
                 <option key={section.id} value={section.id}>
                   {locationLabel(sectionLocation(state, section))}
@@ -691,7 +761,15 @@ export function MeasuredRegistrationDialog({
           </label>
           <label className="field">
             Book
-            <select value={bookId} onChange={(event) => setBookId(event.target.value)}>
+            <select
+              value={bookMissing ? 'missing' : bookId}
+              onChange={(event) => setBookId(event.target.value)}
+            >
+              {bookMissing && (
+                <option value="missing" disabled>
+                  Choose a current title
+                </option>
+              )}
               <option value="">New title</option>
               {catalog.map((book) => (
                 <option key={book.bookId} value={book.bookId}>
@@ -704,46 +782,49 @@ export function MeasuredRegistrationDialog({
             <>
               <label className="field">
                 Title
-                <input name="title" required maxLength={100} />
+                <input
+                  name="title"
+                  required
+                  maxLength={demoMode ? 100 : undefined}
+                  placeholder="Up to 300 characters"
+                />
               </label>
               <label className="field">
                 Author
-                <input name="author" required maxLength={100} />
+                <input
+                  name="author"
+                  required
+                  maxLength={demoMode ? 100 : undefined}
+                  placeholder="Up to 200 characters"
+                />
               </label>
               <label className="field">
                 ISBN (optional)
-                <input name="isbn" maxLength={30} />
+                <input name="isbn" maxLength={demoMode ? 30 : undefined} placeholder="Up to 32 characters" />
               </label>
             </>
           )}
-          <p>Weight sensor: {sensor?.status ?? 'not assigned'}</p>
+          {!context.valid && (
+            <p role="status">Select a current section with an online sensor and verified data.</p>
+          )}
+          <p>Weight sensor: {context.section ? (sensor?.status ?? 'not assigned') : '—'}</p>
           <ul>
-            {state.books
-              .filter((copy) => copy.location?.section_id === destination)
-              .map((copy) => (
+            {context.section &&
+              context.copies.map((copy) => (
                 <li key={copy.copy_id}>
                   {copy.title} · {copy.copy_id} · {copy.status}
                 </li>
               ))}
           </ul>
-          <label
-            key={
-              destination +
-              JSON.stringify(
-                state.books
-                  .filter((copy) => copy.location?.section_id === destination)
-                  .map((copy) => [copy.copy_id, copy.status]),
-              )
-            }
-          >
-            <input type="checkbox" name="verified" required /> I checked the physical inventory against these
-            records.
+          <label key={context.key + bookId}>
+            <input type="checkbox" name="verified" required disabled={!context.valid} /> I checked the
+            physical inventory against these records.
           </label>
           <div className="dialog-actions">
             <button
               type="submit"
               className="primary"
-              disabled={busy || !sections.length || sensor?.status !== 'online'}
+              disabled={busy || !context.valid || Boolean(bookMissing)}
             >
               Start registration
             </button>
@@ -836,5 +917,35 @@ export function MeasuredRegistrationDialog({
         </p>
       )}
     </Modal>
+  );
+}
+
+function SectionStatus({ section, state }) {
+  const held = state.holds?.[section.id];
+  const [failed, setFailed] = useState(false);
+  return (
+    <>
+      {held === true
+        ? 'On hold'
+        : section.review
+          ? 'Review required'
+          : held === false
+            ? 'No hold'
+            : 'Not checked'}
+      <button
+        className="secondary rowbtn"
+        onClick={async () => {
+          try {
+            await api.sectionStatus(section.id);
+            setFailed(false);
+          } catch {
+            setFailed(true);
+          }
+        }}
+      >
+        Check hold
+      </button>
+      {failed && <span role="alert">Status unavailable</span>}
+    </>
   );
 }
