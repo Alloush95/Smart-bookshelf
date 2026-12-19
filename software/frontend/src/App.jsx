@@ -13,6 +13,7 @@ import {
   History,
   LoanTable,
   PendingWeightEvents,
+  PendingLoans,
   SectionDetail,
   ShelfPreview,
 } from './Library.jsx';
@@ -270,20 +271,7 @@ export default function App() {
               ))}
             </div>
             {state.pending.length > 0 && (
-              <div className="warnbox pending-alert" role="status">
-                <b>Borrower name required</b>
-                <span>{state.pending.map((loan) => loan.title).join(', ')}</span>
-                <button
-                  className="secondary rowbtn"
-                  onClick={() => {
-                    const loan = state.pending[0];
-                    setSelection({ sectionId: loan.location?.section_id, copyId: loan.copy_id });
-                    setFocusTarget('detail');
-                  }}
-                >
-                  Confirm a loan
-                </button>
-              </div>
+              <PendingLoans loans={state.pending} selectedCopy={selection.copyId} />
             )}
             {state.weightEvents?.length > 0 && <PendingWeightEvents events={state.weightEvents} />}
             <div className="layout">

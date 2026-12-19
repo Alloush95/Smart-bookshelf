@@ -28,6 +28,29 @@ function toBorrowing(item, copies) {
 
 export function toInventory(copies, bookcases, pending, history, catalogue) {
   const copyById = new Map(copies.map((copy) => [copy.copyId, copy]));
+  // The hierarchy already includes every active assignment. Enrich it with the
+  // current detail page without fetching every copy just to draw the shelves.
+  const sections = bookcases.flatMap((b) => b.shelves.flatMap((s) => s.sections));
+  if (sections.length && sections.every((section) => Array.isArray(section.copies))) {
+    copies = bookcases.flatMap((b) =>
+      b.shelves.flatMap((s) =>
+        s.sections.flatMap((section) =>
+          section.copies.map((summary) => {
+            const detail = copyById.get(summary.copyId);
+            return {
+              ...summary,
+              sectionId: section.sectionId,
+              registeredWeight: detail?.registeredWeight,
+              book: { ...detail?.book, title: summary.title },
+              section: { bookcaseName: b.name, shelfNumber: s.shelfNumber, side: section.side },
+            };
+          }),
+        ),
+      ),
+    );
+    copyById.clear();
+    for (const copy of copies) copyById.set(copy.copyId, copy);
+  }
   const weightEvents = pending.filter((item) => item.type === 'weight_event');
   const reviewSections = new Set(weightEvents.map((event) => event.sectionId));
   return {
@@ -55,6 +78,7 @@ export function toInventory(copies, bookcases, pending, history, catalogue) {
           weight_g: section.currentWeightGrams,
           measured_at: section.weightMeasuredAt,
           led_on: null,
+          copies: section.copies,
           review: reviewSections.has(section.sectionId),
         })),
       ),

@@ -95,7 +95,7 @@ function fixture() {
   return { api, calls, routes };
 }
 
-test('loads paginated inventory and distinguishes pending names from weight events', async () => {
+test('bounds inventory refresh and distinguishes pending names from weight events', async () => {
   const { api, calls, routes } = fixture();
   await api.refresh();
   const data = api.getSnapshot();
@@ -107,7 +107,7 @@ test('loads paginated inventory and distinguishes pending names from weight even
   assert.equal(data.sections[0].side, 'A');
   assert.equal(data.pending[0].location.section_id, 'section-a-uuid');
   assert.equal(data.weightEvents[0].weightEventId, 'weight-event-uuid');
-  assert.ok(calls.some(({ key }) => key === 'GET /copies?cursor=page%2F2'));
+  assert.ok(!calls.some(({ key }) => key === 'GET /copies?cursor=page%2F2'));
   routes.set(
     'GET /copies',
     () => new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } }),
@@ -592,4 +592,81 @@ test('server filters preserve encoded query, cursor and UTC boundaries without a
     paths,
   );
   assert.ok(calls.slice(-3).every((c) => !c.headers.Authorization));
+});
+
+test('registration clock expires at exactly 15 minutes and ignores terminal states', async () => {
+  const { registrationSeconds } = await import('../software/frontend/src/contract.js');
+  const start = Date.UTC(2026, 1, 1);
+  const registration = { state: 'awaiting_book', createdAt: new Date(start).toISOString() };
+  assert.equal(registrationSeconds(registration, start), 900);
+  assert.equal(registrationSeconds(registration, start + 899999), 1);
+  assert.equal(registrationSeconds(registration, start + 900000), 0);
+  assert.equal(registrationSeconds({ ...registration, state: 'failed' }, start), null);
+});
+
+test('combined search skips empty pages and only offers a cursor with another matching copy', async () => {
+  const { api, routes } = fixture();
+  const book = { bookId: 'b', copies: [{ sectionId: 's', status: 'available' }] };
+  const path = 'GET /books?q=literal&limit=1';
+  routes.set(path, () => items([{ ...book, copies: [] }], 'two'));
+  routes.set(path + '&cursor=two', () => items([book], 'three'));
+  routes.set(path + '&cursor=three', () =>
+    items([{ ...book, copies: [{ sectionId: 's', status: 'borrowed' }] }], 'four'),
+  );
+  routes.set(path + '&cursor=four', () => items([{ ...book, bookId: 'c' }]));
+  const params = { q: 'literal', status: 'available', sectionId: 's', limit: 1 };
+  const page = await api.cataloguePage(params);
+  assert.equal(page.nextCursor, 'four');
+  assert.deepEqual(page.items, [book]);
+  const last = await api.cataloguePage({ ...params, cursor: page.nextCursor });
+  assert.equal(last.items[0].bookId, 'c');
+  assert.equal(last.nextCursor, null);
+});
+
+test('shelf summaries cover later copies without downloading the full history or copy list', async () => {
+  const { api, routes, calls } = fixture();
+  routes.set('GET /bookcases', () =>
+    items([
+      {
+        bookcaseId: 'case',
+        name: 'Room',
+        shelves: [
+          {
+            shelfNumber: 1,
+            sections: [
+              {
+                sectionId: 's',
+                side: 'left',
+                copies: [{ bookId: 'b', title: 'Later', copyId: 'later', status: 'available' }],
+              },
+            ],
+          },
+        ],
+      },
+    ]),
+  );
+  for (const path of ['/borrowings/history', '/admin/weight-events', '/books'])
+    routes.set('GET ' + path, () => items([], 'later'));
+  await api.login(credentials);
+  assert.equal(api.getSnapshot().books[0].title, 'Later');
+  assert.ok(!calls.some(({ key }) => key.includes('cursor=')));
+});
+
+test('open events paginate only unfinished status queries', async () => {
+  const { api, routes, calls } = fixture();
+  await api.login(credentials);
+  const path = 'GET /admin/weight-events?sectionId=s&limit=6&resolutionStatus=';
+  for (const status of ['awaiting_candidate_selection', 'unmatched', 'awaiting_admin_resolution']) {
+    routes.set(path + status, () => items([], status === 'unmatched' ? 'after' : null));
+  }
+  routes.set('GET /admin/weight-events?sectionId=s&limit=6&cursor=after&resolutionStatus=unmatched', () =>
+    items([candidate]),
+  );
+  const params = { sectionId: 's', limit: 20, resolutionStatus: 'open' };
+  const first = await api.eventPage(params);
+  assert.deepEqual(first.nextCursor, { unmatched: 'after' });
+  const last = await api.eventPage({ ...params, cursor: first.nextCursor });
+  assert.equal(last.nextCursor, null);
+  assert.equal(last.items.length, 1);
+  assert.equal(calls.filter(({ key }) => key.startsWith('GET /admin/weight-events?')).length, 4);
 });

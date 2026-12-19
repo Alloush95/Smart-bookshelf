@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { usePage } from './Browse.jsx';
 import { api } from './api.js';
 import { selectionDecision, selectableGroup } from './sectionProof.js';
 
@@ -125,26 +126,33 @@ export function Corrections({ id, state, run, inspect }) {
   const [filter, setFilter] = useState('open');
   const [detail, setDetail] = useState(null);
   const [held, setHeld] = useState('');
-  const [loanId, setLoanId] = useState('');
+  const [selectedLoan, setSelectedLoan] = useState(null);
   const [dates, setDates] = useState({ from: '', to: '' });
-  const events = state.events.filter(
-    (item) =>
-      item.sectionId === id &&
-      (filter === 'open'
-        ? !['dismissed', 'resolved'].includes(item.kind)
-        : filter === 'all' || item.kind === filter) &&
-      (!dates.from || Date.parse(item.detectedAt) >= Date.parse(dates.from)) &&
-      (!dates.to || Date.parse(item.detectedAt) < Date.parse(dates.to)),
+  const page = usePage(
+    api.eventPage,
+    {
+      sectionId: id,
+      resolutionStatus: filter,
+      from: dates.from ? new Date(dates.from).toISOString() : undefined,
+      to: dates.to ? new Date(dates.to).toISOString() : undefined,
+    },
+    state.revision,
+    state.invalidation,
   );
-  const loans = state.borrowings.filter(
-    (item) =>
-      item.location?.section_id === id && ['borrowed', 'awaiting_borrower_name'].includes(item.lifecycle),
+  const events = page.items.map((item) => ({ ...item, id: item.weightEventId, kind: item.resolutionStatus }));
+  const copies = state.books.filter(
+    (book) =>
+      book.location?.section_id === id && ['borrowed', 'awaiting_borrower_name'].includes(book.status),
   );
-  const loan = loans.find((item) => item.id === loanId);
+  const loan =
+    detail &&
+    copies.some((copy) => copy.copy_id === selectedLoan?.copy_id && copy.status === selectedLoan.lifecycle)
+      ? selectedLoan
+      : null;
   function reset() {
     setDetail(null);
     setHeld('');
-    setLoanId('');
+    setSelectedLoan(null);
   }
   const current =
     !loan &&
@@ -191,6 +199,7 @@ export function Corrections({ id, state, run, inspect }) {
           </label>
         ))}
       </div>
+      {page.controls}
       {events.map((item) => (
         <button
           type="button"
@@ -217,12 +226,23 @@ export function Corrections({ id, state, run, inspect }) {
       <label>
         Open loans in this section
         <select
-          value={loan?.id ?? ''}
+          value={loan?.copy_id ?? ''}
           onChange={(e) => {
-            const next = loans.find((item) => item.id === e.target.value);
+            const copy = copies.find((item) => item.copy_id === e.target.value);
             reset();
-            if (next)
+            if (copy)
               run(async () => {
+                const result = await api.historyPage({ copyId: copy.copy_id, limit: 1 });
+                const item = result.items[0];
+                if (!item || item.lifecycleStatus !== copy.status)
+                  throw new Error('Loan changed. Refresh inventory.');
+                const next = {
+                  id: item.borrowingId,
+                  copy_id: item.copyId,
+                  title: item.book.title,
+                  lifecycle: item.lifecycleStatus,
+                  eventId: item.weightEventId,
+                };
                 const source = await api.eventDetail(next.eventId);
                 if (
                   source.sectionId !== id ||
@@ -231,14 +251,14 @@ export function Corrections({ id, state, run, inspect }) {
                 )
                   throw new Error('The original removal does not match this assignment.');
                 setDetail(source);
-                setLoanId(next.id);
+                setSelectedLoan(next);
               }, '');
           }}
         >
-          <option value="">Choose a loan ({loans.length})</option>
-          {loans.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.title} · {item.removed_at} · {item.copy_id}
+          <option value="">Choose a loan ({copies.length})</option>
+          {copies.map((item) => (
+            <option key={item.copy_id} value={item.copy_id}>
+              {item.title} · {item.copy_id}
             </option>
           ))}
         </select>

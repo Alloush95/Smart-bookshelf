@@ -155,7 +155,7 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
   async function loadAdmin(session) {
     const [devices, events, dashboard] = await Promise.allSettled([
       pages('/admin/devices?lifecycle=all', session),
-      pages('/admin/weight-events', session),
+      request('/admin/weight-events', { session }).then((page) => page.items),
       request('/admin/dashboard', { session }),
     ]);
     if (token !== session) return;
@@ -201,8 +201,10 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
       publicPaths.map(async (path, i) => {
         const key = resources[i];
         try {
-          // Full inventory feeds the shelf diagram. Only administrators need all titles and loans.
-          const items = !session && i >= 3 ? (await request(path)).items : await pages(path);
+          // Only the shelf hierarchy and unresolved queue require full coverage.
+          const items = ['bookcases', 'pending'].includes(key)
+            ? await pages(path)
+            : (await request(path)).items;
           if (!Array.isArray(items)) throw new Error('Expected a list.');
           cache[i] = items;
           delete failures[key];
@@ -225,11 +227,33 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     publish({ revision: snapshot.revision + 1, holds: {} });
   }
 
-  function page(path, params = {}, signal) {
+  // For predicates not supported by a route, advance through empty server
+  // pages and look ahead to the next actual match. Keep only one result page.
+  async function matchingPage(path, params, signal, accept) {
+    let cursor = params.cursor,
+      result;
+    const seen = new Set();
+    do {
+      if (seen.has(cursor)) throw new Error('Repeated pagination cursor.');
+      seen.add(cursor);
+      const data = await page(path, { ...params, cursor }, signal);
+      const items = data.items.filter(accept);
+      if (items.length) {
+        if (result) return { items: result, nextCursor: cursor };
+        result = items;
+      }
+      cursor = data.nextCursor;
+    } while (cursor);
+    return { items: result ?? [], nextCursor: null };
+  }
+
+  function page(path, params = {}, signal, session) {
+    if (signal?.aborted) throw signal.reason;
+    if (session && session !== token) throw new Error('Session changed.');
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(params))
       if (value != null && value !== '') query.set(key, value);
-    return request(path + (query.size ? '?' + query : ''), { signal });
+    return request(path + (query.size ? '?' + query : ''), { signal, session });
   }
 
   function refresh() {
@@ -288,7 +312,64 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     },
     getSnapshot: () => snapshot,
     refresh,
-    cataloguePage: (params, signal) => page('/books', params, signal),
+    cataloguePage({ sectionId, bookId, status, ...params }, signal) {
+      if (!sectionId && !bookId && !status) return page('/books', params, signal);
+      return matchingPage(
+        '/books',
+        params,
+        signal,
+        (book) =>
+          (!bookId || book.bookId === bookId) &&
+          book.copies.some(
+            (copy) => (!sectionId || copy.sectionId === sectionId) && (!status || copy.status === status),
+          ),
+      );
+    },
+    async eventPage({ resolutionStatus, ...params }, signal) {
+      const session = token;
+      if (!session) throw new Error('Sign in as an administrator.');
+      let data;
+      if (resolutionStatus === 'open') {
+        // Each status has its own server cursor. Never walk through resolved
+        // history to find open work, even on a section with years of events.
+        const statuses = ['awaiting_candidate_selection', 'unmatched', 'awaiting_admin_resolution'];
+        const active = statuses.filter((status) => !params.cursor || params.cursor[status]);
+        const groups = await Promise.all(
+          active.map(async (status) => {
+            const result = await page(
+              '/admin/weight-events',
+              {
+                ...params,
+                resolutionStatus: status,
+                limit: Math.max(1, Math.floor((params.limit ?? 20) / statuses.length)),
+                cursor: params.cursor?.[status],
+              },
+              signal,
+              session,
+            );
+            return { status, ...result };
+          }),
+        );
+        const cursors = Object.fromEntries(
+          groups.filter((group) => group.nextCursor).map((group) => [group.status, group.nextCursor]),
+        );
+        data = {
+          items: groups
+            .flatMap((group) => group.items)
+            .sort((a, b) => a.weightEventId.localeCompare(b.weightEventId)),
+          nextCursor: Object.keys(cursors).length ? cursors : null,
+        };
+      } else {
+        data = await page(
+          '/admin/weight-events',
+          { ...params, resolutionStatus: resolutionStatus === 'all' ? undefined : resolutionStatus },
+          signal,
+          session,
+        );
+      }
+      if (session !== token) throw new Error('Session changed.');
+      return data;
+    },
     copyPage: (params, signal) => page('/copies', params, signal),
     historyPage: (params, signal) => page('/borrowings/history', params, signal),
     bookDetail: (id, signal) => request(`/books/${pathId(id)}`, { signal }),
@@ -532,14 +613,13 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
       if (!session || session !== token) throw new Error('Session changed.');
       await refresh();
       const context = registrationContext(snapshot, sectionId);
-      if (
-        !session ||
-        session !== token ||
-        !context.valid ||
-        context.key !== key ||
-        (book.bookId && !snapshot.catalogue.some((item) => item.bookId === book.bookId))
-      )
+      if (!session || session !== token || !context.valid || context.key !== key)
         throw new Error('Section, title or inventory changed. Verify the current selection again.');
+      if (book.bookId && !snapshot.catalogue.some((item) => item.bookId === book.bookId)) {
+        await this.bookDetail(book.bookId);
+        if (session !== token || registrationContext(snapshot, sectionId).key !== key)
+          throw new Error('Selection changed.');
+      }
       return this.startRegistration(sectionId, book);
     },
     startRegistration(sectionId, book) {

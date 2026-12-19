@@ -6,6 +6,8 @@ import { locationLabel, sectionLocation } from './bookshelf.js';
 export function usePage(load, params, revision, invalidation, enabled = true, scope = '') {
   const key = JSON.stringify([params, invalidation, scope]);
   const [navigation, setNavigation] = useState({ key, stack: [] });
+  // Forget the previous cursor even when the user returns to that filter later.
+  if (navigation.key !== key) setNavigation({ key, stack: [] });
   const stack = navigation.key === key ? navigation.stack : [];
   const cursor = stack.at(-1);
   const [view, setView] = useState({});
@@ -45,7 +47,7 @@ export function usePage(load, params, revision, invalidation, enabled = true, sc
         {current.error ? (
           <span role="alert">
             {current.error}{' '}
-            <button className="secondary rowbtn" onClick={() => setRetry((x) => x + 1)}>
+            <button type="button" className="secondary rowbtn" onClick={() => setRetry((x) => x + 1)}>
               Retry
             </button>
           </span>
@@ -55,6 +57,7 @@ export function usePage(load, params, revision, invalidation, enabled = true, sc
           <span>Page {stack.length + 1}</span>
         )}
         <button
+          type="button"
           className="secondary rowbtn"
           disabled={!stack.length}
           onClick={() => setNavigation({ key, stack: stack.slice(0, -1) })}
@@ -62,6 +65,7 @@ export function usePage(load, params, revision, invalidation, enabled = true, sc
           Previous
         </button>
         <button
+          type="button"
           className="secondary rowbtn"
           disabled={!next || stack.includes(next)}
           onClick={() => setNavigation({ key, stack: [...stack, next] })}
@@ -73,8 +77,27 @@ export function usePage(load, params, revision, invalidation, enabled = true, sc
   };
 }
 
+export function useTitles(state, enabled = true) {
+  const [query, setQuery] = useState('');
+  const page = usePage(api.cataloguePage, { q: query.trim() }, state.revision, state.invalidation, enabled);
+  return {
+    items: page.items,
+    controls: (
+      <>
+        <label className="field">
+          Find catalogue title
+          <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
+        </label>
+        {page.controls}
+      </>
+    ),
+  };
+}
+
 export function CopyFilters({ state, sectionId, setSection, bookId, setBook }) {
-  const titles = new Map(state.books.map((copy) => [copy.book_id, copy.title + ' · ' + copy.author]));
+  const titles = new Map(
+    state.books.map((copy) => [copy.book_id, [copy.title, copy.author].filter(Boolean).join(' · ')]),
+  );
   return (
     <div className="browse-filters">
       <select
@@ -175,7 +198,7 @@ export function Detail({ kind, id, revision, label = 'Details' }) {
               <li key={item.copyId}>
                 {item.copyId === copy?.copyId ? 'Selected · ' : ''}
                 {item.copyId} · {item.section.bookcaseName} · Shelf {item.section.shelfNumber} ·{' '}
-                {item.section.side} · {item.status}
+                {item.section.side} · {item.registeredWeight} g · {item.status}
               </li>
             ))}
           </ul>

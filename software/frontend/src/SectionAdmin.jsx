@@ -355,7 +355,13 @@ function Readings({ items }) {
     <ul>
       {items.map((item) => (
         <li key={item.readingId}>
-          {item.readingId} · {item.weightGrams} g · {item.measuredAt} · {item.processingStatus}
+          Reading {item.readingId} · {item.weightGrams} g · {item.stable ? 'stable' : 'unstable'} ·{' '}
+          {item.processingStatus}
+          <br />
+          Section {item.sectionId} · Sensor {item.sensorId} · Device {item.deviceId} · Sequence{' '}
+          {item.sequence}
+          <br />
+          Measured {item.measuredAt} · Received {item.receivedAt}
         </li>
       ))}
     </ul>
@@ -406,6 +412,17 @@ function Review({ preview: p, state, run, target }) {
       </h3>
       <Capacity capacity={p.capacity} />
       <p>
+        Section {p.sectionId} · Sensor {p.sensor?.sensorId ?? '—'} · Device {p.sensor?.deviceId ?? '—'}
+      </p>
+      <p>
+        Baseline {p.baseline?.weightGrams ?? '—'} g · Reading {p.baseline?.readingId ?? '—'} · Verified{' '}
+        {p.baseline?.verifiedAt ?? 'unverified'}
+      </p>
+      <p>
+        {p.assignedCopyCount} assigned · {p.expectedPresentCopyCount} expected present · Verification by{' '}
+        {p.inventoryConfirmationMode}
+      </p>
+      <p>
         Candidate reading {p.reading?.weightGrams ?? '—'} g · Expected {p.expectedWeightGrams ?? '—'} g ·
         Difference {p.differenceGrams ?? '—'} g
       </p>
@@ -448,7 +465,8 @@ function Review({ preview: p, state, run, target }) {
       <Readings items={p.readingsToReview} />
       {p.weightEvents.map((item) => (
         <p key={item.weightEventId}>
-          {item.direction} · {item.resolutionStatus} · {item.weightEventId} · {item.detectedAt}
+          {item.direction} · {item.resolutionStatus} · {item.weightEventId} · Reading {item.readingId} ·
+          Detected {item.detectedAt} · Resolved {item.resolvedAt ?? '—'}
         </p>
       ))}
       <h3>Check each physically present copy</h3>
@@ -456,7 +474,8 @@ function Review({ preview: p, state, run, target }) {
         <label key={item.copyId}>
           <input type="checkbox" name="present" value={item.copyId} />{' '}
           {state.books.find((book) => book.copy_id === item.copyId)?.title} · {item.copyId} ·{' '}
-          {item.registeredWeight} g · {item.status}
+          {item.registeredWeight} g · {item.status}{' '}
+          {item.openBorrowingId && ' · Loan ' + item.openBorrowingId}
         </label>
       ))}
       <label>

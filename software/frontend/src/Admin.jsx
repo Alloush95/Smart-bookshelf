@@ -1,9 +1,11 @@
-import { registrationContext } from './contract.js';
+import { registrationContext, registrationSeconds } from './contract.js';
 import { TitleEditor, HierarchyActions } from './InventoryAdmin.jsx';
 import { SectionAdmin } from './SectionAdmin.jsx';
 import { api, demoMode } from './api.js';
 import { useEffect, useRef, useState } from 'react';
-import { LoanTable, Status, grams } from './Library.jsx';
+import { usePage, useTitles } from './Browse.jsx';
+import { toInventory } from './backendInventory.js';
+import { History, LoanTable, Status, grams } from './Library.jsx';
 import { AVAILABLE, COPY_LIMIT, MAX_WEIGHT, locationLabel, sectionLocation } from './bookshelf.js';
 
 export function Activity({ events }) {
@@ -33,6 +35,14 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
 
   const [busy, setBusy] = useState(false);
 
+  const booksBySection = new Map();
+  for (const book of state.books) {
+    const id = book.location?.section_id;
+    if (!booksBySection.has(id)) booksBySection.set(id, []);
+    booksBySection.get(id).push(book);
+  }
+  const copies = usePage(api.copyPage, {}, state.revision, state.invalidation, !demoMode);
+  const managed = demoMode ? state.books : toInventory(copies.items, [], [], [], []).books;
   async function run(action) {
     if (busy) return false;
     setBusy(true);
@@ -168,7 +178,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
               + Register book
             </button>
           </div>
-          {!demoMode && <TitleEditor catalogue={state.catalogue} run={run} busy={busy} />}
+          {!demoMode && <TitleEditor state={state} run={run} busy={busy} />}
           <div className="tablewrap">
             <table>
               <thead>
@@ -181,7 +191,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
                 </tr>
               </thead>
               <tbody>
-                {state.books.map((book) => {
+                {managed.map((book) => {
                   const section = state.sections.find((item) => item.id === book.location?.section_id);
                   const editable = book.status === AVAILABLE && section && !section.review;
                   return (
@@ -234,6 +244,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
               </tbody>
             </table>
           </div>
+          {!demoMode && copies.controls}
         </section>
         <section className="card">
           <div className="sectionhead">
@@ -266,7 +277,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
                   const device = state.devices?.find(
                     (item) => item.section_id === section.id && item.type === 'weight_sensor',
                   );
-                  const books = state.books.filter((book) => book.location?.section_id === section.id);
+                  const books = booksBySection.get(section.id) ?? [];
                   const expected = books
                     .filter((book) => book.status === AVAILABLE)
                     .reduce((sum, book) => sum + book.weight_g, 0);
@@ -281,7 +292,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
                             : '—'}
                       </td>
                       <td>{section.weight_g == null ? '—' : `${section.weight_g} g`}</td>
-                      <td>{expected} g</td>
+                      <td>{Number.isFinite(expected) ? expected + ' g' : 'See section details'}</td>
                       <td>{section.led_on == null ? '—' : section.led_on ? 'ON' : 'OFF'}</td>
                       <td>{books.length}</td>
                       <td>
@@ -304,7 +315,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
         </section>
         <section className="card">
           <h2>All borrowing records</h2>
-          <LoanTable loans={state.borrowings} revision={state.revision} />
+          {demoMode ? <LoanTable loans={state.borrowings} /> : <History state={state} />}
         </section>
         <Activity events={state.events} />
       </div>
@@ -621,7 +632,8 @@ export function MeasuredRegistrationDialog({
   const [bookId, setBookId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const catalog = state.catalogue;
+  const titles = useTitles(state, !registration);
+  const catalog = registration ? [...titles.items, ...state.catalogue] : titles.items;
   const [reason, setReason] = useState('abandoned');
   const [destination, setDestination] = useState(
     sections.find((section) => section.id === selectedSection)?.id ?? sections[0]?.id,
@@ -644,6 +656,16 @@ export function MeasuredRegistrationDialog({
   }[registration?.state];
   const registrationId = registration?.registrationId;
   const phase = registration?.state;
+  const [now, setNow] = useState(Date.now);
+  const remaining = registrationSeconds(registration, now);
+  const [expiredId, setExpiredId] = useState(null);
+  const expired = remaining === 0 || (registrationId && expiredId === registrationId);
+  useEffect(() => {
+    if (!step || expired) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [registrationId, phase, expired]);
 
   useEffect(() => {
     if (!registrationId || busy || phase === 'completed' || phase === 'failed') return;
@@ -673,6 +695,7 @@ export function MeasuredRegistrationDialog({
     try {
       await action();
     } catch (failure) {
+      if (failure.code === 'REGISTRATION_EXPIRED') setExpiredId(registrationId);
       setError(failure.message);
     } finally {
       setBusy(false);
@@ -759,6 +782,7 @@ export function MeasuredRegistrationDialog({
               ))}
             </select>
           </label>
+          {titles.controls}
           <label className="field">
             Book
             <select
@@ -837,7 +861,23 @@ export function MeasuredRegistrationDialog({
             Section {registration.sectionId} · Registration {registrationId}
           </p>
           <div role="status">
-            {step && <p>{step[2]}</p>}
+            {step &&
+              (expired ? (
+                <p role="alert">
+                  Registration expired. Remove any unregistered book, cancel this registration and reconcile
+                  the section before restarting.
+                </p>
+              ) : (
+                <>
+                  {remaining !== null && (
+                    <p role="timer">
+                      Time left (15 minute limit) {Math.floor(remaining / 60)}:
+                      {String(remaining % 60).padStart(2, '0')}
+                    </p>
+                  )}
+                  <p>{step[2]}</p>
+                </>
+              ))}
             {phase === 'completed' && <p>Registered copy {registration.copyId}.</p>}
             {phase === 'failed' && (
               <p>Registration stopped. Restore the inventory and reconcile the section.</p>
@@ -851,10 +891,14 @@ export function MeasuredRegistrationDialog({
             <>
               <button
                 className="primary"
-                disabled={busy}
-                onClick={() =>
-                  run(async () => setRegistration(await api.completeRegistration(registrationId, step[0])))
-                }
+                disabled={busy || expired}
+                onClick={() => {
+                  if (registrationSeconds(registration) === 0) {
+                    setNow(Date.now());
+                    return;
+                  }
+                  run(async () => setRegistration(await api.completeRegistration(registrationId, step[0])));
+                }}
               >
                 {step[1]}
               </button>
@@ -864,7 +908,9 @@ export function MeasuredRegistrationDialog({
                   <option value="abandoned">Abandoned</option>
                   <option value="incorrect_placement">Incorrect placement</option>
                   <option value="sensor_failure">Sensor failure</option>
-                  <option value="expired">Expired</option>
+                  <option value="expired" disabled={!expired}>
+                    Expired
+                  </option>
                 </select>
               </label>
               <button

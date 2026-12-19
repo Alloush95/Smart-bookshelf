@@ -1,12 +1,16 @@
 import { useState } from 'react';
+import { useTitles } from './Browse.jsx';
 import { api } from './api.js';
 
-export function TitleEditor({ catalogue, run, busy }) {
+export function TitleEditor({ state, run, busy }) {
+  const [open, setOpen] = useState(false);
+  const { items: catalogue, controls } = useTitles(state, open);
   const [id, setId] = useState('');
   const book = catalogue.find((item) => item.bookId === id);
   return (
-    <details>
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Create or edit a catalogue title</summary>
+      {controls}
       <label className="field">
         Catalogue title
         <select value={id} onChange={(event) => setId(event.target.value)}>

@@ -1,3 +1,9 @@
+export function registrationSeconds(registration, now = Date.now()) {
+  if (!registration || ['completed', 'failed'].includes(registration.state)) return null;
+  const start = Date.parse(registration.createdAt);
+  return Number.isFinite(start) ? Math.max(0, Math.ceil((start + 900000 - now) / 1000)) : null;
+}
+
 const limits = {
   title: 300,
   author: 200,
