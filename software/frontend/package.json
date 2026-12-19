@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite"
+    "dev": "vite",
+    "build": "vite build",
+    "test": "node --test ../../tests/frontend-backend-api.test.mjs"
   },
   "dependencies": {
     "react": "^19.3.1",

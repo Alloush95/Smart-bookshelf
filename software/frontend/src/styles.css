@@ -1010,3 +1010,25 @@ dialog::backdrop {
 .candidate-options button {
   margin-top: 8px;
 }
+
+.section-admin {
+  overflow-wrap: anywhere;
+  margin-bottom: 20px;
+}
+.section-admin fieldset {
+  min-width: 0;
+  border: 1px solid #d5dedb;
+  border-radius: 12px;
+}
+.section-admin summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 12px 0;
+}
+.section-admin label {
+  display: block;
+  margin: 12px 0;
+}
+.section-admin input[type='checkbox'], dialog input[type='checkbox'] {
+  width: auto;
+}

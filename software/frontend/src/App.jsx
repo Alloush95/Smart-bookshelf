@@ -25,21 +25,31 @@ export default function App() {
   const [focusTarget, setFocusTarget] = useState(null);
   const [locateNotice, setLocateNotice] = useState('');
   const [locating, setLocating] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState('');
+  useEffect(() => {
+    if (!state.admin) {
+      setRegistration(null);
+      setDialog((current) => (current?.kind === 'registration' ? null : current));
+      setPage('library');
+    }
+  }, [state.admin]);
   const historyRef = useRef(null);
   const detailRef = useRef(null);
   const activeSection =
     state.sections.find((section) => section.id === selection.sectionId) ?? state.sections[0];
-  const canRegister = registrationSections(state).length > 0;
+  const canRegister = !demoMode || registrationSections(state).length > 0;
   const adminPage = page === 'admin' && state.admin;
 
   useEffect(() => {
     if (demoMode) return;
     const refresh = () => api.refresh();
     refresh();
-    const timer = window.setInterval(refresh, 4_000);
+    const disconnect = api.connect();
+    const timer = window.setInterval(refresh, 30_000);
     window.addEventListener('online', refresh);
     window.addEventListener('focus', refresh);
     return () => {
+      disconnect();
       window.clearInterval(timer);
       window.removeEventListener('online', refresh);
       window.removeEventListener('focus', refresh);
@@ -89,7 +99,12 @@ export default function App() {
 
   const stats = [
     ['Available', state.books.filter((book) => book.status === AVAILABLE).length],
-    ['Named loans', state.borrowings.filter((loan) => !loan.returned_at && loan.borrower_name).length],
+    [
+      'Named loans',
+      state.borrowings.filter(
+        (loan) => !loan.returned_at && loan.borrower_name && loan.lifecycle !== 'cancelled',
+      ).length,
+    ],
     ['Awaiting borrower name', state.pending.length],
     [
       'Weight events to review',
@@ -110,14 +125,16 @@ export default function App() {
           </div>
         </div>
         <div className="header-right">
-          <span className="simulation">● {demoMode ? 'Simulation mode' : 'Backend API mode'}</span>
+          <span className="simulation">
+            ● {demoMode ? 'Simulation mode' : state.connected ? 'Live updates' : 'Periodic updates'}
+          </span>
           <span className="accountpill">{state.admin ? 'Administrator' : 'Public access'}</span>
           {state.admin ? (
             <>
               <button
                 className="reset"
                 onClick={() => {
-                  api.signOut();
+                  Promise.resolve(api.signOut()).then((notice) => setSessionNotice(notice || ''));
                   setRegistration(null);
                   setDialog(null);
                   navigate('library');
@@ -164,6 +181,7 @@ export default function App() {
         )}
       </nav>
       <main>
+        {sessionNotice && <p role="status">{sessionNotice}</p>}
         {state.error && (
           <div className="warnbox" role="status">
             {state.ready && 'Showing the last successful update. '}
@@ -255,6 +273,7 @@ export default function App() {
               <div>
                 <BookCollection
                   books={state.books}
+                  catalogue={state.catalogue}
                   sections={state.sections}
                   selection={selection.copyId}
                   selectBook={selectBook}
