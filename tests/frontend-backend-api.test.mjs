@@ -75,7 +75,7 @@ function fixture() {
     ['GET /borrowings/history', () => items([loan])],
     ['POST /admin/auth/login', () => Response.json({ accessToken: 'fixture-token' })],
     [
-      'GET /admin/devices',
+      'GET /admin/devices?lifecycle=all',
       () => items([{ deviceId: 'sensor_01', sectionId: copy.sectionId, status: 'online' }]),
     ],
     ['GET /admin/me', () => Response.json({ isActive: true, email: 'admin@example.test' })],
@@ -329,4 +329,92 @@ test('preview rejects a changed inventory snapshot and retirement has no body', 
   const removal = calls.find(({ key }) => key.startsWith('DELETE'));
   assert.equal(removal.body, undefined);
   assert.equal(removal.headers.Authorization, 'Bearer fixture-token');
+});
+
+import { selectionDecision, correctionProof } from '../software/frontend/src/sectionProof.js';
+
+test('administrator return selection only permits a whole original-section offer with confirmation', () => {
+  const event = {
+    sectionId: 'home',
+    direction: 'return',
+    resolutionStatus: 'awaiting_admin_resolution',
+    candidateCombinations: [
+      [
+        { copyId: 'a', originalSectionId: 'home' },
+        { copyId: 'b', originalSectionId: 'home' },
+      ],
+      [{ copyId: 'c', originalSectionId: 'elsewhere' }],
+    ],
+  };
+  assert.throws(() => selectionDecision(event, 0, false));
+  assert.throws(() => selectionDecision(event, 1, true));
+  assert.throws(() => selectionDecision(event, 2, true));
+  assert.deepEqual(selectionDecision(event, 0, true), {
+    action: 'select_return',
+    copyIds: ['a', 'b'],
+    physicalReturnConfirmed: true,
+  });
+});
+
+test('loan proof requires the target, original open loan, hold and complete verified inventory in digest mode', async () => {
+  const target = { kind: 'loan', sectionId: 's', id: 'loan', copy_id: 'target' };
+  const inventory = Array.from({ length: 32 }, (_, i) => ({ copyId: 'copy-' + i, status: 'available' }));
+  const otherIds = inventory.map((item) => item.copyId);
+  inventory.push({ copyId: 'target', status: 'borrowed', openBorrowingId: 'loan' });
+  const p = {
+    sectionId: 's',
+    inventory,
+    inventoryConfirmationMode: 'digest',
+    inventorySnapshotToken: 'original',
+    reading: { readingId: 'r', stable: true, processingStatus: 'queued' },
+    blockingReasons: ['WEIGHT_MISMATCH'],
+    requiresReconciliation: true,
+  };
+  const ids = [...otherIds, 'target'];
+  await assert.rejects(correctionProof(p, otherIds, target));
+  await assert.rejects(correctionProof(p, ids, { ...target, id: 'wrong' }));
+  await assert.rejects(correctionProof({ ...p, requiresReconciliation: false }, ids, target));
+  await assert.rejects(correctionProof({ ...p, blockingReasons: ['ACTIVE_REGISTRATION'] }, ids, target));
+  const proof = await correctionProof(p, ids, target);
+  assert.equal(proof.presentCopyCount, 33);
+  assert.equal(proof.inventorySnapshotToken, 'original');
+  assert.equal(proof.presentCopyIds, undefined);
+  assert.equal(proof.snapshotToken, undefined);
+  assert.equal(proof.presentCopyDigest, (await correctionProof(p, ids.reverse(), target)).presentCopyDigest);
+});
+
+test('uncertain decisions are never automatically repeated and cannot cross sessions', async () => {
+  const { api, routes, calls } = fixture();
+  const path = 'POST /admin/borrowings/loan/cancel';
+  routes.set(path, () => Response.json({ error: { code: 'SERVICE_UNAVAILABLE' } }, { status: 503 }));
+  await api.login({ email: 'admin@example.test', access_code: 'fixture' });
+  const body = { reason: 'incorrect_borrowing', readingId: 'r', inventorySnapshotToken: 'original' };
+  const error = await api.cancelBorrowing('loan', body).catch((error) => error);
+  assert.equal(calls.filter((item) => item.key === path).length, 1);
+  routes.set(path, () => Response.json({ lifecycleStatus: 'cancelled' }));
+  await error.retryDecision();
+  assert.deepEqual(
+    calls.filter((item) => item.key === path).map((item) => item.body),
+    [body, body],
+  );
+  await api.signOut();
+  assert.throws(() => error.retryDecision(), /Session changed/);
+});
+
+test('retired device pages retain filters and never fill active assignments', async () => {
+  const { api, routes } = fixture();
+  const path = 'GET /admin/devices?lifecycle=all';
+  routes.set(path, () => items([{ deviceId: 'old', retiredAt: '2026-01-01' }], 'next/2'));
+  routes.set(path + '&cursor=next%2F2', () => items([{ deviceId: 'active', retiredAt: null }]));
+  await api.login({ email: 'admin@example.test', access_code: 'fixture' });
+  assert.deepEqual(
+    api.getSnapshot().devices.map((item) => item.device_id),
+    ['active'],
+  );
+  assert.deepEqual(
+    api.getSnapshot().retiredDevices.map((item) => item.deviceId),
+    ['old'],
+  );
+  await api.signOut();
+  assert.deepEqual(api.getSnapshot().retiredDevices, []);
 });

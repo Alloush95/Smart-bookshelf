@@ -1029,6 +1029,41 @@ dialog::backdrop {
   display: block;
   margin: 12px 0;
 }
-.section-admin input[type='checkbox'], dialog input[type='checkbox'] {
+.section-admin input[type='checkbox'],
+dialog input[type='checkbox'] {
   width: auto;
+}
+.section-admin .actions {
+  flex-wrap: wrap;
+}
+.section-admin select,
+.section-admin input:not([type='checkbox'], [type='radio']) {
+  display: block;
+  max-width: 100%;
+  margin-top: 6px;
+}
+.section-admin .event-row {
+  display: block;
+  margin: 8px 0;
+  text-align: left;
+  white-space: normal;
+}
+.section-admin .evidence,
+.section-admin .offer {
+  background: #f3f6f2;
+  border-radius: 10px;
+  padding: 12px;
+  margin: 12px 0;
+}
+.section-admin .offer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.section-admin .offer input {
+  width: auto;
+}
+.section-admin details {
+  overflow-wrap: anywhere;
 }

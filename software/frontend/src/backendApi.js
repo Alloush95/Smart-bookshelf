@@ -9,7 +9,14 @@ const publicData = {
   pending: [],
   weightEvents: [],
 };
-const adminData = { dashboard: null, profile: null, devices: [], events: [], adminError: '' };
+const adminData = {
+  dashboard: null,
+  profile: null,
+  devices: [],
+  retiredDevices: [],
+  events: [],
+  adminError: '',
+};
 const publicPaths = ['/copies', '/bookcases', '/borrowings/pending', '/borrowings/history', '/books'];
 const pathId = (id) => encodeURIComponent(id);
 
@@ -63,6 +70,13 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
           ADMIN_AUTH_REQUIRED: 'Session expired. Sign in again.',
           INVALID_CREDENTIALS: 'Check your email and password.',
           REGISTRATION_EVIDENCE_PENDING: 'Wait for a fresh stable reading before trying again.',
+          WEIGHT_EVENT_RESOLUTION_CONFLICT:
+            'Evidence or event status changed. Review the current event again.',
+          BORROWING_CANCELLATION_CONFLICT:
+            'Check the hold, restored copy and latest stable reading before retrying.',
+          SHELF_NOT_PRISTINE: 'This shelf has history and cannot be deleted.',
+          SHELF_NOT_EMPTY: 'Remove assignments before deleting this shelf.',
+          BOOKCASE_NOT_EMPTY: 'Remove all shelves before deleting this bookcase.',
           CONFIRMATION_DEFERRED: 'Wait for section evidence to be reviewed.',
         }[code] ??
         code?.replaceAll('_', ' ') ??
@@ -87,7 +101,9 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     const seen = new Set();
     let cursor = null;
     do {
-      const url = cursor ? `${path}?cursor=${encodeURIComponent(cursor)}` : path;
+      const url = cursor
+        ? `${path}${path.includes('?') ? '&' : '?'}cursor=${encodeURIComponent(cursor)}`
+        : path;
       const page = await request(url, { session });
       if (!Array.isArray(page?.items))
         throw new Error(`Invalid API response from ${path}: expected an items array.`);
@@ -101,7 +117,7 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
 
   async function loadAdmin(session) {
     const [devices, events, dashboard] = await Promise.allSettled([
-      pages('/admin/devices', session),
+      pages('/admin/devices?lifecycle=all', session),
       pages('/admin/weight-events', session),
       request('/admin/dashboard', { session }),
     ]);
@@ -115,17 +131,21 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
         .join(' '),
     };
     if (devices.status === 'fulfilled') {
-      updates.devices = devices.value.map((device) => ({
-        device_id: device.deviceId,
-        address: device.hardwareAddress,
-        sensorId: device.sensorId,
-        section_id: device.sectionId,
-        type: device.type,
-        status: device.effectiveStatus ?? device.status,
-      }));
+      updates.retiredDevices = devices.value.filter((device) => device.retiredAt);
+      updates.devices = devices.value
+        .filter((device) => !device.retiredAt)
+        .map((device) => ({
+          device_id: device.deviceId,
+          address: device.hardwareAddress,
+          sensorId: device.sensorId,
+          section_id: device.sectionId,
+          type: device.type,
+          status: device.effectiveStatus ?? device.status,
+        }));
     }
     if (events.status === 'fulfilled') {
       updates.events = events.value.map((event) => ({
+        ...event,
         id: event.weightEventId,
         kind: event.resolutionStatus,
         text: `Section ${event.detectedSectionId ?? event.sectionId ?? '—'} · ${event.direction ?? 'weight change'}`,
@@ -174,7 +194,19 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
       if (admin && token !== session) throw new Error('Session changed. Check the latest inventory.');
       return result;
     } catch (error) {
-      if (!error.status || [404, 409].includes(error.status)) await invalidate();
+      if (!error.status || [404, 409, 503].includes(error.status)) await invalidate();
+      // Preserve the exact proof for an explicit replay after an uncertain result.
+      if (
+        admin &&
+        session === token &&
+        (!error.status || error.status >= 500) &&
+        (path.endsWith('/resolve') || body?.reason === 'incorrect_borrowing')
+      ) {
+        error.retryDecision = () => {
+          if (token !== session) throw new Error('Session changed. Review the current evidence.');
+          return mutate(path, method, body, true);
+        };
+      }
       throw error;
     }
   }
@@ -259,6 +291,33 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
         }
       }
     },
+    async eventDetail(id) {
+      const session = token;
+      if (!session) throw new Error('Sign in as an administrator.');
+      const detail = await request(`/admin/weight-events/${pathId(id)}`, { session });
+      if (token !== session) throw new Error('Session changed.');
+      return detail;
+    },
+    resolveEvent(id, decision) {
+      return mutate(`/admin/weight-events/${pathId(id)}/resolve`, 'POST', decision, true);
+    },
+    cancelBorrowing(id, proof) {
+      return mutate(`/admin/borrowings/${pathId(id)}/cancel`, 'POST', proof, true);
+    },
+    saveTitle(id, metadata) {
+      return id
+        ? mutate(`/books/${pathId(id)}`, 'PATCH', metadata, true)
+        : mutate('/books', 'POST', metadata, true);
+    },
+    renumberShelf(id, shelfNumber) {
+      return mutate(`/shelves/${pathId(id)}`, 'PATCH', { shelfNumber }, true);
+    },
+    deleteShelf(id) {
+      return mutate(`/shelves/${pathId(id)}`, 'DELETE', undefined, true);
+    },
+    deleteBookcase(id) {
+      return mutate(`/bookcases/${pathId(id)}`, 'DELETE', undefined, true);
+    },
     configureSection(id, values) {
       return mutate(`/sections/${pathId(id)}`, 'PATCH', values, true);
     },
@@ -302,11 +361,11 @@ export function createBackendApi({ fetcher = globalThis.fetch } = {}) {
     reconcile(id, proof) {
       return mutate(`/admin/sections/${pathId(id)}/reconciliation`, 'POST', proof, true);
     },
-    createBookcase(name) {
-      return mutate('/bookcases', 'POST', { name: name.trim() }, true);
+    createBookcase(name, location) {
+      return mutate('/bookcases', 'POST', { name: name.trim(), location }, true);
     },
-    renameBookcase(id, name) {
-      return mutate(`/bookcases/${pathId(id)}`, 'PATCH', { name: name.trim() }, true);
+    renameBookcase(id, name, location) {
+      return mutate(`/bookcases/${pathId(id)}`, 'PATCH', { name: name?.trim(), location }, true);
     },
     createShelf(id, shelfNumber) {
       return mutate(`/bookcases/${pathId(id)}/shelves`, 'POST', { shelfNumber }, true);

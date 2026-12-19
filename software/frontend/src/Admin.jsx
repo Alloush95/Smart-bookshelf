@@ -1,3 +1,4 @@
+import { TitleEditor, HierarchyActions } from './InventoryAdmin.jsx';
 import { SectionAdmin } from './SectionAdmin.jsx';
 import { api, demoMode } from './api.js';
 import { useEffect, useRef, useState } from 'react';
@@ -144,6 +145,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
                 {state.sections.filter((section) => section.bookcase_id === bookcase.id).length / 2} shelves ·
                 2 sections per shelf
               </p>
+              {!demoMode && <HierarchyActions bookcase={bookcase} run={run} busy={busy} />}
             </form>
           ))}
         </section>
@@ -154,6 +156,7 @@ export function AdminDashboard({ state, selectBook, openRegistration, canRegiste
               + Register book
             </button>
           </div>
+          {!demoMode && <TitleEditor catalogue={state.catalogue} run={run} busy={busy} />}
           <div className="tablewrap">
             <table>
               <thead>

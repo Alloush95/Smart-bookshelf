@@ -15,6 +15,7 @@ function toBorrowing(item, copies) {
   const copy = copies.get(item.copyId);
   return {
     id: item.borrowingId,
+    eventId: item.weightEventId,
     copy_id: item.copyId,
     title: item.book?.title ?? copy?.book.title ?? 'Unknown book',
     location: toLocation(item.sectionId ?? copy?.sectionId, item.section ?? copy?.section),
@@ -43,7 +44,7 @@ export function toInventory(copies, bookcases, pending, history, catalogue) {
         status: copy.status,
         location: toLocation(copy.sectionId, copy.section),
       })),
-    bookcases: bookcases.map(({ bookcaseId, name }) => ({ id: bookcaseId, name })),
+    bookcases: bookcases.map(({ bookcaseId, name, shelves }) => ({ id: bookcaseId, name, shelves })),
     sections: bookcases.flatMap((bookcase) =>
       bookcase.shelves.flatMap((shelf) =>
         shelf.sections.map((section) => ({

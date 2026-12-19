@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test ../../tests/frontend-backend-api.test.mjs"
+    "test": "node --test ../../tests/frontend-backend-api.test.mjs",
+    "test:admin": "node --test ../../tests/frontend-admin.integration.mjs"
   },
   "dependencies": {
     "react": "^19.3.1",
